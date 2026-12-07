@@ -136,6 +136,7 @@ If your client can't find it, use the full path that `install.sh` printed, for e
 | `more()` | Next part of a long page (pages come in 8,000-character chunks). |
 | `links()` | Full address of every numbered link. |
 | `hidden()` | Show what was removed and why, marked as untrusted. |
+| `tor_check()`, `new_identity()` | Only in Tor mode (`nakedeye mcp --tor`). See [Tor mode](#tor-mode-let-your-agent-read-onion-sites). |
 
 Cookies persist for the session, so sign-ins work. Redirects, gzip, linked stylesheets and GET/POST forms are handled.
 
@@ -155,6 +156,31 @@ nakedeye                                               # interactive mode
 > submit 3
 > back
 ```
+
+## Tor mode: let your agent read .onion sites
+
+Add `--tor` and every request goes through Tor, so your agent can open `.onion` sites (and normal sites, from a Tor exit) the way Tor Browser would, with the same shield on top.
+
+```sh
+sudo apt install tor            # or just open Tor Browser
+nakedeye --tor duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion
+claude mcp add nakedeye-tor -- nakedeye mcp --tor
+```
+
+| Safety | How |
+|---|---|
+| No DNS leaks | Tor looks up every name (SOCKS5 with remote lookup). Without `--tor`, nakedeye refuses `.onion` addresses so a lookup never leaves your machine. |
+| Fails closed | If Tor isn't running, requests fail. It never falls back to a direct connection. |
+| One circuit per site | Each site gets its own Tor circuit (SOCKS isolation), so one onion can't link you to another. |
+| Looks like Tor Browser | Same User-Agent and language headers as Tor Browser, no Referer, cookies kept in memory only. |
+| Nothing runs | No JavaScript, no images, no downloads, no plugins: the usual ways a hidden service unmasks a visitor don't exist here. |
+| Fake addresses caught | Malformed and retired v2 onion addresses are rejected before anything is sent. |
+| Trap text shield | Same hidden-text and prompt-injection checks as normal mode, which matter even more on the dark web. |
+| New identity | `newid` (or the `new_identity` tool) drops cookies, history and every circuit. `torcheck` (`tor_check`) asks the Tor Project whether you really come out of Tor. |
+
+Uses Tor on `127.0.0.1:9050`, or Tor Browser on `9150`, or `NAKEDEYE_TOR_PROXY=host:port`. In MCP mode the agent is also told that onion sites are often scams or clones and not to pay, log in, share personal data or download anything.
+
+Not anonymous by itself: Tor protects the connection, but your agent can still type your name into a form. It's for reading, research and privacy, the same job as Tor Browser.
 
 ## What it catches
 
@@ -239,6 +265,7 @@ RUSTFLAGS="-C relocation-model=static -C target-feature=+crt-static" \
 
 ## Roadmap
 
+- ~~Tor mode for .onion sites~~ (done, `--tor`)
 - Simple layout pass to catch text covered by other elements
 - A `--json` output mode and an HTTP API for agent frameworks
 - Optional tiny JavaScript engine for pages that need a little script

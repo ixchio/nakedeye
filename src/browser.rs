@@ -19,10 +19,92 @@ pub struct Loaded {
 
 pub struct Browser {
     agent: ureq::Agent,
+    pub tor: Option<Tor>,
+    tor_agents: RefCell<std::collections::HashMap<String, ureq::Agent>>,
     pub cur: Option<Loaded>,
     history: Vec<String>,
     pub css: bool,
     jar: RefCell<Jar>,
+}
+
+/// Tor mode: every request goes through Tor's SOCKS port, names are resolved by Tor
+/// (no DNS leaks), and each site gets its own circuit (SOCKS username isolation).
+pub struct Tor {
+    pub host: String,
+    pub port: u16,
+    pub nonce: String,
+}
+
+const TOR_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
+fn nonce() -> String {
+    let mut b = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut x = u64::from_le_bytes(b) ^ (t as u64) ^ ((std::process::id() as u64) << 32);
+    let mut out = String::new();
+    for _ in 0..12 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(b"abcdefghijklmnopqrstuvwxyz234567"[(x & 31) as usize] as char);
+    }
+    out
+}
+
+impl Tor {
+    /// NAKEDEYE_TOR_PROXY=host:port, else the first open of 127.0.0.1:9050 (tor service)
+    /// and 127.0.0.1:9150 (Tor Browser).
+    pub fn find() -> Result<Tor, String> {
+        let mk = |hp: &str| -> Option<Tor> {
+            let hp = hp.trim().trim_start_matches("socks5h://").trim_start_matches("socks5://");
+            let (h, p) = hp.rsplit_once(':')?;
+            Some(Tor { host: h.trim_matches(|c| c == '[' || c == ']').to_string(), port: p.parse().ok()?, nonce: nonce() })
+        };
+        if let Ok(v) = std::env::var("NAKEDEYE_TOR_PROXY") {
+            return mk(&v).ok_or_else(|| format!("NAKEDEYE_TOR_PROXY should look like 127.0.0.1:9050, got {v}"));
+        }
+        for p in [9050u16, 9150] {
+            let a = std::net::SocketAddr::from(([127, 0, 0, 1], p));
+            if std::net::TcpStream::connect_timeout(&a, Duration::from_millis(400)).is_ok() {
+                return Ok(Tor { host: "127.0.0.1".into(), port: p, nonce: nonce() });
+            }
+        }
+        Err("Tor is not running. Start it first: `sudo apt install tor` (it starts on port 9050), or open Tor Browser (port 9150). nakedeye never falls back to a direct connection in Tor mode.".into())
+    }
+}
+
+/// The part of a host that decides which circuit it uses ("first party").
+fn site_of(host: &str) -> String {
+    let h = host.split(':').next().unwrap_or(host).trim_end_matches('.');
+    let parts: Vec<&str> = h.split('.').collect();
+    if h.ends_with(".onion") || parts.len() <= 2 || h.parse::<std::net::IpAddr>().is_ok() {
+        return h.to_string();
+    }
+    let n = parts.len();
+    // keep three labels for co.uk-style endings
+    if parts[n - 2].len() <= 3 && parts[n - 1].len() == 2 && n >= 3 {
+        return parts[n - 3..].join(".");
+    }
+    parts[n - 2..].join(".")
+}
+
+/// Checks an .onion address. Returns an error for malformed or retired (v2) addresses.
+pub fn check_onion(host: &str) -> Result<(), String> {
+    let h = host.split(':').next().unwrap_or(host).trim_end_matches('.');
+    if !h.ends_with(".onion") {
+        return Ok(());
+    }
+    let label = h.trim_end_matches(".onion").rsplit('.').next().unwrap_or("");
+    if label.len() == 16 {
+        return Err(format!("{h} is an old v2 onion address. Tor switched those off in 2021, so it can't work."));
+    }
+    if label.len() != 56 || !label.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)) || !label.ends_with('d') {
+        return Err(format!("{h} is not a valid onion address (a real one is 56 letters and digits 2-7, ending in d.onion)."));
+    }
+    Ok(())
 }
 
 fn roots() -> ureq::tls::RootCerts {
@@ -65,6 +147,9 @@ pub fn fix_url(s: &str) -> String {
     let s = s.trim();
     if s.contains("://") || s.starts_with("about:") || s.starts_with("data:") {
         s.to_string()
+    } else if s.split(['/', '?', '#']).next().unwrap_or("").split(':').next().unwrap_or("").ends_with(".onion") {
+        // onion services are already end-to-end encrypted by Tor and rarely have certificates
+        format!("http://{s}")
     } else if s.starts_with("localhost") || s.starts_with("127.") || s.starts_with("[::1]") {
         format!("http://{s}")
     } else {
@@ -74,19 +159,88 @@ pub fn fix_url(s: &str) -> String {
 
 impl Browser {
     pub fn new() -> Self {
+        let agent = Self::make_agent(ureq::Proxy::try_from_env(), false);
+        Browser { agent, tor: None, tor_agents: RefCell::new(Default::default()), cur: None, history: vec![], css: true, jar: RefCell::new(Jar::default()) }
+    }
+
+    /// Tor mode. If Tor isn't up yet (say, Tor Browser opens later), it still points at
+    /// 127.0.0.1:9050 and every request fails until Tor is there: it never goes direct.
+    pub fn new_tor() -> (Self, Option<String>) {
+        let mut b = Self::new();
+        let (t, warn) = match Tor::find() {
+            Ok(t) => (t, None),
+            Err(e) => (Tor { host: "127.0.0.1".into(), port: 9050, nonce: nonce() }, Some(e)),
+        };
+        b.tor = Some(t);
+        (b, warn)
+    }
+
+    fn make_agent(proxy: Option<ureq::Proxy>, tor: bool) -> ureq::Agent {
         #[allow(deprecated)] // ring keeps the binary small; it still does TLS 1.2 and 1.3
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let tls = ureq::tls::TlsConfig::builder().root_certs(roots()).unversioned_rustls_crypto_provider(provider).build();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        ureq::Agent::config_builder()
             .tls_config(tls)
-            .proxy(ureq::Proxy::try_from_env())
+            .proxy(proxy)
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(25)))
+            .timeout_global(Some(Duration::from_secs(if tor { 60 } else { 25 })))
             .max_redirects(0)
-            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) nakedeye/0.1 Safari/537.36")
+            .user_agent(if tor { TOR_UA } else { "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) nakedeye/0.1 Safari/537.36" })
             .build()
-            .into();
-        Browser { agent, cur: None, history: vec![], css: true, jar: RefCell::new(Jar::default()) }
+            .into()
+    }
+
+    /// The agent for a request. In Tor mode: one per first-party site, each on its own circuit.
+    fn agent_for(&self, u: &Url) -> Result<ureq::Agent, String> {
+        let Some(t) = &self.tor else {
+            if u.host.split(':').next().unwrap_or("").trim_end_matches('.').ends_with(".onion") {
+                return Err(format!("{} is a Tor onion address. Start nakedeye with --tor to open it (without Tor it would leak the lookup and fail anyway).", u.host));
+            }
+            return Ok(self.agent.clone());
+        };
+        check_onion(&u.host)?;
+        let site = site_of(&u.host);
+        if let Some(a) = self.tor_agents.borrow().get(&site) {
+            return Ok(a.clone());
+        }
+        let proxy = ureq::Proxy::builder(ureq::ProxyProtocol::Socks5h)
+            .host(&t.host)
+            .port(t.port)
+            .username(&format!("nakedeye-{site}"))
+            .password(&t.nonce)
+            .build()
+            .map_err(|e| format!("bad Tor proxy setting: {e}"))?;
+        let a = Self::make_agent(Some(proxy), true);
+        self.tor_agents.borrow_mut().insert(site, a.clone());
+        Ok(a)
+    }
+
+    /// Tor mode: forget everything (cookies, history, circuits), like Tor Browser's New Identity.
+    pub fn new_identity(&mut self) -> String {
+        let Some(t) = &mut self.tor else { return "ERROR: new identity only works in Tor mode (--tor).".into() };
+        t.nonce = nonce();
+        self.tor_agents.borrow_mut().clear();
+        *self.jar.borrow_mut() = Jar::default();
+        self.history.clear();
+        self.cur = None;
+        "New identity: cookies, history and page cleared; every site will use a fresh Tor circuit.".into()
+    }
+
+    /// Tor mode: ask the Tor Project whether our traffic really comes out of Tor.
+    pub fn tor_check(&mut self) -> String {
+        let Some(t) = &self.tor else { return "Tor mode is off. Start with --tor.".into() };
+        let where_ = format!("{}:{}", t.host, t.port);
+        match self.fetch("get", "https://check.torproject.org/api/ip", None) {
+            Ok((_, _, _, b)) => {
+                let s = String::from_utf8_lossy(&b).to_string();
+                if s.replace(' ', "").contains("\"IsTor\":true") {
+                    format!("Tor is working (proxy {where_}). The Tor Project sees you as a Tor exit, not your own address. Reply: {s}")
+                } else {
+                    format!("WARNING: traffic did not come out of Tor. Reply: {s}")
+                }
+            }
+            Err(e) => format!("ERROR: could not reach the Tor check through {where_}: {e}"),
+        }
     }
 
     fn fetch(&self, method: &str, url: &str, body: Option<String>) -> Result<(String, u16, String, Vec<u8>), String> {
@@ -96,20 +250,29 @@ impl Browser {
         for _hop in 0..10 {
             let us = u.to_string();
             let cookie = self.jar.borrow().header(&u);
+            let agent = self.agent_for(&u)?;
+            let (accept, lang) = if self.tor.is_some() {
+                ("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "en-US,en;q=0.5")
+            } else {
+                ("text/html,application/xhtml+xml,*/*;q=0.8", "en-US,en;q=0.9")
+            };
             let res = if method == "post" {
-                let mut rq = self.agent.post(&us).header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8").header("Accept-Language", "en-US,en;q=0.9");
+                let mut rq = agent.post(&us).header("Accept", accept).header("Accept-Language", lang);
                 if let Some(c) = &cookie {
                     rq = rq.header("Cookie", c);
                 }
                 rq.content_type("application/x-www-form-urlencoded").send(body.clone().unwrap_or_default().as_bytes())
             } else {
-                let mut rq = self.agent.get(&us).header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8").header("Accept-Language", "en-US,en;q=0.9");
+                let mut rq = agent.get(&us).header("Accept", accept).header("Accept-Language", lang);
                 if let Some(c) = &cookie {
                     rq = rq.header("Cookie", c);
                 }
                 rq.call()
             };
-            let mut res = res.map_err(|e| format!("could not load {us}: {e}"))?;
+            let mut res = res.map_err(|e| match &self.tor {
+                Some(t) => format!("could not load {us} through Tor ({}:{}): {e}. Is Tor running? Onion sites are also often offline.", t.host, t.port),
+                None => format!("could not load {us}: {e}"),
+            })?;
             for v in res.headers().get_all("set-cookie") {
                 if let Ok(v) = v.to_str() {
                     self.jar.borrow_mut().store(&u, v);
@@ -150,7 +313,13 @@ impl Browser {
             if self.css {
                 let base = page::base_href(&doc).and_then(|b| u.join(&b)).unwrap_or(u.clone());
                 let urls: Vec<String> = links.iter().filter_map(|l| base.join(l)).map(|x| x.to_string()).take(8).collect();
-                let agent = self.agent.clone();
+                // stylesheets ride the page's own circuit, like Tor Browser's first-party isolation
+                let agent = self.agent_for(&u).unwrap_or_else(|_| self.agent.clone());
+                let urls: Vec<String> = if self.tor.is_some() {
+                    urls.into_iter().filter(|x| Url::parse(x).map(|v| check_onion(&v.host).is_ok()).unwrap_or(false)).collect()
+                } else {
+                    urls
+                };
                 let handles: Vec<_> = urls
                     .into_iter()
                     .map(|cu| {
@@ -199,7 +368,7 @@ impl Browser {
     }
 
     pub fn search(&mut self, q: &str) -> String {
-        let u = format!("https://lite.duckduckgo.com/lite/?{}", form_encode(&[("q".into(), q.to_string())]));
+        let u = format!("{}?{}", if self.tor.is_some() { "https://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/lite/" } else { "https://lite.duckduckgo.com/lite/" }, form_encode(&[("q".into(), q.to_string())]));
         self.load("get", &u, None, true)
     }
 
@@ -454,4 +623,35 @@ pub fn shield_note(p: &Page) -> String {
         ));
     }
     s
+}
+
+#[cfg(test)]
+mod tor_tests {
+    use super::*;
+
+    #[test]
+    fn onion_addresses() {
+        let good = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
+        assert!(check_onion(good).is_ok());
+        assert!(check_onion(&format!("www.{good}:80")).is_ok());
+        assert!(check_onion("facebookcorewwwi.onion").unwrap_err().contains("v2"));
+        assert!(check_onion("abc.onion").is_err());
+        assert!(check_onion("example.com").is_ok());
+    }
+
+    #[test]
+    fn circuits_per_site() {
+        assert_eq!(site_of("www.example.com"), "example.com");
+        assert_eq!(site_of("cdn.example.com:443"), "example.com");
+        assert_eq!(site_of("news.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_of("a.b.xyzxyz.onion"), "a.b.xyzxyz.onion");
+    }
+
+    #[test]
+    fn onion_needs_tor() {
+        let b = Browser::new();
+        let u = Url::parse("http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/").unwrap();
+        assert!(b.agent_for(&u).unwrap_err().contains("--tor"));
+        assert_eq!(fix_url("duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/x"), "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/x");
+    }
 }
