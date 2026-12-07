@@ -9,6 +9,13 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
+      - name: checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
       - run: cargo test --release --locked
       - run: rustup target add wasm32-unknown-unknown && cd wasm && cargo build --release --target wasm32-unknown-unknown
