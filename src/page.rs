@@ -608,7 +608,9 @@ impl<'a> R<'a> {
             if c.color.a < 0.1 && !c.cliptext && !self.any_color_override(i) {
                 return self.hide(i, "transparent text");
             }
-            if let Some(bg) = c.bg {
+            // gradient/image text (background-clip:text): the fill is the image, so the colour test doesn't apply
+            let clip_img = c.cliptext && ["background", "background-image"].iter().any(|k| g(k).map_or(false, |v| v.contains("gradient") || v.contains("url(") || v.contains("var(")));
+            if let (Some(bg), false) = (c.bg, clip_img) {
                 if has_text && css::contrast(&c.color, &bg) < 1.25 {
                     return self.hide(i, "text same colour as background");
                 }

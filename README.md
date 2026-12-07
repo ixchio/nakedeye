@@ -180,6 +180,8 @@ claude mcp add nakedeye-tor -- nakedeye mcp --tor
 
 Uses Tor on `127.0.0.1:9050`, or Tor Browser on `9150`, or `NAKEDEYE_TOR_PROXY=host:port`. In MCP mode the agent is also told that onion sites are often scams or clones and not to pay, log in, share personal data or download anything.
 
+Over Tor, DuckDuckGo often answers `search` with a picture puzzle that nakedeye can't solve, so give your agent onion addresses to open directly.
+
 Not anonymous by itself: Tor protects the connection, but your agent can still type your name into a form. It's for reading, research and privacy, the same job as Tor Browser.
 
 ## What it catches

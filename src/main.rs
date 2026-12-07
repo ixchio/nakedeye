@@ -199,7 +199,11 @@ fn main() {
         b.css = false;
     }
     if let Some(u) = pos.first() {
-        println!("{}", b.open(u));
+        let out = b.open(u);
+        println!("{out}");
+        if out.starts_with("ERROR") {
+            std::process::exit(1);
+        }
         if flag("--hidden") {
             println!("\n{}", b.hidden());
         }
