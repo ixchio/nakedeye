@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to create, like v0.1.0"
+        required: true
+        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -59,7 +64,25 @@ jobs:
           path: out
           merge-multiple: true
       - run: cd out && sha256sum * > SHA256SUMS && ls -l
-      - if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: release notes
+        run: |
+          {
+            echo "A 1.9 MB browser for AI agents that only reads what a human can see."
+            echo
+            echo "**Install (macOS / Linux):** \`curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh\`"
+            echo
+            echo "**Plug into Claude Code:** \`claude mcp add nakedeye -- nakedeye mcp\`"
+            echo
+            echo "| File | Size |"
+            echo "|---|---:|"
+            for f in out/nakedeye-*; do echo "| $(basename $f) | $(( $(stat -c %s $f) / 1024 )) KB |"; done
+          } > notes.md
+          cat notes.md
+      - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          name: nakedeye ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: notes.md
+          make_latest: true
           files: out/*
