@@ -65,6 +65,14 @@ curl -fsSL https://raw.githubusercontent.com/ixchio/nakedeye/main/install.sh | s
 
 One file, no runtime, no Chrome, no Node, no Python. The Linux build is fully static and runs on any distro.
 
+| Download | Size |
+|---|---:|
+| `nakedeye-linux-x86_64` | 1.9 MB |
+| `nakedeye-linux-arm64` | 1.7 MB |
+| `nakedeye-macos-arm64` (Apple silicon) | 1.4 MB |
+| `nakedeye-macos-x86_64` (Intel) | 1.6 MB |
+| `nakedeye-windows-x86_64.exe` | 1.5 MB |
+
 ## Plug it into your agent
 
 nakedeye speaks [MCP](https://modelcontextprotocol.io) over stdio. Pick your client:
