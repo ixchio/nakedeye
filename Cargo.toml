@@ -1,0 +1,25 @@
+[package]
+name = "nakedeye"
+version = "0.1.0"
+edition = "2024"
+description = "A 1.9 MB browser for AI agents that only reads what a human can see, so hidden prompt injections never reach the model."
+license = "MIT"
+repository = "https://github.com/ixchio/nakedeye"
+readme = "README.md"
+keywords = ["browser", "ai-agents", "mcp", "prompt-injection", "security"]
+categories = ["command-line-utilities", "web-programming"]
+exclude = ["docs/", "assets/", ".github/"]
+
+[dependencies]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json = "1.0.157"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

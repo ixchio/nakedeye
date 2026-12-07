@@ -1,0 +1,378 @@
+// A small, forgiving HTML parser. It builds the same tree shape a browser would for
+// ordinary pages (implied </p>, </li>, </td>..., void tags, raw script/style text),
+// without the weight of a full spec parser.
+use crate::page::{Doc, Node};
+
+const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen"];
+const RAW: &[&str] = &["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext"];
+const CLOSES_P: &[&str] = &[
+    "address", "article", "aside", "blockquote", "details", "dialog", "div", "dl", "fieldset", "figcaption", "figure", "footer", "form",
+    "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul", "summary",
+];
+
+fn entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => "\u{a0}", "copy" => "©", "reg" => "®",
+        "trade" => "™", "hellip" => "…", "mdash" => "—", "ndash" => "–", "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”",
+        "sbquo" => "‚", "bdquo" => "„", "bull" => "•", "middot" => "·", "times" => "×", "divide" => "÷", "euro" => "€", "pound" => "£",
+        "yen" => "¥", "cent" => "¢", "deg" => "°", "plusmn" => "±", "laquo" => "«", "raquo" => "»", "larr" => "←", "rarr" => "→",
+        "uarr" => "↑", "darr" => "↓", "harr" => "↔", "hearts" => "♥", "star" => "☆", "check" => "✓", "sect" => "§", "para" => "¶",
+        "iexcl" => "¡", "iquest" => "¿", "shy" => "\u{ad}", "zwj" => "\u{200d}", "zwnj" => "\u{200c}", "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}", "thinsp" => "\u{2009}", "prime" => "′", "Prime" => "″", "dagger" => "†", "micro" => "µ", "frac12" => "½",
+        "frac14" => "¼", "frac34" => "¾", "sup2" => "²", "sup3" => "³", "le" => "≤", "ge" => "≥", "ne" => "≠", "infin" => "∞",
+        "minus" => "−", "radic" => "√", "sum" => "∑", "alpha" => "α", "beta" => "β", "pi" => "π", "mu" => "μ", "lambda" => "λ",
+        "auml" => "ä", "ouml" => "ö", "uuml" => "ü", "Auml" => "Ä", "Ouml" => "Ö", "Uuml" => "Ü", "szlig" => "ß", "eacute" => "é",
+        "egrave" => "è", "ecirc" => "ê", "aacute" => "á", "agrave" => "à", "acirc" => "â", "iacute" => "í", "oacute" => "ó",
+        "uacute" => "ú", "ntilde" => "ñ", "ccedil" => "ç", "Eacute" => "É", "aring" => "å", "oslash" => "ø", "aelig" => "æ",
+        "tab" => "\t", "newline" => "\n", "colon" => ":", "comma" => ",", "period" => ".", "lpar" => "(", "rpar" => ")",
+        "excl" => "!", "quest" => "?", "num" => "#", "dollar" => "$", "percnt" => "%", "ast" => "*", "plus" => "+", "equals" => "=",
+        "sol" => "/", "bsol" => "\\", "lsqb" => "[", "rsqb" => "]", "lcub" => "{", "rcub" => "}", "verbar" => "|", "grave" => "`",
+        "hyphen" => "‐", "lowbar" => "_", "semi" => ";", "commat" => "@", "Hat" => "^",
+        _ => return None,
+    })
+}
+
+pub fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest[1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '#')).map(|e| e + 1).unwrap_or(rest.len());
+        let name = &rest[1..end];
+        let semi = rest[end..].starts_with(';');
+        let mut done = false;
+        if let Some(num) = name.strip_prefix('#') {
+            let v = if let Some(h) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) { u32::from_str_radix(h, 16).ok() } else { num.parse::<u32>().ok() };
+            if let Some(v) = v {
+                out.push(char::from_u32(v).filter(|&c| c != '\0').unwrap_or('\u{fffd}'));
+                done = true;
+            }
+        } else if let Some(e) = entity(name) {
+            out.push_str(e);
+            done = true;
+        }
+        if done {
+            rest = &rest[end + if semi { 1 } else { 0 }..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+struct P {
+    nodes: Vec<Node>,
+    stack: Vec<usize>,
+}
+
+impl P {
+    fn cur(&self) -> usize {
+        *self.stack.last().unwrap()
+    }
+    fn add(&mut self, tag: String, attrs: Vec<(String, String)>, text: String) -> usize {
+        let parent = self.cur();
+        let classes = attrs.iter().find(|(k, _)| k == "class").map(|(_, v)| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
+        let id = self.nodes.len();
+        self.nodes.push(Node { tag, attrs, text, parent: Some(parent), children: vec![], classes, elem_index: 0, elem_count: 0 });
+        self.nodes[parent].children.push(id);
+        id
+    }
+    fn text(&mut self, t: &str) {
+        if t.is_empty() {
+            return;
+        }
+        let p = self.cur();
+        if let Some(&last) = self.nodes[p].children.last() {
+            if self.nodes[last].tag.is_empty() {
+                self.nodes[last].text.push_str(t);
+                return;
+            }
+        }
+        self.add(String::new(), vec![], t.to_string());
+    }
+    fn open_index(&self, tag: &str, stop: &[&str]) -> Option<usize> {
+        for (i, &n) in self.stack.iter().enumerate().rev() {
+            let t = &self.nodes[n].tag;
+            if t == tag {
+                return Some(i);
+            }
+            if stop.contains(&t.as_str()) {
+                return None;
+            }
+        }
+        None
+    }
+    fn close_to(&mut self, i: usize) {
+        self.stack.truncate(i.max(1));
+    }
+    fn implied_close(&mut self, tag: &str) {
+        let scope: &[&str] = &["table", "td", "th", "button", "html", "template"];
+        if CLOSES_P.contains(&tag) {
+            if let Some(i) = self.open_index("p", scope) {
+                self.close_to(i);
+            }
+        }
+        match tag {
+            "li" => {
+                if let Some(i) = self.open_index("li", &["ul", "ol", "menu", "table"]) {
+                    self.close_to(i);
+                }
+            }
+            "dt" | "dd" => {
+                for t in ["dt", "dd"] {
+                    if let Some(i) = self.open_index(t, &["dl", "table"]) {
+                        self.close_to(i);
+                    }
+                }
+            }
+            "option" => {
+                if let Some(i) = self.open_index("option", &["select", "datalist"]) {
+                    self.close_to(i);
+                }
+            }
+            "optgroup" => {
+                for t in ["option", "optgroup"] {
+                    if let Some(i) = self.open_index(t, &["select"]) {
+                        self.close_to(i);
+                    }
+                }
+            }
+            "tr" => {
+                if let Some(i) = self.open_index("tr", &["table"]) {
+                    self.close_to(i);
+                }
+            }
+            "td" | "th" => {
+                for t in ["td", "th"] {
+                    if let Some(i) = self.open_index(t, &["table", "tr"]) {
+                        self.close_to(i);
+                    }
+                }
+            }
+            "thead" | "tbody" | "tfoot" => {
+                for t in ["thead", "tbody", "tfoot"] {
+                    if let Some(i) = self.open_index(t, &["table"]) {
+                        self.close_to(i);
+                    }
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                for t in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+                    if let Some(i) = self.open_index(t, &["div", "section", "article", "body"]) {
+                        if i + 1 == self.stack.len() {
+                            self.close_to(i);
+                        }
+                    }
+                }
+            }
+            "a" => {
+                if let Some(i) = self.open_index("a", &["td", "th", "table"]) {
+                    self.close_to(i);
+                }
+            }
+            "body" | "head" | "html" => {}
+            _ => {}
+        }
+    }
+}
+
+fn parse_attrs(s: &str) -> Vec<(String, String)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut out: Vec<(String, String)> = vec![];
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        let ns = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'>' && !(b[i] == b'/' && i > ns) {
+            i += 1;
+        }
+        if i == ns {
+            i += 1;
+            continue;
+        }
+        let name = s[ns..i].to_ascii_lowercase();
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val = String::new();
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                let vs = i + 1;
+                let ve = s[vs..].find(q as char).map(|e| vs + e).unwrap_or(b.len());
+                val = decode_entities(&s[vs..ve]);
+                i = ve + 1;
+            } else {
+                let vs = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                    i += 1;
+                }
+                val = decode_entities(&s[vs..i]);
+            }
+        }
+        if !out.iter().any(|(k, _)| *k == name) {
+            out.push((name, val));
+        }
+    }
+    out
+}
+
+// case-insensitive find of an ASCII needle, without copying the haystack
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(p) = hay[from..].find('<') {
+        let i = from + p;
+        if i + n.len() <= h.len() && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+        from = i + 1;
+    }
+    None
+}
+
+pub fn parse(html: &str) -> Doc {
+    let mut p = P { nodes: vec![], stack: vec![0] };
+    p.nodes.push(Node { tag: "#doc".into(), attrs: vec![], text: String::new(), parent: None, children: vec![], classes: vec![], elem_index: 0, elem_count: 0 });
+    let s = html;
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut text_start = 0;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let next = b.get(i + 1).copied().unwrap_or(0);
+        if !(next.is_ascii_alphabetic() || next == b'/' || next == b'!' || next == b'?') {
+            i += 1;
+            continue;
+        }
+        let t = decode_entities(&s[text_start..i]);
+        p.text(&t);
+        if s[i..].starts_with("<!--") {
+            let end = s[i + 4..].find("-->").map(|e| i + 4 + e).unwrap_or(b.len());
+            let c = s[i + 4..end].to_string();
+            p.add("#comment".into(), vec![], c);
+            i = (end + 3).min(b.len());
+            text_start = i;
+            continue;
+        }
+        if next == b'!' || next == b'?' {
+            // doctype, CDATA, processing instruction: skip
+            let end = s[i..].find('>').map(|e| i + e + 1).unwrap_or(b.len());
+            i = end;
+            text_start = i;
+            continue;
+        }
+        // find end of tag, honouring quotes
+        let mut j = i + 1;
+        let mut q = 0u8;
+        while j < b.len() {
+            let c = b[j];
+            if q != 0 {
+                if c == q {
+                    q = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                // only treat as quote when inside an attribute value position
+                if j > 0 && (b[j - 1] == b'=' || b[j - 1].is_ascii_whitespace() && s[..j].trim_end().ends_with('=')) {
+                    q = c;
+                }
+            } else if c == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        let inner = &s[i + 1..j.min(b.len())];
+        i = (j + 1).min(b.len());
+        text_start = i;
+        if let Some(name) = inner.strip_prefix('/') {
+            let tag: String = name.trim().split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_ascii_lowercase();
+            if tag == "br" {
+                p.add("br".into(), vec![], String::new());
+                continue;
+            }
+            if tag == "p" && p.open_index("p", &["table", "td", "th", "button"]).is_none() {
+                p.add("p".into(), vec![], String::new());
+                continue;
+            }
+            if let Some(ix) = p.open_index(&tag, &["#doc"]) {
+                // don't let a stray end tag close outer table/structure we are inside of
+                p.close_to(ix);
+            }
+            continue;
+        }
+        let nend = inner.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(inner.len());
+        let tag = inner[..nend].to_ascii_lowercase();
+        let self_close = inner.trim_end().ends_with('/');
+        let attrs = parse_attrs(&inner[nend..]);
+        if matches!(tag.as_str(), "html" | "body" | "head") {
+            // merge into a single element of that kind
+            if let Some(n) = p.nodes.iter().position(|n| n.tag == tag) {
+                for (k, v) in attrs {
+                    if !p.nodes[n].attrs.iter().any(|(a, _)| *a == k) {
+                        if k == "class" {
+                            p.nodes[n].classes = v.split_whitespace().map(|s| s.to_string()).collect();
+                        }
+                        p.nodes[n].attrs.push((k, v));
+                    }
+                }
+                continue;
+            }
+            if tag == "body" {
+                if let Some(ix) = p.open_index("head", &[]) {
+                    p.close_to(ix);
+                }
+            }
+        }
+        p.implied_close(&tag);
+        let id = p.add(tag.clone(), attrs, String::new());
+        if VOID.contains(&tag.as_str()) || (self_close && (tag == "svg" || tag == "path" || p.stack.iter().any(|&n| p.nodes[n].tag == "svg"))) {
+            continue;
+        }
+        if RAW.contains(&tag.as_str()) {
+            let close = format!("</{tag}");
+            let end = find_ci(&s[i..], &close).map(|e| i + e).unwrap_or(b.len());
+            let raw = &s[i..end];
+            let txt = if tag == "textarea" || tag == "title" { decode_entities(raw) } else { raw.to_string() };
+            if !txt.is_empty() {
+                p.stack.push(id);
+                p.text(&txt);
+                p.stack.pop();
+            }
+            i = s[end..].find('>').map(|e| end + e + 1).unwrap_or(b.len());
+            text_start = i;
+            continue;
+        }
+        p.stack.push(id);
+    }
+    let t = decode_entities(&s[text_start..]);
+    p.text(&t);
+    // sibling positions for :first-child / :last-child
+    for n in 0..p.nodes.len() {
+        let elems: Vec<usize> = p.nodes[n].children.iter().cloned().filter(|&k| !p.nodes[k].tag.is_empty() && !p.nodes[k].tag.starts_with('#')).collect();
+        let c = elems.len();
+        for (ix, e) in elems.into_iter().enumerate() {
+            p.nodes[e].elem_index = ix;
+            p.nodes[e].elem_count = c;
+        }
+    }
+    Doc { nodes: p.nodes }
+}
