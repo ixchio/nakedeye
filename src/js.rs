@@ -16,12 +16,13 @@ fn dom_js() -> Vec<u8> {
 }
 /// Fetches a URL for a script: (method, url, body, headers) -> (final url, status, content type, body)
 pub type Fetch = Rc<dyn Fn(&str, &str, Option<String>) -> Result<(String, u16, String, Vec<u8>), String>>;
+/// Fetches many script files at once (in parallel), returning each body if it loaded.
+pub type Prefetch = Box<dyn Fn(Vec<String>) -> Vec<Option<Vec<u8>>>>;
 
 pub struct Session {
     _rt: Runtime,
     ctx: Context,
     deadline: Rc<Cell<Instant>>,
-    pub url: String,
 }
 
 pub struct Outcome {
@@ -284,7 +285,7 @@ impl Session {
 
     /// Loads a page: builds the page model, runs its scripts in order, fires load events and
     /// lets timers play out for a few seconds of page time.
-    pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, cookie: Rc<dyn Fn(Option<String>) -> String>) -> Option<(Session, Outcome)> {
+    pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, prefetch: Prefetch, cookie: Rc<dyn Fn(Option<String>) -> String>) -> Option<(Session, Outcome)> {
         let rt = Runtime::new().ok()?;
         rt.set_memory_limit(256 << 20);
         rt.set_max_stack_size(1 << 20);
@@ -302,7 +303,7 @@ impl Session {
         }
         use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays};
         let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise)>(&rt).ok()?;
-        let s = Session { _rt: rt, ctx, deadline, url: url.to_string() };
+        let s = Session { _rt: rt, ctx, deadline };
         let ok = s.ctx.with(|ctx| -> rquickjs::Result<()> {
             let g = ctx.globals();
             g.set("__url", url)?;
@@ -363,6 +364,14 @@ impl Session {
         let list: String = s.ctx.with(|ctx| ctx.globals().get::<_, Function>("__scripts").ok()?.call::<_, String>(()).ok())?;
         let scripts: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap_or_default();
         let (mut ran, mut failed, mut skipped) = (0usize, 0usize, 0usize);
+        // download every external script at once, as a browser does
+        let wanted: Vec<String> = scripts
+            .iter()
+            .take(60)
+            .filter_map(|sc| sc.get(1).and_then(|v| v.as_str()).map(|src| join(url, src)))
+            .filter(|full| !SKIP.iter().any(|t| full.contains(t)))
+            .collect();
+        let mut got: std::collections::HashMap<String, Option<Vec<u8>>> = wanted.iter().cloned().zip(prefetch(wanted.clone())).collect();
         let mut total = 0usize;
         let started = Instant::now();
         for sc in scripts.iter().take(60) {
@@ -374,9 +383,13 @@ impl Session {
                     skipped += 1;
                     continue;
                 }
-                match fetch("get", &full, None) {
-                    Ok((_, st, _, b)) if st < 400 => String::from_utf8_lossy(&b).into_owned(),
-                    _ => {
+                let body = match got.remove(&full) {
+                    Some(b) => b,
+                    None => fetch("get", &full, None).ok().filter(|r| r.1 < 400).map(|r| r.3),
+                };
+                match body {
+                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                    None => {
                         failed += 1;
                         continue;
                     }
@@ -472,17 +485,71 @@ impl Session {
         }
         Some(self.outcome(0, 0, 0))
     }
-
-    pub fn set_url(&mut self, u: &str) {
-        self.url = u.to_string();
-        let u = u.to_string();
-        self.ctx.with(|ctx| {
-            if let Ok(f) = ctx.globals().get::<_, Function>("__setUrl") {
-                let _ = f.call::<_, ()>((u,));
-            }
-        });
-    }
 }
 
-#[allow(dead_code)]
-pub fn _unused(_: &RefCell<()>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(html: &str) -> (Session, Outcome) {
+        let doc = nakedeye::page::parse(html);
+        let fetch: Fetch = Rc::new(|_m: &str, u: &str, _b: Option<String>| {
+            if u.ends_with("/data.json") {
+                Ok((u.to_string(), 200, "application/json".into(), br#"{"items":["kettle","toaster"]}"#.to_vec()))
+            } else {
+                Err("offline".into())
+            }
+        });
+        let pre: Prefetch = Box::new(|v: Vec<String>| v.iter().map(|_| None).collect());
+        let jar = Rc::new(RefCell::new(String::new()));
+        let cookie: Rc<dyn Fn(Option<String>) -> String> = Rc::new(move |v: Option<String>| match v {
+            Some(v) => {
+                *jar.borrow_mut() = v;
+                String::new()
+            }
+            None => jar.borrow().clone(),
+        });
+        Session::start(&doc, "http://shop.test/p", "test", fetch, pre, cookie).expect("js starts")
+    }
+
+    #[test]
+    fn builds_content() {
+        let (_, o) = run(r#"<div id=a>Loading</div><script>document.getElementById('a').innerHTML='<h1>Built</h1>'+[1,2].map(x=>`<p>n${x}</p>`).join('')</script>"#);
+        assert!(o.html.contains("<h1") && o.html.contains("n2") && !o.html.contains("Loading"), "{}", o.html);
+    }
+
+    #[test]
+    fn timers_fetch_and_promises() {
+        let (_, o) = run(r#"<ul id=l></ul><script>setTimeout(()=>{fetch('/data.json').then(r=>r.json()).then(d=>{d.items.forEach(i=>{const li=document.createElement('li');li.textContent=i;document.getElementById('l').appendChild(li)})})},500)</script>"#);
+        assert!(o.html.contains("toaster"), "{}", o.html);
+    }
+
+    #[test]
+    fn click_handlers_and_inline_onclick() {
+        let (s, o) = run(r#"<p id=c>0</p><button id=b>Add</button><span onclick="document.getElementById('c').textContent='inline'">x</span><script>document.querySelector('#b').addEventListener('click',()=>{document.getElementById('c').textContent='clicked'})</script>"#);
+        let id = |o: &Outcome, tag: &str| -> u32 {
+            let i = o.html.find(&format!("<{tag}")).unwrap();
+            let r = &o.html[i..];
+            let k = r.find("data-ne-id=\"").unwrap() + 12;
+            r[k..k + r[k..].find('"').unwrap()].parse().unwrap()
+        };
+        let o2 = s.click(id(&o, "button")).unwrap();
+        assert!(o2.html.contains(">clicked<"), "{}", o2.html);
+        let o3 = s.click(id(&o2, "span")).unwrap();
+        assert!(o3.html.contains(">inline<"), "{}", o3.html);
+    }
+
+    #[test]
+    fn script_navigation_and_cookies() {
+        let (_, o) = run(r#"<script>document.cookie='a=1';if(document.cookie.indexOf('a=1')>=0)location.replace('/next#note')</script>"#);
+        assert!(matches!(o.nav, Some(Nav::Get(ref u)) if u == "http://shop.test/next#note"));
+    }
+
+    #[test]
+    fn runaway_script_is_stopped() {
+        let t = Instant::now();
+        let (_, o) = run(r#"<p>ok</p><script>while(true){}</script><script>document.body.insertAdjacentHTML('beforeend','<p>after</p>')</script>"#);
+        assert!(t.elapsed() < Duration::from_secs(8));
+        assert!(o.html.contains("after"), "later scripts still run");
+    }
+}

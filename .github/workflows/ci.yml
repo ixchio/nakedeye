@@ -19,3 +19,33 @@ jobs:
           git checkout -q FETCH_HEAD
       - run: cargo test --release --locked
       - run: rustup target add wasm32-unknown-unknown && cd wasm && cargo build --release --target wasm32-unknown-unknown
+
+  size:
+    # every download must stay under 2 MB
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest,     target: aarch64-apple-darwin }
+          - { os: macos-latest,     target: x86_64-apple-darwin }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - shell: bash
+        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t ${{ matrix.target }}
+      - shell: bash
+        run: scripts/build-small.sh ${{ matrix.target }} out/nakedeye
+      - if: ${{ !contains(matrix.target, 'x86_64-apple') }}
+        shell: bash
+        run: out/nakedeye --version

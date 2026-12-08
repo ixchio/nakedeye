@@ -338,6 +338,41 @@ impl Browser {
         http(&|u: &Url| self.agent_for(u), &self.jar, self.tor.as_ref().map(|t| (t.host.clone(), t.port)), method, url, body)
     }
 
+    /// Downloads a page's script files in parallel on the page's own agent (its Tor circuit in Tor mode).
+    fn js_prefetch(&self, page: &Url) -> crate::js::Prefetch {
+        let agent = self.agent_for(page).unwrap_or_else(|_| self.agent.clone());
+        let tor = self.tor.is_some();
+        let cookie = self.jar.borrow().header(page);
+        Box::new(move |urls: Vec<String>| {
+            let hs: Vec<_> = urls
+                .into_iter()
+                .map(|u| {
+                    let a = agent.clone();
+                    let ck = cookie.clone();
+                    std::thread::spawn(move || -> Option<Vec<u8>> {
+                        let p = Url::parse(&u)?;
+                        let onion = p.host.split(':').next().unwrap_or("").ends_with(".onion");
+                        if (onion && !tor) || (tor && check_onion(&p.host).is_err()) {
+                            return None;
+                        }
+                        let mut rq = a.get(&u).config().timeout_global(Some(Duration::from_secs(if tor { 30 } else { 10 }))).build();
+                        if let Some(c) = ck.filter(|_| Url::parse(&u).map(|x| x.host == p.host).unwrap_or(false)) {
+                            rq = rq.header("Cookie", &c);
+                        }
+                        let mut r = rq.call().ok()?;
+                        if r.status().as_u16() >= 400 {
+                            return None;
+                        }
+                        let mut b = vec![];
+                        r.body_mut().as_reader().take(6 << 20).read_to_end(&mut b).ok()?;
+                        Some(b)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        })
+    }
+
     /// What scripts on the current page use to reach the network: the page's own agent
     /// (its Tor circuit in Tor mode), the shared cookie jar, never a .onion without Tor.
     fn js_fetch(&self, page: &Url) -> crate::js::Fetch {
@@ -388,7 +423,7 @@ impl Browser {
                     None => jar.borrow().header(&cu).unwrap_or_default(),
                 });
                 let ua = if self.tor.is_some() { TOR_UA } else { UA };
-                if let Some((sess, out)) = crate::js::Session::start(&doc, &final_url, ua, self.js_fetch(&u), cookie) {
+                if let Some((sess, out)) = crate::js::Session::start(&doc, &final_url, ua, self.js_fetch(&u), self.js_prefetch(&u), cookie) {
                     if let Some(nav) = out.nav {
                         if self.hops < 4 {
                             self.hops += 1;

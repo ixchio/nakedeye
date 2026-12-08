@@ -34,22 +34,13 @@ jobs:
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - run: rustup target add ${{ matrix.target }}
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: build
+      - shell: bash
+        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t ${{ matrix.target }}
+      - name: build (fails if over 2 MB)
         shell: bash
-        env:
-          RUSTFLAGS: ${{ contains(matrix.target, 'musl') && '-C relocation-model=static -C target-feature=+crt-static' || '' }}
-        run: |
-          cargo build --release --locked --target ${{ matrix.target }}
-          mkdir -p out
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp target/${{ matrix.target }}/release/nakedeye.exe out/${{ matrix.name }}
-          else
-            cp target/${{ matrix.target }}/release/nakedeye out/${{ matrix.name }}
-          fi
-          ls -l out
+        run: scripts/build-small.sh ${{ matrix.target }} out/${{ matrix.name }} && ls -l out
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -68,7 +59,7 @@ jobs:
       - name: release notes
         run: |
           {
-            echo "A 1.9 MB browser for AI agents that only reads what a human can see."
+            echo "A browser for AI agents, under 2 MB with JavaScript, that only reads what a human can see."
             echo
             echo "**Install (macOS / Linux):** \`curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sh\`"
             echo
@@ -85,5 +76,6 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: nakedeye ${{ github.event.inputs.tag || github.ref_name }}
           body_path: notes.md
-          make_latest: true
+          prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.event.inputs.tag || github.ref_name, '-') }}
           files: out/*
