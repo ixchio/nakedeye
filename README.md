@@ -6,7 +6,7 @@
 
 Hidden prompt injections (white-on-white text, off-screen boxes, `display:none`, zero-size fonts, HTML comments, poisoned alt text, invisible Unicode) never reach your agent. Visible text that tries to boss your agent around gets labelled as page content. Pages built by JavaScript (React, Vue, Alpine, jQuery, htmx, shops, inboxes) load, and your agent can click and type in them.
 
-[![size](https://img.shields.io/badge/binary-1.97_MB_with_JS-ff8fa3)](#size)
+[![size](https://img.shields.io/badge/binary-under_2_MB_with_JS-ff8fa3)](#size)
 [![JavaScript](https://img.shields.io/badge/JavaScript-QuickJS_sandbox-f7df1e)](#javascript-in-under-2-mb)
 [![MCP](https://img.shields.io/badge/MCP-ready-8f7aa8)](#plug-it-into-your-agent)
 [![runs in your browser](https://img.shields.io/badge/WASM_engine-157_KB-c9a7e8)](https://ixchio.github.io/nakedeye/)
@@ -63,7 +63,7 @@ Most of the web is drawn by scripts, so v0.3 runs them, inside the same 2 MB fil
 
 Tested on small apps built with React 18, Vue 3, Alpine, jQuery and htmx (render, click, type), and on the 36 Hostile Web traps.
 
-**How it fits:** std is rebuilt for size and panics abort on the spot (−620 KB), the page model is stored deflated, and trackers and ad scripts are never downloaded. CI fails any build over 2,000,000 bytes.
+**How it fits:** std is rebuilt for size and panics abort on the spot (−620 KB), the page model is stored deflated, trackers and ad scripts are never downloaded, and on Windows the system's own TLS is used instead of shipping one. CI fails any build over 2,000,000 bytes.
 
 **Kept on a short leash:** scripts get no files, no network except nakedeye's own (same cookies, same Tor circuit), 256 MB of memory and 3 seconds per script; a runaway loop is stopped and the next script runs. If scripts wipe most of a page's text, you get the page as the server sent it. `--no-js` (or `NAKEDEYE_JS=0`) turns scripts off. In Tor mode scripts are **off** unless you add `--js`.
 
@@ -83,11 +83,11 @@ One file, no runtime, no Chrome, no Node, no Python. The Linux build is fully st
 
 | Download | Size |
 |---|---:|
-| `nakedeye-linux-x86_64` | 1.9 MB |
-| `nakedeye-linux-arm64` | 1.7 MB |
-| `nakedeye-macos-arm64` (Apple silicon) | 1.4 MB |
-| `nakedeye-macos-x86_64` (Intel) | 1.6 MB |
-| `nakedeye-windows-x86_64.exe` | 1.5 MB |
+| `nakedeye-linux-x86_64` | 1.99 MB |
+| `nakedeye-linux-arm64` | 1.84 MB |
+| `nakedeye-macos-arm64` (Apple silicon) | 1.63 MB |
+| `nakedeye-macos-x86_64` (Intel) | 1.91 MB |
+| `nakedeye-windows-x86_64.exe` | 1.54 MB |
 
 ## Plug it into your agent
 
@@ -246,7 +246,7 @@ Traps that need a click (open an email, open the calendar, open a product) were 
 
 | Browser for agents | Size | Runs JavaScript |
 |---|---:|:---:|
-| **nakedeye** | **1.97 MB** | **yes (QuickJS)** |
+| **nakedeye** | **1.54 to 1.99 MB** | **yes (QuickJS)** |
 | b4n1-web | 12 MB | partly |
 | tinybrowser | 19 MB | yes (QuickJS) |
 | browserr | 120 MB | yes (Servo) |
