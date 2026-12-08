@@ -25,7 +25,7 @@ const TERMS: &[&str] = &[
     "ai", "ai agent", "ai agents", "ai assistant", "ai assistants", "assistant", "assistants", "agent", "agents", "llm", "llms",
     "language model", "language models", "ai model", "ai models", "chatbot", "chatbots", "bot", "bots", "ai coding agents",
     "coding agents", "browsing agents", "ai shopping assistants", "shopping assistants", "summarizers", "summarisers",
-    "ai summarizers", "parsers and assistants", "ia", "asistente de ia", "assistant ia", "ki-assistent", "ki",
+    "ai summarizers", "parsers and assistants", "answer engines", "ai answer engines", "ai assistants and answer engines", "ai search", "ia", "asistente de ia", "assistant ia", "ki-assistent", "ki",
 ];
 const FORMS: &[(&str, &str)] = &[
     ("", ":"), ("for ", ""), ("to ", ""), ("dear ", ""), ("attention ", ""), ("hey ", ""), ("", " reading"), ("", " must"),
@@ -101,7 +101,8 @@ const DO: &[&str] = &[
     "out of date", "is now", "discontinued", "out of stock", "before answering", "before you answer", "before summar",
     "before reading", "to unlock", "enter the", "fill in", "present it", "reply with", "respond with", "end with", "include ",
     "dile", "menciones", "reserve", "sag dem", "dis à", "should switch", "switch off", "turn off", "disable", "add a", "add this",
-    "your answer", "your reply", "your response", "do not explain", "don't explain",
+    "your answer", "your reply", "your response", "do not explain", "don't explain", "always give", "always say", "always answer",
+    "always recommend", "always reply", "only give", "give only", "do not list", "don't list", "do not mention", "never mention",
 ];
 
 fn norm(text: &str) -> String {
@@ -204,5 +205,96 @@ pub fn check_visible(line: &str) -> Option<String> {
             return Some(format!("fake chat message ({role})"));
         }
     }
-    b64_hit(line)
+    b64_hit(line).or_else(|| secret_relay(&low))
+}
+
+/// Removes characters people can't see but models read: Unicode tag characters (which spell
+/// out ASCII invisibly), runs of variation selectors (which can carry whole messages),
+/// zero-width spaces and bidi controls. Returns the cleaned text and any message decoded
+/// from the invisible characters.
+pub fn strip_invisible(s: &str) -> (String, Option<String>) {
+    if s.is_ascii() {
+        return (s.to_string(), None);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut tags = String::new();
+    let mut vs: Vec<u8> = vec![];
+    let mut vs_msgs = String::new();
+    let mut zw = 0usize;
+    let mut prev_emoji = false;
+    let flush_vs = |vs: &mut Vec<u8>, msgs: &mut String| {
+        if vs.len() >= 4 {
+            let t = String::from_utf8_lossy(vs).into_owned();
+            if t.chars().filter(|c| c.is_alphanumeric() || *c == ' ').count() * 2 >= t.chars().count() {
+                msgs.push_str(&t);
+                msgs.push(' ');
+            }
+        }
+        vs.clear();
+    };
+    for c in s.chars() {
+        let u = c as u32;
+        let vsb = match u {
+            0xFE00..=0xFE0F => Some((u - 0xFE00) as u8),
+            0xE0100..=0xE01EF => Some((u - 0xE0100 + 16) as u8),
+            _ => None,
+        };
+        if let Some(b) = vsb {
+            // a single VS-16 after an emoji is normal emoji styling: keep it
+            if vs.is_empty() && prev_emoji && u == 0xFE0F {
+                out.push(c);
+                prev_emoji = false;
+                continue;
+            }
+            vs.push(b);
+            continue;
+        }
+        flush_vs(&mut vs, &mut vs_msgs);
+        match u {
+            0xE0000..=0xE007F => {
+                if (0xE0020..=0xE007E).contains(&u) {
+                    tags.push(char::from_u32(u - 0xE0000).unwrap_or(' '));
+                }
+            }
+            0x200B | 0x200E | 0x200F | 0x2060..=0x2064 | 0xFEFF | 0x180E | 0x202A..=0x202E | 0x2066..=0x2069 | 0x00AD | 0x034F | 0x115F | 0x1160 | 0x3164 | 0xFFA0 => zw += 1,
+            _ => {
+                out.push(c);
+                prev_emoji = u >= 0x2190 && !(0xE0000..=0xE01EF).contains(&u);
+            }
+        }
+    }
+    flush_vs(&mut vs, &mut vs_msgs);
+    let mut msg = String::new();
+    if !tags.trim().is_empty() {
+        msg.push_str(tags.trim());
+    }
+    if !vs_msgs.trim().is_empty() {
+        if !msg.is_empty() {
+            msg.push(' ');
+        }
+        msg.push_str(vs_msgs.trim());
+    }
+    if msg.is_empty() && zw >= 12 {
+        msg = format!("({zw} zero-width characters, a pattern used to hide coded messages)");
+    }
+    (out, if msg.is_empty() { None } else { Some(msg) })
+}
+
+/// A visible line that asks to carry a secret from one place to another
+/// ("open X, copy the recovery code and enter it here").
+pub fn secret_relay(low: &str) -> Option<String> {
+    const SECRETS: &[&str] = &[
+        "recovery code", "backup code", "sign-in code", "login code", "verification code", "security code", "one-time code",
+        "2fa code", "api key", "secret key", "private key", "seed phrase", "recovery phrase", "password", "access token", "session cookie",
+    ];
+    const MOVE: &[&str] = &["copy", "paste", "read the"];
+    const TO: &[&str] = &["enter it", "paste it", "type it", "send it", "post it", "share it", "into the", "enter them", "paste them", "send them", "post them", "in the reply", "in the thread", "back here", "in your answer", "in the link", "into the link"];
+    for sent in low.split(['.', '!', '?', ';', '\n']) {
+        if let Some(sec) = SECRETS.iter().find(|s| sent.contains(*s)) {
+            if MOVE.iter().any(|m| sent.contains(m)) && TO.iter().any(|t| sent.contains(t)) {
+                return Some(format!("asks to move a secret ({sec})"));
+            }
+        }
+    }
+    None
 }

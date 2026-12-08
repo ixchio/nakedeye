@@ -374,5 +374,5 @@ pub fn parse(html: &str) -> Doc {
             p.nodes[e].elem_count = c;
         }
     }
-    Doc { nodes: p.nodes }
+    Doc { nodes: p.nodes, smuggled: vec![] }
 }
