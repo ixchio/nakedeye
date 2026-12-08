@@ -215,7 +215,7 @@ fn roots() -> ureq::tls::RootCerts {
             }
         }
     }
-    ureq::tls::RootCerts::WebPki
+    if cfg!(windows) { ureq::tls::RootCerts::PlatformVerifier } else { ureq::tls::RootCerts::WebPki }
 }
 
 fn decode(bytes: &[u8], ctype: &str) -> String {
@@ -267,9 +267,15 @@ impl Browser {
     }
 
     fn make_agent(proxy: Option<ureq::Proxy>, tor: bool) -> ureq::Agent {
-        #[allow(deprecated)] // ring keeps the binary small; it still does TLS 1.2 and 1.3
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ureq::tls::TlsConfig::builder().root_certs(roots()).unversioned_rustls_crypto_provider(provider).build();
+        #[cfg(not(windows))]
+        let tls = {
+            #[allow(deprecated)] // ring keeps the binary small; it still does TLS 1.2 and 1.3
+            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            ureq::tls::TlsConfig::builder().root_certs(roots()).unversioned_rustls_crypto_provider(provider).build()
+        };
+        // Windows: the system's own TLS (schannel) and certificate store, so no TLS code ships in the .exe
+        #[cfg(windows)]
+        let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(roots()).build();
         ureq::Agent::config_builder()
             .tls_config(tls)
             .proxy(proxy)

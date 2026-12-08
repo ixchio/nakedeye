@@ -49,3 +49,10 @@ jobs:
       - if: ${{ !contains(matrix.target, 'x86_64-apple') }}
         shell: bash
         run: out/nakedeye --version
+      - name: open a real https page (TLS + JavaScript)
+        if: ${{ !contains(matrix.target, 'x86_64-apple') }}
+        shell: bash
+        run: |
+          out/nakedeye https://pypi.org/project/requests/ > page.txt
+          head -c 600 page.txt
+          grep -qi "requests" page.txt

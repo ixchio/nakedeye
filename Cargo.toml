@@ -16,8 +16,14 @@ exclude = ["docs/", "assets/", ".github/"]
 serde_json = "1.0.157"
 miniz_oxide = "0.9"
 rquickjs = { version = "0.11", default-features = false, features = ["std"] }
+
+# Windows uses its own TLS (schannel), which keeps the .exe under 2 MB; everything else uses rustls + ring
+[target.'cfg(all(not(target_arch = "wasm32"), not(windows)))'.dependencies]
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "socks-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip", "socks-proxy"] }
 
 [build-dependencies]
 miniz_oxide = "0.9"
