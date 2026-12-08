@@ -1,4 +1,5 @@
 mod browser;
+mod js;
 
 
 use browser::Browser;

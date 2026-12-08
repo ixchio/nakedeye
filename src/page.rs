@@ -219,6 +219,7 @@ pub struct Control {
 
 #[derive(Clone, Debug, Default)]
 pub struct Form {
+    pub ne: Option<u32>, // element id inside the JavaScript page model, when scripts ran
     pub action: String,
     pub method: String,
     pub enctype: String,
@@ -241,6 +242,7 @@ pub struct Page {
     pub removed: Vec<Removed>,
     pub visible_flags: Vec<String>, // suspicious phrases a human CAN see
     pub stylesheets: Vec<String>,   // external css urls found
+    pub ne: Vec<Option<u32>>,       // per item: element id in the JavaScript page model
 }
 
 #[derive(Clone)]
@@ -273,6 +275,8 @@ struct R<'a> {
     removed: Vec<Removed>,
     labels: HashMap<String, String>,
     form_ids: Vec<usize>,
+    ne: Vec<Option<u32>>,
+    js: bool,
 }
 
 pub fn text_of(doc: &Doc, i: usize) -> String {
@@ -393,6 +397,10 @@ impl<'a> R<'a> {
         None
     }
 
+    fn ne_of(&self, i: usize) -> Option<u32> {
+        self.doc.nodes[i].attr("data-ne-id").and_then(|v| v.parse().ok())
+    }
+
     fn make_control(&mut self, i: usize, form: Option<usize>, visible: bool) -> usize {
         let n = &self.doc.nodes[i];
         let tag = n.tag.clone();
@@ -403,7 +411,7 @@ impl<'a> R<'a> {
             _ => "textarea".into(),
         };
         let mut options = vec![];
-        let mut value = n.attr("value").unwrap_or("").to_string();
+        let mut value = n.attr("data-ne-value").or(n.attr("value")).unwrap_or("").to_string();
         if tag == "select" {
             fn opts(doc: &Doc, i: usize, out: &mut Vec<(String, String, bool)>) {
                 for &c in &doc.nodes[i].children {
@@ -411,7 +419,7 @@ impl<'a> R<'a> {
                     if o.tag == "option" {
                         let label = text_of(doc, c);
                         let v = o.attr("value").map(|s| s.to_string()).unwrap_or(label.clone());
-                        out.push((v, label, o.attr("selected").is_some()));
+                        out.push((v, label, o.attr("data-ne-selected").is_some() || (o.attr("selected").is_some() && o.attr("data-ne-unselected").is_none())));
                     } else if o.tag == "optgroup" {
                         opts(doc, c, out);
                     }
@@ -424,7 +432,7 @@ impl<'a> R<'a> {
                 }
             }
         } else if tag == "textarea" {
-            value = text_of(self.doc, i);
+            value = n.attr("data-ne-value").map(|s| s.to_string()).unwrap_or_else(|| text_of(self.doc, i));
         } else if tag == "button" {
             value = n.attr("value").unwrap_or("").to_string();
         }
@@ -440,7 +448,7 @@ impl<'a> R<'a> {
             ftype,
             name: n.attr("name").unwrap_or("").to_string(),
             value,
-            checked: n.attr("checked").is_some(),
+            checked: n.attr("data-ne-checked").is_some() || (n.attr("checked").is_some() && n.attr("data-ne-unchecked").is_none()),
             options,
             label: short(&collapse(&label), 80),
             visible,
@@ -486,6 +494,7 @@ impl<'a> R<'a> {
                 if let Some(src) = n.attr("src") {
                     let src = src.to_string();
                     self.nl(1);
+                    self.ne.push(None);
                     self.items.push(Kind::Link { href: src });
                     let k = self.items.len();
                     self.out.push_str(&format!("[frame [{k}]]"));
@@ -680,7 +689,8 @@ impl<'a> R<'a> {
                 let action = n.attr("action").unwrap_or("").to_string();
                 let method = n.attr("method").unwrap_or("get").to_ascii_lowercase();
                 let enctype = n.attr("enctype").unwrap_or("").to_string();
-                self.forms.push(Form { action, method, enctype, controls: vec![] });
+                let ne = self.ne_of(i);
+                self.forms.push(Form { ne, action, method, enctype, controls: vec![] });
                 self.form_ids.push(i);
                 c.form = Some(self.forms.len() - 1);
             }
@@ -701,13 +711,15 @@ impl<'a> R<'a> {
                 let ci = self.make_control(i, form, true);
                 let ft = self.controls[ci].ftype.clone();
                 let is_btn = tag == "button" || matches!(ft.as_str(), "submit" | "image" | "reset" | "button");
-                if is_btn && (form.is_none() || ft == "button" || ft == "reset") {
+                if is_btn && (form.is_none() || ft == "button" || ft == "reset") && !(self.js && ft != "reset") {
                     // needs JavaScript: show its words, but don't offer it as clickable
                     let t = self.controls[ci].label.clone();
                     let t = if t.is_empty() { self.controls[ci].value.clone() } else { t };
                     if c.pre { self.push_text(&t, true) } else { self.push_text(&format!(" {t} "), false) }
                     return;
                 }
+                let ne = self.ne_of(i);
+                self.ne.push(ne);
                 self.items.push(if tag == "button" || matches!(self.controls[ci].ftype.as_str(), "submit" | "image" | "reset" | "button") {
                     Kind::Button { form, ctrl: ci }
                 } else {
@@ -723,18 +735,34 @@ impl<'a> R<'a> {
             _ => {}
         }
         let link = if tag == "a" { n.attr("href").map(|h| h.to_string()) } else { None };
+        // an element with a click handler from scripts acts like a button
+        let jsclick = link.is_none() && n.attr("data-ne-click").is_some() && !matches!(tag.as_str(), "body" | "html" | "main" | "form");
+        let items_before = self.items.len();
         let mark = self.out.len();
         let kids = n.children.clone();
         for k in kids {
             self.walk(k, &c);
         }
-        if let Some(h) = link {
-            if !h.starts_with("javascript:") && !h.is_empty() {
+        let link = link.filter(|h| !(h.starts_with("javascript:") || h.is_empty()) || self.js);
+        if jsclick && self.items.len() == items_before {
+            let label = collapse(&self.out[mark..]);
+            if !label.is_empty() && label.chars().count() <= 100 {
+                self.ne.push(self.ne_of(i));
+                self.items.push(Kind::Link { href: "#js".into() });
+                let k = self.items.len();
+                while self.out.ends_with(' ') {
+                    self.out.pop();
+                }
+                self.out.push_str(&format!(" [{k}] "));
+            }
+        } else if let Some(h) = link {
+            if !h.is_empty() {
                 let label = collapse(&self.out[mark..]);
                 if label.is_empty() {
                     let t = self.doc.nodes[i].attr("aria-label").or(self.doc.nodes[i].attr("title")).unwrap_or("link").to_string();
                     self.push_text(&format!(" {} ", short(&collapse(&t), 60)), false);
                 }
+                self.ne.push(self.ne_of(i));
                 self.items.push(Kind::Link { href: h });
                 let k = self.items.len();
                 while self.out.ends_with(' ') {
@@ -846,6 +874,8 @@ pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
         removed: vec![],
         labels: HashMap::new(),
         form_ids: vec![],
+        ne: vec![],
+        js: doc.nodes.iter().any(|n| n.attr("data-ne-id").is_some()),
     };
     // pre-collect <label for=..>
     for (i, n) in doc.nodes.iter().enumerate() {
@@ -886,5 +916,5 @@ pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
         text.push_str(l.trim_start_matches(|c: char| c == ' '));
         text.push('\n');
     }
-    Page { title, text: text.trim().to_string(), items: r.items, controls: r.controls, forms: r.forms, removed: r.removed, visible_flags, stylesheets: vec![] }
+    Page { title, text: text.trim().to_string(), items: r.items, controls: r.controls, forms: r.forms, removed: r.removed, visible_flags, stylesheets: vec![], ne: r.ne }
 }

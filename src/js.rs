@@ -1,0 +1,488 @@
+// Runs a page's scripts in QuickJS against nakedeye's mini page model (dom.js), then hands
+// the resulting HTML back to the normal shield. Scripts get no files, no network except
+// through nakedeye's own HTTP (same cookies, same Tor circuit), and a hard time budget.
+use nakedeye::page::{Doc, Node};
+use nakedeye::weburl::Url;
+use rquickjs::context::EvalOptions;
+use rquickjs::{Context, Ctx, Function, Runtime};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+const DOM_JS_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dom.js.z"));
+
+fn dom_js() -> Vec<u8> {
+    miniz_oxide::inflate::decompress_to_vec_zlib(DOM_JS_Z).unwrap_or_default()
+}
+/// Fetches a URL for a script: (method, url, body, headers) -> (final url, status, content type, body)
+pub type Fetch = Rc<dyn Fn(&str, &str, Option<String>) -> Result<(String, u16, String, Vec<u8>), String>>;
+
+pub struct Session {
+    _rt: Runtime,
+    ctx: Context,
+    deadline: Rc<Cell<Instant>>,
+    pub url: String,
+}
+
+pub struct Outcome {
+    pub html: String,
+    pub nav: Option<Nav>,
+    pub dialogs: Vec<String>,
+    pub ran: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+pub enum Nav {
+    Get(String),
+    Submit { url: String, method: String, pairs: Vec<(String, String)> },
+}
+
+// Trackers and ad networks: skipped, they never draw page content.
+const SKIP: &[&str] = &[
+    "googletagmanager.", "google-analytics.", "doubleclick.", "googlesyndication.", "facebook.net", "connect.facebook", "hotjar.",
+    "segment.com", "segment.io", "clarity.ms", "scorecardresearch.", "quantserve.", "adsystem.", "adservice.", "criteo.", "taboola.",
+    "outbrain.", "newrelic.", "nr-data.", "sentry.io", "browser.sentry-cdn", "intercom.", "hs-scripts.", "hs-analytics.", "mixpanel.",
+    "amplitude.com", "optimizely.", "cookielaw.org", "onetrust.", "cookiebot.", "recaptcha", "hcaptcha.", "turnstile", "plausible.io",
+    "matomo", "fullstory.", "heap.io", "heapanalytics.", "tiktok.com/i18n/pixel", "snap.licdn", "ads-twitter.", "bat.bing.",
+];
+
+pub fn has_scripts(doc: &Doc) -> bool {
+    doc.nodes.iter().any(|n| {
+        n.tag == "script" && {
+            let t = n.attr("type").unwrap_or("").to_ascii_lowercase();
+            t.is_empty() || t.contains("javascript") || t == "module"
+        }
+    }) || doc.nodes.iter().any(|n| n.attrs.iter().any(|(k, _)| k == "onload" && n.tag == "body"))
+}
+
+// ---------- Doc -> JSON tree for dom.js ----------
+fn jstr(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn node_json(doc: &Doc, i: usize, out: &mut String, depth: usize) {
+    let n: &Node = &doc.nodes[i];
+    if n.tag.is_empty() {
+        jstr(out, &n.text);
+        return;
+    }
+    if n.tag == "#comment" {
+        out.push_str("{\"c\":");
+        jstr(out, &n.text);
+        out.push('}');
+        return;
+    }
+    out.push('[');
+    jstr(out, &n.tag);
+    out.push_str(",[");
+    for (k, (a, v)) in n.attrs.iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        jstr(out, a);
+        out.push(',');
+        jstr(out, v);
+        out.push(']');
+    }
+    out.push_str("],[");
+    if depth < 400 {
+        let mut first = true;
+        // raw text elements keep their text as one child
+        if matches!(n.tag.as_str(), "script" | "style" | "textarea" | "title") && !n.text.is_empty() && n.children.is_empty() {
+            jstr(out, &n.text);
+            first = false;
+        }
+        for &c in &n.children {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            node_json(doc, c, out, depth + 1);
+        }
+    }
+    out.push_str("]]");
+}
+
+pub fn doc_json(doc: &Doc) -> String {
+    let mut out = String::from("[");
+    if let Some(root) = doc.nodes.first() {
+        let mut first = true;
+        for &c in &root.children {
+            if doc.nodes[c].tag.is_empty() && doc.nodes[c].text.trim().is_empty() {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            node_json(doc, c, &mut out, 0);
+        }
+    }
+    out.push(']');
+    out
+}
+
+fn wrap_document(doc: &Doc) -> bool {
+    doc.nodes.iter().any(|n| n.tag == "html")
+}
+
+fn parts_json(u: &str) -> String {
+    let (base, hash) = match u.find('#') {
+        Some(i) => (&u[..i], &u[i..]),
+        None => (u, ""),
+    };
+    let Some(p) = Url::parse(base) else { return "{\"error\":1}".into() };
+    let mut s = String::from("{");
+    let (hostname, port) = match p.host.rsplit_once(':') {
+        Some((h, pt)) if pt.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), pt.to_string()),
+        _ => (p.host.clone(), String::new()),
+    };
+    let search = p.query.as_ref().map(|q| format!("?{q}")).unwrap_or_default();
+    let fields = [
+        ("protocol", format!("{}:", p.scheme)),
+        ("host", p.host.clone()),
+        ("hostname", hostname),
+        ("port", port),
+        ("pathname", p.path.clone()),
+        ("search", if search == "?" { String::new() } else { search }),
+        ("hash", if hash == "#" { String::new() } else { hash.to_string() }),
+        ("origin", format!("{}://{}", p.scheme, p.host)),
+    ];
+    for (k, (a, b)) in fields.iter().enumerate() {
+        if k > 0 {
+            s.push(',');
+        }
+        jstr(&mut s, a);
+        s.push(':');
+        jstr(&mut s, b);
+    }
+    s.push('}');
+    s
+}
+
+pub fn join(base: &str, rel: &str) -> String {
+    let rel = rel.trim();
+    if rel.starts_with('#') {
+        return format!("{}{}", base.split('#').next().unwrap_or(base), rel);
+    }
+    let (r, frag) = match rel.find('#') {
+        Some(i) => (&rel[..i], &rel[i..]),
+        None => (rel, ""),
+    };
+    let b = Url::parse(base.split('#').next().unwrap_or(base));
+    match b.and_then(|b| if r.is_empty() { Some(b) } else { b.join(r) }) {
+        Some(u) => format!("{u}{frag}"),
+        None => rel.to_string(),
+    }
+}
+
+fn opts(global: bool) -> EvalOptions {
+    let mut o = EvalOptions::default();
+    o.global = global;
+    o.strict = false;
+    o.promise = false;
+    o
+}
+
+fn exc(ctx: &Ctx) -> String {
+    let e = ctx.catch();
+    if let Some(o) = e.as_object() {
+        let m: String = o.get("message").unwrap_or_default();
+        if !m.is_empty() {
+            return m;
+        }
+    }
+    e.as_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "error".into())
+}
+
+fn json_list(s: &str) -> Vec<String> {
+    match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(serde_json::Value::Array(a)) => a.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        _ => vec![],
+    }
+}
+
+impl Session {
+    fn budget(&self, ms: u64) {
+        self.deadline.set(Instant::now() + Duration::from_millis(ms));
+    }
+
+    fn jobs(&self) {
+        for _ in 0..10_000 {
+            match self._rt.execute_pending_job() {
+                Ok(true) => {}
+                _ => break,
+            }
+        }
+    }
+
+    /// Runs timers (and promise jobs) up to `virtual_ms` of page time.
+    fn settle(&self, virtual_ms: u32) {
+        self.jobs();
+        let limit = self.ctx.with(|ctx| ctx.eval::<f64, _>("performance.now()").unwrap_or(0.0)) + virtual_ms as f64;
+        for _ in 0..600 {
+            if Instant::now() > self.deadline.get() {
+                break;
+            }
+            let ran = self.ctx.with(|ctx| {
+                let f: Function = ctx.globals().get("__tick").ok()?;
+                f.call::<_, i32>((limit,)).ok()
+            });
+            self.jobs();
+            if ran != Some(1) {
+                break;
+            }
+        }
+    }
+
+    fn outcome(&self, ran: usize, failed: usize, skipped: usize) -> Outcome {
+        self.ctx.with(|ctx| {
+            let g = ctx.globals();
+            let call = |name: &str| -> String { g.get::<_, Function>(name).ok().and_then(|f| f.call::<_, String>(()).ok()).unwrap_or_default() };
+            let html = call("__html");
+            let nav_s = call("__nav");
+            let dialogs = json_list(&call("__dialogs"));
+            let nav = if nav_s.is_empty() {
+                None
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&nav_s) {
+                    Ok(serde_json::Value::String(u)) => Some(Nav::Get(u)),
+                    Ok(serde_json::Value::Object(o)) => {
+                        let url = o.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let method = o.get("method").and_then(|v| v.as_str()).unwrap_or("get").to_string();
+                        let pairs = o
+                            .get("body")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str().unwrap_or("").to_string())))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(Nav::Submit { url, method, pairs })
+                    }
+                    _ => None,
+                }
+            };
+            Outcome { html, nav, dialogs, ran, failed, skipped }
+        })
+    }
+
+    /// Loads a page: builds the page model, runs its scripts in order, fires load events and
+    /// lets timers play out for a few seconds of page time.
+    pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, cookie: Rc<dyn Fn(Option<String>) -> String>) -> Option<(Session, Outcome)> {
+        let rt = Runtime::new().ok()?;
+        rt.set_memory_limit(256 << 20);
+        rt.set_max_stack_size(1 << 20);
+        let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(4)));
+        let d2 = deadline.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > d2.get())));
+        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+            rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, _p, reason, handled| {
+                if !handled {
+                    let m = reason.as_object().and_then(|o| o.get::<_, String>("message").ok()).unwrap_or_default();
+                    let st = reason.as_object().and_then(|o| o.get::<_, String>("stack").ok()).unwrap_or_default();
+                    eprintln!("js: unhandled rejection: {m} {}", st.chars().take(400).collect::<String>());
+                }
+            })));
+        }
+        use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays};
+        let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise)>(&rt).ok()?;
+        let s = Session { _rt: rt, ctx, deadline, url: url.to_string() };
+        let ok = s.ctx.with(|ctx| -> rquickjs::Result<()> {
+            let g = ctx.globals();
+            g.set("__url", url)?;
+            g.set("__ua", ua)?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+            g.set("__now0", now)?;
+            g.set("__parse", Function::new(ctx.clone(), |h: String, frag: Option<i32>| {
+                let d = nakedeye::page::parse(&h);
+                let j = doc_json(&d);
+                if frag.unwrap_or(0) == 1 {
+                    // a fragment: drop the html/head/body wrappers the parser may add
+                    return j;
+                }
+                j
+            })?)?;
+            g.set("__join", Function::new(ctx.clone(), |b: String, r: String| join(&b, &r))?)?;
+            g.set("__urlparts", Function::new(ctx.clone(), |u: String| parts_json(&u))?)?;
+            let f2 = fetch.clone();
+            g.set("__fetch", Function::new(ctx.clone(), move |m: String, u: String, body: String, _h: String| {
+                let m = m.to_ascii_lowercase();
+                let body = if m == "get" || m == "head" { None } else { Some(body) };
+                let mut o = String::from("{");
+                match f2(&m, &u, body) {
+                    Ok((fu, st, ct, b)) => {
+                        o.push_str("\"status\":");
+                        o.push_str(&st.to_string());
+                        o.push_str(",\"url\":");
+                        jstr(&mut o, &fu);
+                        o.push_str(",\"ctype\":");
+                        jstr(&mut o, &ct);
+                        o.push_str(",\"body\":");
+                        jstr(&mut o, &String::from_utf8_lossy(&b[..b.len().min(4 << 20)]));
+                    }
+                    Err(e) => {
+                        o.push_str("\"error\":");
+                        jstr(&mut o, &e);
+                    }
+                }
+                o.push('}');
+                o
+            })?)?;
+            let ck = cookie.clone();
+            g.set("__cookie", Function::new(ctx.clone(), move |v: Option<String>| ck(v))?)?;
+            ctx.eval_with_options::<(), _>(dom_js(), opts(true))?;
+            let load: Function = g.get("__load")?;
+            load.call::<_, ()>((doc_json(doc),))?;
+            Ok(())
+        });
+        if let Err(e) = ok {
+            if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                let m = s.ctx.with(|ctx| exc(&ctx));
+                eprintln!("js: page model failed to start: {e} {m}");
+            }
+            return None;
+        }
+        let _ = wrap_document(doc);
+        // run scripts in document order
+        let list: String = s.ctx.with(|ctx| ctx.globals().get::<_, Function>("__scripts").ok()?.call::<_, String>(()).ok())?;
+        let scripts: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap_or_default();
+        let (mut ran, mut failed, mut skipped) = (0usize, 0usize, 0usize);
+        let mut total = 0usize;
+        let started = Instant::now();
+        for sc in scripts.iter().take(60) {
+            let id = sc.get(0).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let module = sc.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+            let code = if let Some(src) = sc.get(1).and_then(|v| v.as_str()) {
+                let full = join(url, src);
+                if SKIP.iter().any(|t| full.contains(t)) || started.elapsed() > Duration::from_secs(10) {
+                    skipped += 1;
+                    continue;
+                }
+                match fetch("get", &full, None) {
+                    Ok((_, st, _, b)) if st < 400 => String::from_utf8_lossy(&b).into_owned(),
+                    _ => {
+                        failed += 1;
+                        continue;
+                    }
+                }
+            } else {
+                sc.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string()
+            };
+            total += code.len();
+            if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                eprintln!("js: run {} ({} bytes)", sc.get(1).and_then(|v| v.as_str()).unwrap_or("inline"), code.len());
+            }
+            if total > (12 << 20) {
+                skipped += 1;
+                continue;
+            }
+            s.budget(3000);
+            let r = s.ctx.with(|ctx| {
+                if let Ok(b) = ctx.globals().get::<_, Function>("__begin") {
+                    let _ = b.call::<_, ()>((id,));
+                }
+                match ctx.eval_with_options::<rquickjs::Value, _>(code, opts(!module)) {
+                    Ok(_) => true,
+                    Err(_) => {
+                        let m = exc(&ctx);
+                        if let Ok(f) = ctx.globals().get::<_, Function>("__err") {
+                            let _ = f.call::<_, ()>((m,));
+                        }
+                        false
+                    }
+                }
+            });
+            s.jobs();
+            if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                eprintln!("js: done ok={r}");
+            }
+            if r {
+                ran += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        s.budget(3000);
+        s.ctx.with(|ctx| {
+            if let Ok(f) = ctx.globals().get::<_, Function>("__ready") {
+                let _ = f.call::<_, ()>(());
+            }
+        });
+        s.settle(5000);
+        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+            let e: String = s.ctx.with(|ctx| ctx.globals().get::<_, Function>("__errors").ok().and_then(|f| f.call::<_, String>(()).ok()).unwrap_or_default());
+            eprintln!("js errors: {}", e.chars().take(3000).collect::<String>());
+        }
+        let out = s.outcome(ran, failed, skipped);
+        Some((s, out))
+    }
+
+    fn act(&self, js: &str, args: (u32, String, String)) -> bool {
+        self.budget(3000);
+        let r = self.ctx.with(|ctx| {
+            let f: Function = ctx.globals().get(js).ok()?;
+            f.call::<_, i32>(args).ok()
+        });
+        self.settle(3000);
+        r == Some(1)
+    }
+
+    pub fn click(&self, id: u32) -> Option<Outcome> {
+        self.ctx.with(|ctx| {
+            let f: Function = ctx.globals().get("__click").ok()?;
+            self.budget(3000);
+            f.call::<_, i32>((id,)).ok()
+        })?;
+        self.settle(3000);
+        Some(self.outcome(0, 0, 0))
+    }
+
+    pub fn set(&self, id: u32, value: &str, check: bool) -> Option<Outcome> {
+        if !self.act("__set", (id, value.to_string(), if check { "check".into() } else { "value".into() })) {
+            return None;
+        }
+        Some(self.outcome(0, 0, 0))
+    }
+
+    pub fn submit(&self, form: u32, submitter: Option<u32>) -> Option<Outcome> {
+        self.budget(3000);
+        let r = self.ctx.with(|ctx| {
+            let f: Function = ctx.globals().get("__submit").ok()?;
+            f.call::<_, i32>((form, submitter.unwrap_or(0))).ok()
+        });
+        self.settle(3000);
+        if r != Some(1) {
+            return None;
+        }
+        Some(self.outcome(0, 0, 0))
+    }
+
+    pub fn set_url(&mut self, u: &str) {
+        self.url = u.to_string();
+        let u = u.to_string();
+        self.ctx.with(|ctx| {
+            if let Ok(f) = ctx.globals().get::<_, Function>("__setUrl") {
+                let _ = f.call::<_, ()>((u,));
+            }
+        });
+    }
+}
+
+#[allow(dead_code)]
+pub fn _unused(_: &RefCell<()>) {}
