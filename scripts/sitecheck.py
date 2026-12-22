@@ -429,6 +429,8 @@ def check(todo, total, rows, binary, exe, out, jobs, min_free):
             record(rows, out, i, u, c_status, c_text, n)
             if rows[-1]["verdict"] in ("partial", "broken", "crash", "error"):
                 why_not(rows[-1], binary, c_status, c_text, n)
+            elif rows[-1]["verdict"] == "good":
+                rows[-1]["places"] = places(n["frames"][:2])
             print(f"  [{i + 1}/{total}] {rows[-1]['verdict']:12s} {rows[-1]['coverage']:4.0%}  {u}", flush=True)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -480,7 +482,11 @@ def why_not(row, binary, c_status, c_text, n):
     row["without_scripts"] = round(judge(c_status, c_text, run_nakedeye(binary, row["url"], ("--no-js",)))[1], 2)
     row["requests"] = [l[4:200] for l in n["log"].split("\n") if l.startswith(("js: request ", "js: fetch failed: "))][:8]
     row["notes"] = [l[:200] for l in n["raw"].split("\n") if l.startswith("[nakedeye] ") and "clean:" not in l][:3]
-    row["source"] = [f"{u.rsplit('/', 1)[-1][-60:]}:{line}:{col}  {source_at(u, line, col)}" for u, line, col in n["frames"]]
+    row["source"] = places(n["frames"])
+
+
+def places(frames):
+    return [f"{u.rsplit('/', 1)[-1][-60:]}:{line}:{col}  {source_at(u, line, col)}" for u, line, col in frames]
 
 
 def report(rows, version, out):
@@ -506,6 +512,10 @@ def report(rows, version, out):
             where.setdefault(e, r["url"])
     lines += ["", "MOST COMMON SCRIPT ERRORS (sites, message, one example)"]
     lines += [f"  {n:3d}  {e}  ({where[e]})" for e, n in errs.most_common(25)]
+    lines += ["", "PLACES THAT FAILED ON PAGES THAT STILL READ WELL"]
+    for r in rows:
+        if r.get("places"):
+            lines += [f"  {r['url']}  {plain(r['script_errors'][0])[:160]}"] + [f"         | at {plain(s)}" for s in r["places"]]
     text = "\n".join(lines)
     open(os.path.join(out, "summary.txt"), "w").write(text + "\n")
     print("\n" + text)

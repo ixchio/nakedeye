@@ -8,7 +8,7 @@ use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declared, Module};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ pub type Fetch = Rc<dyn Fn(&str, &str, Option<String>, &str) -> Result<(String, 
 pub type Prefetch = Rc<dyn Fn(Vec<String>) -> Vec<Option<Vec<u8>>>>;
 
 // what one page (or one click on it) may download
-const MAX_FILES: usize = 400;
+const MAX_FILES: usize = 1000;
 const MAX_BYTES: usize = 32 << 20;
 const MAX_TIME: Duration = Duration::from_secs(20);
 
@@ -34,6 +34,8 @@ struct Web {
     /// import map: (scope, [(specifier, address)]), the most specific scope first
     maps: Vec<(String, Vec<(String, String)>)>,
     got: RefCell<HashMap<String, Vec<u8>>>,
+    /// files already handed to the engine
+    taken: RefCell<HashSet<String>>,
     prefetch: Prefetch,
     deadline: Rc<Cell<Instant>>,
     started: Cell<Instant>,
@@ -74,6 +76,15 @@ impl Web {
         }
     }
 
+    /// The modules a file imports, fetched together before the engine asks for them one at a time.
+    fn ahead(&self, base: &str, code: &str) {
+        let next: Vec<String> = {
+            let taken = self.taken.borrow();
+            imports(code).filter_map(|name| self.resolve(base, name)).filter(|u| !taken.contains(u)).take(100).collect()
+        };
+        self.want(&next);
+    }
+
     /// One file's text, counted against the page's limits.
     fn take(&self, url: &str) -> Option<String> {
         self.want(&[url.to_string()]);
@@ -83,6 +94,7 @@ impl Web {
             eprintln!("js: fetch failed: file {url}{}", if self.spent() { over.as_str() } else { "" });
         }
         let b = b?;
+        self.taken.borrow_mut().insert(url.to_string());
         self.files.set(self.files.get() + 1);
         self.bytes.set(self.bytes.get() + b.len());
         Some(String::from_utf8_lossy(&b).into_owned())
@@ -109,6 +121,19 @@ impl Web {
     }
 }
 
+/// The names a script file imports as it loads: `from "…"` and `import "…"`.
+fn imports(code: &str) -> impl Iterator<Item = &str> {
+    ["from", "import"].into_iter().flat_map(move |word| {
+        code.match_indices(word).filter_map(move |(i, _)| {
+            let rest = code[i + word.len()..].trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let name = rest[1..].split_once(quote)?.0;
+            let file = name.split(['?', '#']).next().unwrap_or(name);
+            (name.len() < 512 && (file.ends_with(".js") || file.ends_with(".mjs"))).then_some(name)
+        })
+    })
+}
+
 struct Names(Rc<Web>);
 impl Resolver for Names {
     fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<String> {
@@ -120,6 +145,7 @@ struct Files(Rc<Web>);
 impl Loader for Files {
     fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, Declared>> {
         let code = self.0.take(name).ok_or_else(|| rquickjs::Error::new_loading(name))?;
+        self.0.ahead(name, &code);
         let m = Module::declare(ctx.clone(), name, code)?;
         if let Ok(meta) = m.meta() {
             let _ = meta.set("url", name);
@@ -531,6 +557,7 @@ impl Session {
             page: url.to_string(),
             maps: import_maps(doc, url),
             got: Default::default(),
+            taken: Default::default(),
             prefetch,
             deadline: deadline.clone(),
             started: Cell::new(Instant::now()),
@@ -639,6 +666,9 @@ impl Session {
                 None => {
                     let code = sc.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let name = if module { format!("{url}#module-{i}") } else { url.to_string() };
+                    if module {
+                        web.ahead(&name, &code);
+                    }
                     s.eval(code, &name, module)
                 }
             };
@@ -854,6 +884,30 @@ mod tests {
         for want in ["query=a=1&amp;b=2:2", "inner-connected", "shadow=true", "sheets=2", "kids=4", "idb=true", "data=é"] {
             assert!(o.html.contains(want), "{want}: {}", o.html);
         }
+    }
+
+    #[test]
+    fn what_single_page_apps_measure_and_style() {
+        let (_, o) = run(r#"<p class=secret>x</p><my-el></my-el><script>
+        var w = (t) => document.body.append(' ' + t);
+        var st = document.createElement('style'); document.head.appendChild(st);
+        st.sheet.insertRule('.secret{display:none}', st.sheet.cssRules.length);
+        var a = new CSSStyleSheet(); a.replaceSync('.adopted{display:none}'); document.adoptedStyleSheets = [a];
+        customElements.define('my-el', class extends HTMLElement { connectedCallback() { this.options = 1; this.form = 2; this.rows = 3; this.textContent = 'own=' + (this.options + this.form + this.rows); } });
+        var r = document.createRange(); r.selectNodeContents(document.body);
+        w('at=' + [document.body.scrollTop + document.body.clientLeft, document.body.namespaceURI.includes('xhtml'), r.getClientRects().length, PerformanceObserver.supportedEntryTypes.length]);
+        </script>"#);
+        for want in [".secret{display:none}</style>", "<style>.adopted{display:none}</style></head>", "own=6", "at=0,true,1,0"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
+    fn static_imports_are_seen() {
+        let code = r#"import{a}from"./a.js";import "./b.js?v=2"; export * from '../c.mjs'; import x from 'lib'; Array.from("./d.js"); import('./e.js')"#;
+        let mut found: Vec<&str> = imports(code).collect();
+        found.sort();
+        assert_eq!(found, ["../c.mjs", "./a.js", "./b.js?v=2"]);
     }
 
     #[test]
