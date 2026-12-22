@@ -88,7 +88,7 @@
     get nextSibling() { var p = this.parentNode; if (!p) return null; return p.childNodes[p.childNodes.indexOf(this) + 1] || null; }
     get previousSibling() { var p = this.parentNode; if (!p) return null; return p.childNodes[p.childNodes.indexOf(this) - 1] || null; }
     get ownerDocument() { return document; }
-    get isConnected() { var n = this; while (n.parentNode) n = n.parentNode; return n === document; }
+    get isConnected() { var n = this; while (n.parentNode || (n.nodeType === 11 && n.host)) n = n.parentNode || n.host; return n === document; }
     getRootNode() { var n = this; while (n.parentNode) n = n.parentNode; return n; }
     hasChildNodes() { return this.childNodes.length > 0; }
     contains(o) { while (o) { if (o === this) return true; o = o.parentNode; } return false; }
@@ -159,6 +159,8 @@
     get childElementCount() { return elems(this).length; }
     get firstElementChild() { return elems(this)[0] || null; }
     get lastElementChild() { var e = elems(this); return e[e.length - 1] || null; }
+    get adoptedStyleSheets() { return this._sheets || (this._sheets = []); }
+    set adoptedStyleSheets(v) { this._sheets = v; }
     querySelector(s) { var m = compile(s), r = null; walk(this, function (e) { if (m(e)) { r = e; return true; } }); return r; }
     querySelectorAll(s) { var m = compile(s); return list(all(this, m)); }
     getElementsByTagName(t) { t = t.toLowerCase(); return list(all(this, function (e) { return t === "*" || e.localName === t; })); }
@@ -177,6 +179,7 @@
     get nodeName() { return "#document-fragment"; }
     getElementById(id) { var r = null; walk(this, function (e) { if (e.id === id) { r = e; return true; } }); return r; }
     get innerHTML() { return this.childNodes.map(ser).join(""); }
+    set innerHTML(h) { var into = this; into.replaceChildren(); build(__parse(String(h), 1)).forEach(function (n) { into.appendChild(n); }); }
   }
 
   class ClassList {
@@ -830,7 +833,7 @@
   // ---------------- things pages expect to exist, even if they can do nothing here ----------------
   function later(f) { addTimer(f, 0, [], false); }
   function quiet(extra) { return Object.assign({ addEventListener: function () {}, removeEventListener: function () {}, dispatchEvent: function () { return true; }, postMessage: function () {}, send: function () {}, close: function () {}, terminate: function () {} }, extra); }
-  function idbRequest() { var r = { result: null, error: new Error("IndexedDB is not available"), readyState: "done", addEventListener: function (t, f) { this["on" + t] = f; }, removeEventListener: function () {} }; later(function () { if (r.onerror) call(r.onerror, r, { target: r, type: "error", preventDefault: function () {} }); }); return r; }
+  function idbRequest() { var r = Object.assign(Object.create(G.IDBRequest.prototype), { result: null, error: new Error("IndexedDB is not available"), readyState: "done", addEventListener: function (t, f) { this["on" + t] = f; }, removeEventListener: function () {} }); later(function () { if (r.onerror) call(r.onerror, r, { target: r, type: "error", preventDefault: function () {} }); }); return r; }
   function MessageChannel() {
     function port() { return { onmessage: null, _f: [], postMessage: function (d) { var p = this._to; later(function () { var e = new Event("message"); e.data = d; if (p.onmessage) call(p.onmessage, p, e); p._f.forEach(function (f) { call(f, p, e); }); }); }, addEventListener: function (t, f) { this._f.push(f); }, removeEventListener: function () {}, start: function () {}, close: function () {} }; }
     this.port1 = port(); this.port2 = port(); this.port1._to = this.port2; this.port2._to = this.port1;
@@ -900,6 +903,12 @@
     else if (body instanceof FormData) { text = body._p.map(function (p) { return '--nakedeye\r\nContent-Disposition: form-data; name="' + p[0].replace(/["\r\n]/g, "_") + '"\r\n\r\n' + p[1] + "\r\n"; }).join("") + "--nakedeye--\r\n"; type = "multipart/form-data; boundary=nakedeye"; }
     else if (body != null) text = String(body);
     if (type && !Object.keys(h).some(function (k) { return k.toLowerCase() === "content-type"; })) h["content-type"] = type;
+    var data = /^data:([^,]*?)(;base64)?,([\s\S]*)$/.exec(url);
+    if (data) {
+      var d = data[3];
+      try { d = data[2] ? decodeURIComponent(escape(b64d(d))) : decodeURIComponent(d); } catch (e) { if (data[2]) d = b64d(d); }
+      return { status: 200, url: String(url), ctype: data[1] || "text/plain", body: d };
+    }
     return JSON.parse(__fetch(method, __join(loc.href, String(url)), text, JSON.stringify({ h: h, c: credentials || "same-origin", m: mode })));
   }
   function fetch(input, init) {
@@ -936,7 +945,7 @@
     constructor(s) {
       this._p = [];
       var self = this;
-      if (s && typeof s === "object") { (Array.isArray(s) ? s : Object.keys(s).map(function (k) { return [k, s[k]]; })).forEach(function (p) { self._p.push([String(p[0]), String(p[1])]); }); return; }
+      if (s && typeof s === "object") { (s[Symbol.iterator] ? Array.from(s) : Object.keys(s).map(function (k) { return [k, s[k]]; })).forEach(function (p) { self._p.push([String(p[0]), String(p[1])]); }); return; }
       String(s || "").replace(/^\?/, "").split("&").forEach(function (kv) { if (!kv) return; var i = kv.indexOf("="), d = function (x) { try { return decodeURIComponent(x.replace(/\+/g, " ")); } catch (e) { return x; } }; self._p.push(i < 0 ? [d(kv), ""] : [d(kv.slice(0, i)), d(kv.slice(i + 1))]); });
     }
     get(k) { var p = this._p.filter(function (x) { return x[0] === k; })[0]; return p ? p[1] : null; }
@@ -946,6 +955,8 @@
     append(k, v) { this._p.push([k, String(v)]); }
     delete(k) { this._p = this._p.filter(function (x) { return x[0] !== k; }); }
     forEach(f) { this._p.forEach(function (p) { f(p[1], p[0]); }); }
+    sort() { this._p.sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }); }
+    get size() { return this._p.length; }
     entries() { return this._p.slice()[Symbol.iterator](); }
     keys() { return this._p.map(function (p) { return p[0]; })[Symbol.iterator](); }
     values() { return this._p.map(function (p) { return p[1]; })[Symbol.iterator](); }
@@ -987,9 +998,11 @@
     }
     return o;
   }
+  var B64 = {};
+  Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/").forEach(function (c, i) { B64[c] = i; });
   function b64d(s) {
-    var c = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", o = "", bits = 0, n = 0; s = String(s).replace(/[^A-Za-z0-9+/]/g, "");
-    for (var i = 0; i < s.length; i++) { bits = (bits << 6) | c.indexOf(s[i]); n += 6; if (n >= 8) { n -= 8; o += String.fromCharCode((bits >> n) & 255); } }
+    var o = "", bits = 0, n = 0; s = String(s).replace(/[^A-Za-z0-9+/]/g, "");
+    for (var i = 0; i < s.length; i++) { bits = ((bits << 6) | B64[s[i]]) & 0xffffff; n += 6; if (n >= 8) { n -= 8; o += String.fromCharCode((bits >> n) & 255); } }
     return o;
   }
 

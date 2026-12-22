@@ -79,7 +79,8 @@ impl Web {
         self.want(&[url.to_string()]);
         let b = self.got.borrow_mut().remove(url).filter(|_| !self.spent());
         if b.is_none() && std::env::var("NAKEDEYE_DEBUG").is_ok() {
-            eprintln!("js: fetch failed: file {url}{}", if self.spent() { " (over this page's download limit)" } else { "" });
+            let over = format!(" (over this page's download limit: {} files, {} bytes)", self.files.get(), self.bytes.get());
+            eprintln!("js: fetch failed: file {url}{}", if self.spent() { over.as_str() } else { "" });
         }
         let b = b?;
         self.files.set(self.files.get() + 1);
@@ -250,12 +251,14 @@ fn node_json(doc: &Doc, i: usize, out: &mut String, depth: usize) {
     out.push_str("]]");
 }
 
-pub fn doc_json(doc: &Doc) -> String {
+/// The parsed tree as the page model reads it. A whole page drops the blank text around <html>;
+/// a piece of markup keeps every space, which frameworks count on when they walk it.
+pub fn doc_json(doc: &Doc, piece: bool) -> String {
     let mut out = String::from("[");
     if let Some(root) = doc.nodes.first() {
         let mut first = true;
         for &c in &root.children {
-            if doc.nodes[c].tag.is_empty() && doc.nodes[c].text.trim().is_empty() {
+            if !piece && doc.nodes[c].tag.is_empty() && doc.nodes[c].text.trim().is_empty() {
                 continue;
             }
             if !first {
@@ -556,15 +559,7 @@ impl Session {
             g.set("__ua", ua)?;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
             g.set("__now0", now)?;
-            g.set("__parse", Function::new(ctx.clone(), |h: String, frag: Option<i32>| {
-                let d = nakedeye::page::parse(&h);
-                let j = doc_json(&d);
-                if frag.unwrap_or(0) == 1 {
-                    // a fragment: drop the html/head/body wrappers the parser may add
-                    return j;
-                }
-                j
-            })?)?;
+            g.set("__parse", Function::new(ctx.clone(), |h: String, frag: Option<i32>| doc_json(&nakedeye::page::parse(&h), frag == Some(1)))?)?;
             g.set("__join", Function::new(ctx.clone(), |b: String, r: String| join(&b, &r))?)?;
             g.set("__urlparts", Function::new(ctx.clone(), |u: String| parts_json(&u))?)?;
             let f2 = fetch.clone();
@@ -579,6 +574,9 @@ impl Session {
                 w2.files.set(w2.files.get() + 1);
                 match r {
                     Ok((fu, st, ct, b)) => {
+                        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                            eprintln!("js: request {m} {u} -> {st}, {} bytes", b.len());
+                        }
                         o.push_str("\"status\":");
                         o.push_str(&st.to_string());
                         o.push_str(",\"url\":");
@@ -603,7 +601,7 @@ impl Session {
             g.set("__cookie", Function::new(ctx.clone(), move |v: Option<String>| ck(v))?)?;
             ctx.eval_with_options::<(), _>(dom_js(), opts(true))?;
             let load: Function = g.get("__load")?;
-            load.call::<_, ()>((doc_json(doc),))?;
+            load.call::<_, ()>((doc_json(doc, false),))?;
             Ok(())
         });
         if let Err(e) = ok {
@@ -839,6 +837,23 @@ mod tests {
             assert!(o.html.contains(want), "{want}: {}", o.html);
         }
         assert!(o.html.contains("three"), "{}", o.html);
+    }
+
+    #[test]
+    fn what_app_frameworks_lean_on() {
+        let (_, o) = run(r#"<div id=h></div><script>
+        var w = (t) => document.body.append(' ' + t);
+        var q = new URLSearchParams(new URLSearchParams('b=2&a=1')); q.sort(); w('query=' + q + ':' + q.size);
+        class In extends HTMLElement { connectedCallback() { this.textContent = 'inner-connected'; } } customElements.define('x-in', In);
+        var s = document.getElementById('h').attachShadow({ mode: 'open' }); s.innerHTML = '<x-in></x-in>'; w('shadow=' + s.firstChild.isConnected);
+        document.adoptedStyleSheets.push(new CSSStyleSheet()); document.adoptedStyleSheets = [...document.adoptedStyleSheets, 1]; w('sheets=' + document.adoptedStyleSheets.length);
+        var p = document.createElement('div'); p.innerHTML = '<b></b> <i></i>\n'; w('kids=' + p.childNodes.length);
+        w('idb=' + (indexedDB.open('x') instanceof IDBRequest));
+        fetch('data:application/json;base64,eyJrIjoiw6kifQ==').then(r => r.json()).then(j => w('data=' + j.k));
+        </script>"#);
+        for want in ["query=a=1&amp;b=2:2", "inner-connected", "shadow=true", "sheets=2", "kids=4", "idb=true", "data=é"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
     }
 
     #[test]

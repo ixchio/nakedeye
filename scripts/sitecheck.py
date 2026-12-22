@@ -460,6 +460,8 @@ def source_at(url, line, col, files={}):
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; nakedeye-sitecheck)"})
             files[url] = urllib.request.urlopen(req, timeout=15).read(8 << 20).decode("utf-8", "replace").split("\n")
         s = files[url][int(line) - 1]
+        if int(col) > len(s) + 1:
+            return f"(we got a different file: its line {line} is only {len(s)} characters)"
         return s[max(0, int(col) - 161):int(col) - 1] + " >>> " + s[int(col) - 1:int(col) + 79]
     except Exception as e:
         return f"(not fetched: {type(e).__name__})"
@@ -476,6 +478,8 @@ def why_not(row, binary, c_status, c_text, n):
     row["missed"] = " ".join(list(dict.fromkeys(w for w in WORD.findall(c_text.lower()) if w not in have))[:30])
     row["read"] = " ".join(n["text"].split())[:240]
     row["without_scripts"] = round(judge(c_status, c_text, run_nakedeye(binary, row["url"], ("--no-js",)))[1], 2)
+    row["requests"] = [l[4:200] for l in n["log"].split("\n") if l.startswith(("js: request ", "js: fetch failed: "))][:8]
+    row["notes"] = [l[:200] for l in n["raw"].split("\n") if l.startswith("[nakedeye] ") and "clean:" not in l][:3]
     row["source"] = [f"{u.rsplit('/', 1)[-1][-60:]}:{line}:{col}  {source_at(u, line, col)}" for u, line, col in n["frames"]]
 
 
@@ -493,6 +497,7 @@ def report(rows, version, out):
         if "without_scripts" in r:
             lines += [f"         | with scripts off: {r['without_scripts']:.0%}", f"         | missed: {plain(r['missed'])}", f"         | read: {plain(r['read'])}"]
             lines += [f"         | at {plain(s)}" for s in r["source"]]
+            lines += [f"         | {plain(s)}" for s in r["requests"] + r["notes"]]
     errs = collections.Counter()
     where = {}
     for r in rows:

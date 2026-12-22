@@ -564,25 +564,22 @@ impl Browser {
                 }
             }
             doc.smuggled = smuggled.clone();
-            let (links, inline) = page::stylesheets(&doc);
-            if self.css {
-                let base = page::base_href(&doc).and_then(|b| u.join(&b)).unwrap_or(u.clone());
-                let urls: Vec<String> = links.iter().filter_map(|l| base.join(l)).map(|x| x.to_string()).take(8).collect();
-                // stylesheets ride the page's own circuit, like Tor Browser's first-party isolation
-                let agent = self.agent_for(&u).unwrap_or_else(|_| self.agent.clone());
-                for c in files(&agent, &u, None, urls, self.tor.is_some(), 2 << 20).into_iter().flatten() {
-                    sheet.add_css(&String::from_utf8_lossy(&c));
-                }
-            }
-            sheet.add_css(&inline);
+            let mut got = vec![];
+            sheet = self.sheet_for(&doc, &u, &mut got);
             let after = page::render(&doc, &sheet);
-            // scripts must never make a page worse: if they wiped most of the text, keep the page as served
-            match before {
-                Some(mut b) if after.text.len() * 2 < page::render(&b, &sheet).text.len() => {
-                    b.smuggled = smuggled.clone();
+            // scripts must never make a page worse: if they wiped or hid most of the text, keep the page
+            // as served, under its own styles and not the ones scripts added
+            let served = before.map(|mut b| {
+                b.smuggled = smuggled.clone();
+                let s = self.sheet_for(&b, &u, &mut got);
+                (page::render(&b, &s), s)
+            });
+            match served {
+                Some((original, s)) if after.text.len() * 2 < original.text.len() => {
+                    sheet = s;
                     session = None;
                     notes.push("[nakedeye] this page's scripts removed most of its text, so you see it as the server sent it".into());
-                    page::render(&b, &sheet)
+                    original
                 }
                 _ => after,
             }
@@ -600,6 +597,28 @@ impl Browser {
         }
         self.cur = Some(Loaded { url: u, status, page, offset: 0, _kind: ctype, sheet, js: session, smuggled, notes });
         self.view()
+    }
+
+    /// The page's style rules: the stylesheets it links (each fetched once, kept in `got`) and its own <style>s.
+    fn sheet_for(&self, doc: &page::Doc, u: &Url, got: &mut Vec<(String, Vec<u8>)>) -> Sheet {
+        let mut sheet = Sheet::default();
+        let (links, inline) = page::stylesheets(doc);
+        if self.css {
+            let base = page::base_href(doc).and_then(|b| u.join(&b)).unwrap_or(u.clone());
+            let urls: Vec<String> = links.iter().filter_map(|l| base.join(l)).map(|x| x.to_string()).take(8).collect();
+            let new: Vec<String> = urls.iter().filter(|x| !got.iter().any(|(y, _)| y == *x)).cloned().collect();
+            if !new.is_empty() {
+                // stylesheets ride the page's own circuit, like Tor Browser's first-party isolation
+                let agent = self.agent_for(u).unwrap_or_else(|_| self.agent.clone());
+                let bodies = files(&agent, u, None, new.clone(), self.tor.is_some(), 2 << 20);
+                got.extend(new.into_iter().zip(bodies).map(|(x, c)| (x, c.unwrap_or_default())));
+            }
+            for (_, c) in urls.iter().filter_map(|x| got.iter().find(|(y, _)| y == x)) {
+                sheet.add_css(&String::from_utf8_lossy(c));
+            }
+        }
+        sheet.add_css(&inline);
+        sheet
     }
 
     /// Where a script (or a scripted form) sent the page.
