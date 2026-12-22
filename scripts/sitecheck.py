@@ -203,8 +203,9 @@ class WS:
 
 
 class Chrome:
-    def __init__(self, exe):
-        self.profile = tempfile.mkdtemp(prefix="sitecheck-chrome-")
+    def __init__(self, exe, scratch):
+        # inside the output folder, not /tmp: a snap-packaged Chromium has its own private /tmp
+        self.profile = tempfile.mkdtemp(prefix="chrome-profile-", dir=scratch)
         args = [exe, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.profile}", "--no-first-run",
                 "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--password-store=basic",
                 "--use-mock-keychain", "--window-size=1366,900", "about:blank"]
@@ -367,15 +368,15 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         ne = dict(zip(sites, pool.map(lambda u: run_nakedeye(binary, u), sites)))
     print("nakedeye done, now Chrome", flush=True)
-    exe = find_chrome(a.chrome)
-    chrome, rows = Chrome(exe), []
+    exe, scratch = find_chrome(a.chrome), os.path.abspath(a.out)
+    chrome, rows = Chrome(exe, scratch), []
     for i, u in enumerate(sites):
         try:
             c_status, c_title, c_text = chrome.read(u)
         except Exception as e:
             c_status, c_title, c_text = 0, "", f"ERROR: {e!r}"
             chrome.close()
-            chrome = Chrome(exe)
+            chrome = Chrome(exe, scratch)
         n = ne[u]
         verdict, coverage, cwords, nwords = judge(c_status, c_text, n)
         rows.append({"url": u, "verdict": verdict, "coverage": round(coverage, 2), "chrome_status": c_status, "status": n["status"],
