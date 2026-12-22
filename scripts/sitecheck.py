@@ -358,6 +358,7 @@ def main():
     ap.add_argument("--out", default="sitecheck-out")
     ap.add_argument("--only", help="a file with one address per line, instead of the built-in list")
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--resume", action="store_true", help="keep the sites already in OUT/results.json and do only the rest")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     binary = os.path.abspath(a.bin) if a.bin else get_binary(os.path.abspath(a.out))
@@ -365,33 +366,49 @@ def main():
     sites = sites[: a.limit]
     version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip()
     print(f"{version} against Chrome on {len(sites)} sites", flush=True)
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        ne = dict(zip(sites, pool.map(lambda u: run_nakedeye(binary, u), sites)))
-    print("nakedeye done, now Chrome", flush=True)
-    exe, scratch = find_chrome(a.chrome), os.path.abspath(a.out)
-    chrome, rows = Chrome(exe, scratch), []
-    for i, u in enumerate(sites):
+    state, rows = os.path.join(a.out, "results.json"), []
+    if a.resume and os.path.exists(state):
         try:
-            c_status, c_title, c_text = chrome.read(u)
-        except Exception as e:
-            c_status, c_title, c_text = 0, "", f"ERROR: {e!r}"
-            chrome.close()
-            chrome = Chrome(exe, scratch)
-        n = ne[u]
-        verdict, coverage, cwords, nwords = judge(c_status, c_text, n)
-        rows.append({"url": u, "verdict": verdict, "coverage": round(coverage, 2), "chrome_status": c_status, "status": n["status"],
-                     "chrome_words": cwords, "words": nwords, "seconds": n["seconds"], "warnings": n["warnings"],
-                     "error": n["error"], "script_errors": n["errors"][:8]})
-        slug = f"{i:03d}-" + re.sub(r"\W+", "-", u.split("//")[1])[:50]
-        if verdict not in ("good",):
-            os.makedirs(os.path.join(a.out, "pages"), exist_ok=True)
-            open(os.path.join(a.out, "pages", slug + ".nakedeye.txt"), "w").write(n["raw"])
-            open(os.path.join(a.out, "pages", slug + ".chrome.txt"), "w").write(c_text)
-            open(os.path.join(a.out, "pages", slug + ".log"), "w").write(n["log"])
-        json.dump(rows, open(os.path.join(a.out, "results.json"), "w"), indent=1)
-        print(f"  [{i + 1}/{len(sites)}] {verdict:12s} {coverage:4.0%}  {u}", flush=True)
-    chrome.close()
+            rows = [r for r in json.load(open(state)) if r["url"] in sites]
+        except ValueError:
+            pass  # cut off mid-write by an older copy of this script: start again
+        print(f"resuming: {len(rows)} already done", flush=True)
+    done = {r["url"] for r in rows}
+    todo = [(i, u) for i, u in enumerate(sites) if u not in done]
+    if todo:
+        check(todo, len(sites), rows, binary, find_chrome(a.chrome), a.out)
     report(rows, version, a.out)
+
+
+def check(todo, total, rows, binary, exe, out):
+    scratch = os.path.abspath(out)
+    chrome = Chrome(exe, scratch)
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        ahead = {u: pool.submit(run_nakedeye, binary, u) for _, u in todo}
+        for i, u in todo:
+            try:
+                c_status, c_title, c_text = chrome.read(u)
+            except Exception as e:
+                c_status, c_title, c_text = 0, "", f"ERROR: {e!r}"
+                chrome.close()
+                chrome = Chrome(exe, scratch)
+            n = ahead[u].result()
+            verdict, coverage, cwords, nwords = judge(c_status, c_text, n)
+            rows.append({"url": u, "verdict": verdict, "coverage": round(coverage, 2), "chrome_status": c_status, "status": n["status"],
+                         "chrome_words": cwords, "words": nwords, "seconds": n["seconds"], "warnings": n["warnings"],
+                         "error": n["error"], "script_errors": n["errors"][:8]})
+            slug = f"{i:03d}-" + re.sub(r"\W+", "-", u.split("//")[1])[:50]
+            if verdict != "good":
+                os.makedirs(os.path.join(out, "pages"), exist_ok=True)
+                open(os.path.join(out, "pages", slug + ".nakedeye.txt"), "w").write(n["raw"])
+                open(os.path.join(out, "pages", slug + ".chrome.txt"), "w").write(c_text)
+                open(os.path.join(out, "pages", slug + ".log"), "w").write(n["log"])
+            # written whole or not at all, so that --resume can trust it after a logout or a reboot
+            with open(os.path.join(out, "results.json.tmp"), "w") as f:
+                json.dump(rows, f, indent=1)
+            os.replace(os.path.join(out, "results.json.tmp"), os.path.join(out, "results.json"))
+            print(f"  [{i + 1}/{total}] {verdict:12s} {coverage:4.0%}  {u}", flush=True)
+    chrome.close()
 
 
 def report(rows, version, out):
