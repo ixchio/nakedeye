@@ -14,7 +14,9 @@ Hidden prompt injections (white-on-white text, off-screen boxes, `display:none`,
 
 **[Try the live demo →](https://ixchio.github.io/nakedeye/)** (the real engine, compiled to WebAssembly, running in your tab)
 
-<img src="assets/demo.gif" alt="Three views of the same web page: what a person sees, what an ordinary AI agent reads with the hidden attack highlighted, and what nakedeye gives the agent with the attack removed" width="900">
+<a href="assets/nakedeye-demo.mp4"><img src="assets/nakedeye-demo.gif" alt="Demo video: an AI agent opens an inbox where one email hides 1-pixel text. nakedeye runs the page's JavaScript, shows only what a person can see, and flags the hidden text." width="720"></a>
+
+<sub>33-second demo on a harmless test inbox · <a href="assets/nakedeye-demo.mp4">full-quality MP4</a></sub>
 
 </div>
 
