@@ -1,0 +1,31 @@
+name: site check
+
+# How well the browser built from this branch reads popular sites, compared with Chrome.
+# The summary is printed in the job log; every page it did not read well is in the "sitecheck" artifact.
+on:
+  push:
+    branches: [real-sites]
+
+permissions:
+  contents: read
+
+jobs:
+  sites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
+      - name: checkout
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - run: cargo build --release --locked
+      - run: python3 scripts/sitecheck.py --bin target/release/nakedeye --jobs 4 --out out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sitecheck
+          path: out
+          retention-days: 14

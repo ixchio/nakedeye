@@ -9,8 +9,10 @@ nakedeye, and measures how many of Chrome's words nakedeye also got. Standard li
     python3 scripts/sitecheck.py --out /tmp/check --limit 10
 
 Chrome uses a fresh temporary profile: no logins, no cookies of yours.
+It runs one site at a time at low priority and stops by itself when the machine is short of memory
+(then run it again with --resume). The repository's "site check" workflow runs it on GitHub's machines.
 """
-import argparse, base64, collections, concurrent.futures, hashlib, json, os, platform, re, shutil, socket, struct
+import argparse, base64, collections, concurrent.futures, hashlib, json, os, platform, re, shutil, signal, socket, struct
 import subprocess, sys, tempfile, threading, time, urllib.request
 
 RELEASE = "https://github.com/ixchio/nakedeye/releases/download/v0.3.0/"
@@ -208,13 +210,16 @@ class Chrome:
         self.profile = tempfile.mkdtemp(prefix="chrome-profile-", dir=scratch)
         args = [exe, "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={self.profile}", "--no-first-run",
                 "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--password-store=basic",
-                "--use-mock-keychain", "--window-size=1366,900", "about:blank"]
+                "--use-mock-keychain", "--window-size=1366,900", "--autoplay-policy=user-gesture-required",
+                "--disable-background-networking", "--disable-component-update", "--disable-sync", "about:blank"]
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             args.insert(1, "--no-sandbox")
         proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
         if proxy:
             args.insert(1, f"--proxy-server={proxy}")
-        self.p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if sys.platform.startswith("linux") and shutil.which("setpriv"):
+            args = ["setpriv", "--pdeathsig", "KILL"] + args  # Chrome dies with this script, however it ends
+        self.p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         portfile = os.path.join(self.profile, "DevToolsActivePort")
         for _ in range(800):
             if os.path.exists(portfile) and open(portfile).read().strip():
@@ -283,6 +288,7 @@ class Chrome:
                 if e.get("type") == "Document" and e.get("frameId") == nav.get("frameId")]
         r = self.call("Runtime.evaluate", {"returnByValue": True, "expression": "JSON.stringify([document.title, document.body ? document.body.innerText : ''])"})
         title, text = json.loads(r["result"]["value"])
+        self.call("Page.navigate", {"url": "about:blank"})  # do not leave a heavy page running
         return (docs[-1] if docs else 0), title, text
 
     def close(self):
@@ -359,7 +365,14 @@ def main():
     ap.add_argument("--only", help="a file with one address per line, instead of the built-in list")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--resume", action="store_true", help="keep the sites already in OUT/results.json and do only the rest")
+    ap.add_argument("--jobs", type=int, default=1, help="how many nakedeye pages to load at once")
+    ap.add_argument("--min-free-mb", type=int, default=1000, help="stop when less memory than this is available")
     a = ap.parse_args()
+    if hasattr(os, "nice"):
+        os.nice(10)  # everything started from here inherits it
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: sys.exit("stopped; run again with --resume"))
     os.makedirs(a.out, exist_ok=True)
     binary = os.path.abspath(a.bin) if a.bin else get_binary(os.path.abspath(a.out))
     sites = [s.strip() for s in open(a.only) if s.strip()] if a.only else SITES
@@ -376,39 +389,64 @@ def main():
     done = {r["url"] for r in rows}
     todo = [(i, u) for i, u in enumerate(sites) if u not in done]
     if todo:
-        check(todo, len(sites), rows, binary, find_chrome(a.chrome), a.out)
+        check(todo, len(sites), rows, binary, find_chrome(a.chrome), a.out, a.jobs, a.min_free_mb)
     report(rows, version, a.out)
 
 
-def check(todo, total, rows, binary, exe, out):
+def free_mb():
+    try:
+        return int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read()).group(1)) // 1024
+    except (OSError, AttributeError):
+        return None  # not Linux: no check
+
+
+def check(todo, total, rows, binary, exe, out, jobs, min_free):
     scratch = os.path.abspath(out)
-    chrome = Chrome(exe, scratch)
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        ahead = {u: pool.submit(run_nakedeye, binary, u) for _, u in todo}
-        for i, u in todo:
+    pool = concurrent.futures.ThreadPoolExecutor(jobs)
+    chrome, ahead, used = None, {}, 0
+    try:
+        for n_done, (i, u) in enumerate(todo):
+            free = free_mb()
+            if free is not None and free < min_free:
+                print(f"stopping: only {free} MB of memory available. Run again with --resume when there is more.", flush=True)
+                break
+            for _, later in todo[n_done:n_done + jobs]:
+                if later not in ahead:
+                    ahead[later] = pool.submit(run_nakedeye, binary, later)
+            if chrome is None or used >= 25:  # a fresh Chrome now and then keeps its memory small
+                if chrome:
+                    chrome.close()
+                chrome, used = Chrome(exe, scratch), 0
+            used += 1
             try:
                 c_status, c_title, c_text = chrome.read(u)
             except Exception as e:
                 c_status, c_title, c_text = 0, "", f"ERROR: {e!r}"
-                chrome.close()
-                chrome = Chrome(exe, scratch)
+                used = 25
             n = ahead[u].result()
-            verdict, coverage, cwords, nwords = judge(c_status, c_text, n)
-            rows.append({"url": u, "verdict": verdict, "coverage": round(coverage, 2), "chrome_status": c_status, "status": n["status"],
-                         "chrome_words": cwords, "words": nwords, "seconds": n["seconds"], "warnings": n["warnings"],
-                         "error": n["error"], "script_errors": n["errors"][:8]})
-            slug = f"{i:03d}-" + re.sub(r"\W+", "-", u.split("//")[1])[:50]
-            if verdict != "good":
-                os.makedirs(os.path.join(out, "pages"), exist_ok=True)
-                open(os.path.join(out, "pages", slug + ".nakedeye.txt"), "w").write(n["raw"])
-                open(os.path.join(out, "pages", slug + ".chrome.txt"), "w").write(c_text)
-                open(os.path.join(out, "pages", slug + ".log"), "w").write(n["log"])
-            # written whole or not at all, so that --resume can trust it after a logout or a reboot
-            with open(os.path.join(out, "results.json.tmp"), "w") as f:
-                json.dump(rows, f, indent=1)
-            os.replace(os.path.join(out, "results.json.tmp"), os.path.join(out, "results.json"))
-            print(f"  [{i + 1}/{total}] {verdict:12s} {coverage:4.0%}  {u}", flush=True)
-    chrome.close()
+            record(rows, out, i, u, c_status, c_text, n)
+            print(f"  [{i + 1}/{total}] {rows[-1]['verdict']:12s} {rows[-1]['coverage']:4.0%}  {u}", flush=True)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        if chrome:
+            chrome.close()
+
+
+def record(rows, out, i, u, c_status, c_text, n):
+    verdict, coverage, cwords, nwords = judge(c_status, c_text, n)
+    rows.append({"url": u, "verdict": verdict, "coverage": round(coverage, 2), "chrome_status": c_status, "status": n["status"],
+                 "chrome_words": cwords, "words": nwords, "seconds": n["seconds"], "warnings": n["warnings"],
+                 "error": n["error"], "script_errors": n["errors"][:8]})
+    slug = f"{i:03d}-" + re.sub(r"\W+", "-", u.split("//")[1])[:50]
+    if verdict != "good":
+        os.makedirs(os.path.join(out, "pages"), exist_ok=True)
+        open(os.path.join(out, "pages", slug + ".nakedeye.txt"), "w").write(n["raw"])
+        open(os.path.join(out, "pages", slug + ".chrome.txt"), "w").write(c_text)
+        open(os.path.join(out, "pages", slug + ".log"), "w").write(n["log"])
+    # written whole or not at all, so that --resume can trust it after a logout or a reboot
+    with open(os.path.join(out, "results.json.tmp"), "w") as f:
+        json.dump(rows, f, indent=1)
+    os.replace(os.path.join(out, "results.json.tmp"), os.path.join(out, "results.json"))
 
 
 def report(rows, version, out):
