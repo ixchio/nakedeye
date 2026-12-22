@@ -4,8 +4,11 @@
 use nakedeye::page::{Doc, Node};
 use nakedeye::weburl::Url;
 use rquickjs::context::EvalOptions;
+use rquickjs::loader::{Loader, Resolver};
+use rquickjs::module::{Declared, Module};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,15 +17,142 @@ const DOM_JS_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dom.js.z"));
 fn dom_js() -> Vec<u8> {
     miniz_oxide::inflate::decompress_to_vec_zlib(DOM_JS_Z).unwrap_or_default()
 }
-/// Fetches a URL for a script: (method, url, body, headers) -> (final url, status, content type, body)
-pub type Fetch = Rc<dyn Fn(&str, &str, Option<String>) -> Result<(String, u16, String, Vec<u8>), String>>;
+/// Fetches a URL for a script: (method, url, body, headers and credentials mode as JSON)
+/// -> (final url, status, content type, body)
+pub type Fetch = Rc<dyn Fn(&str, &str, Option<String>, &str) -> Result<(String, u16, String, Vec<u8>), String>>;
 /// Fetches many script files at once (in parallel), returning each body if it loaded.
-pub type Prefetch = Box<dyn Fn(Vec<String>) -> Vec<Option<Vec<u8>>>>;
+pub type Prefetch = Rc<dyn Fn(Vec<String>) -> Vec<Option<Vec<u8>>>>;
+
+// what one page (or one click on it) may download
+const MAX_FILES: usize = 250;
+const MAX_BYTES: usize = 16 << 20;
+const MAX_TIME: Duration = Duration::from_secs(20);
+
+/// The script files and modules of a page: where names point, what has arrived, what is left.
+struct Web {
+    page: String,
+    /// import map: (scope, [(specifier, address)]), the most specific scope first
+    maps: Vec<(String, Vec<(String, String)>)>,
+    got: RefCell<HashMap<String, Vec<u8>>>,
+    prefetch: Prefetch,
+    deadline: Rc<Cell<Instant>>,
+    started: Cell<Instant>,
+    files: Cell<usize>,
+    bytes: Cell<usize>,
+}
+
+impl Web {
+    fn fresh(&self) {
+        self.started.set(Instant::now());
+        self.files.set(0);
+        self.bytes.set(0);
+    }
+
+    fn spent(&self) -> bool {
+        self.files.get() >= MAX_FILES || self.bytes.get() >= MAX_BYTES || self.started.get().elapsed() >= MAX_TIME
+    }
+
+    /// Downloads what is not here yet, all at once. Time on the network is not the running script's.
+    fn want(&self, urls: &[String]) {
+        let mut missing: Vec<String> = vec![];
+        for u in urls {
+            if !self.got.borrow().contains_key(u) && !missing.contains(u) && !tracker(u) && missing.len() < MAX_FILES {
+                missing.push(u.clone());
+            }
+        }
+        if missing.is_empty() || self.spent() {
+            return;
+        }
+        let t = Instant::now();
+        let bodies = (self.prefetch)(missing.clone());
+        self.deadline.set(self.deadline.get() + t.elapsed());
+        let mut got = self.got.borrow_mut();
+        for (u, b) in missing.into_iter().zip(bodies) {
+            if let Some(b) = b {
+                got.insert(u, b);
+            }
+        }
+    }
+
+    /// One file's text, counted against the page's limits.
+    fn take(&self, url: &str) -> Option<String> {
+        self.want(&[url.to_string()]);
+        let b = self.got.borrow_mut().remove(url)?;
+        if self.spent() {
+            return None;
+        }
+        self.files.set(self.files.get() + 1);
+        self.bytes.set(self.bytes.get() + b.len());
+        Some(String::from_utf8_lossy(&b).into_owned())
+    }
+
+    /// What `import name` means when written in the file at `base`.
+    fn resolve(&self, base: &str, name: &str) -> Option<String> {
+        let base = if base.starts_with("http") { base } else { &self.page };
+        let url = if name.starts_with('/') || name.starts_with("./") || name.starts_with("../") {
+            Some(join(base, name))
+        } else {
+            name.contains("://").then(|| name.to_string())
+        };
+        let key = url.as_deref().unwrap_or(name);
+        for (_, map) in self.maps.iter().filter(|(scope, _)| base.starts_with(scope.as_str())) {
+            if let Some((_, v)) = map.iter().find(|(k, _)| k == key) {
+                return Some(v.clone());
+            }
+            if let Some((k, v)) = map.iter().filter(|(k, _)| k.ends_with('/') && key.starts_with(k.as_str())).max_by_key(|(k, _)| k.len()) {
+                return Some(format!("{v}{}", &key[k.len()..]));
+            }
+        }
+        url
+    }
+}
+
+struct Names(Rc<Web>);
+impl Resolver for Names {
+    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str) -> rquickjs::Result<String> {
+        self.0.resolve(base, name).ok_or_else(|| rquickjs::Error::new_resolving(base, name))
+    }
+}
+
+struct Files(Rc<Web>);
+impl Loader for Files {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
+        let code = self.0.take(name).ok_or_else(|| rquickjs::Error::new_loading(name))?;
+        let m = Module::declare(ctx.clone(), name, code)?;
+        if let Ok(meta) = m.meta() {
+            let _ = meta.set("url", name);
+        }
+        Ok(m)
+    }
+}
+
+fn import_maps(doc: &Doc, page: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out = vec![];
+    for n in doc.nodes.iter().filter(|n| n.tag == "script" && n.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("importmap"))) {
+        let text: String = if n.children.is_empty() { n.text.clone() } else { n.children.iter().map(|&c| doc.nodes[c].text.as_str()).collect() };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let table = |v: &serde_json::Value| -> Vec<(String, String)> {
+            let key = |k: &str| if k.starts_with('/') || k.starts_with('.') { join(page, k) } else { k.to_string() };
+            v.as_object().map(|o| o.iter().filter_map(|(k, v)| Some((key(k), join(page, v.as_str()?)))).collect()).unwrap_or_default()
+        };
+        if let Some(scopes) = v.get("scopes").and_then(|s| s.as_object()) {
+            out.extend(scopes.iter().map(|(scope, m)| (join(page, scope), table(m))));
+        }
+        out.push((String::new(), table(&v["imports"])));
+    }
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    out
+}
+
+fn tracker(url: &str) -> bool {
+    SKIP.iter().any(|t| url.contains(t))
+}
 
 pub struct Session {
     _rt: Runtime,
     ctx: Context,
     deadline: Rc<Cell<Instant>>,
+    web: Rc<Web>,
 }
 
 pub struct Outcome {
@@ -231,7 +361,7 @@ impl Session {
         }
     }
 
-    /// Runs timers (and promise jobs) up to `virtual_ms` of page time.
+    /// Runs timers (and promise jobs, and scripts that scripts add) up to `virtual_ms` of page time.
     fn settle(&self, virtual_ms: u32) {
         self.jobs();
         let limit = self.ctx.with(|ctx| ctx.eval::<f64, _>("performance.now()").unwrap_or(0.0)) + virtual_ms as f64;
@@ -244,10 +374,100 @@ impl Session {
                 f.call::<_, i32>((limit,)).ok()
             });
             self.jobs();
-            if ran != Some(1) {
+            if !self.run_added() && ran != Some(1) {
                 break;
             }
         }
+    }
+
+    /// Runs one script's source. `name` is its address, which imports are resolved against.
+    fn eval(&self, code: String, name: &str, module: bool) -> bool {
+        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+            eprintln!("js: run {name} ({} bytes)", code.len());
+        }
+        self.budget(3000);
+        let ok = self.ctx.with(|ctx| {
+            let mut o = opts(!module);
+            o.filename = Some(name.to_string());
+            match ctx.eval_with_options::<rquickjs::Value, _>(code, o) {
+                Ok(_) => true,
+                Err(_) => {
+                    let m = exc(&ctx);
+                    if let Ok(f) = ctx.globals().get::<_, Function>("__err") {
+                        let _ = f.call::<_, ()>((m,));
+                    }
+                    false
+                }
+            }
+        });
+        self.jobs();
+        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+            eprintln!("js: done ok={ok}");
+        }
+        ok
+    }
+
+    /// Loads a module file (and what it imports) once, however many times it is asked for.
+    fn import(&self, url: &str) -> bool {
+        self.budget(3000);
+        let ok = self.ctx.with(|ctx| {
+            let loaded = Module::import(&ctx, url).and_then(|p| {
+                while ctx.execute_pending_job() {}
+                p.result::<rquickjs::Value>().unwrap_or_else(|| Ok(rquickjs::Value::new_undefined(ctx.clone())))
+            });
+            if loaded.is_ok() {
+                return true;
+            }
+            let m = exc(&ctx);
+            if let Ok(f) = ctx.globals().get::<_, Function>("__err") {
+                let _ = f.call::<_, ()>((format!("{url}: {m}"),));
+            }
+            false
+        });
+        self.jobs();
+        ok
+    }
+
+    fn host(&self, name: &str, id: u32, ok: Option<bool>) {
+        self.ctx.with(|ctx| {
+            if let Ok(f) = ctx.globals().get::<_, Function>(name) {
+                let _ = match ok {
+                    Some(ok) => f.call::<_, ()>((id, ok)),
+                    None => f.call::<_, ()>((id,)),
+                };
+            }
+        });
+    }
+
+    /// Runs the script files that scripts have added since last time. True if there were any.
+    fn run_added(&self) -> bool {
+        let list: String = self.ctx.with(|ctx| ctx.globals().get::<_, Function>("__injected").ok().and_then(|f| f.call::<_, String>(()).ok()).unwrap_or_default());
+        if list.is_empty() {
+            return false;
+        }
+        let added: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap_or_default();
+        let src = |a: &serde_json::Value| a.get(1).and_then(|v| v.as_str()).map(|s| join(&self.web.page, s));
+        self.web.want(&added.iter().filter_map(src).collect::<Vec<_>>());
+        for a in &added {
+            let id = a.get(0).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let module = a.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+            self.host("__begin", id, None);
+            let ok = match src(a) {
+                Some(url) if tracker(&url) => false,
+                Some(url) if module => self.import(&url),
+                Some(url) => match self.web.take(&url) {
+                    Some(code) => {
+                        self.eval(code, &url, false);
+                        true
+                    }
+                    None => false,
+                },
+                None => self.eval(a.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string(), &format!("{}#added-{id}", self.web.page), module),
+            };
+            self.host("__loaded", id, Some(ok));
+            self.jobs();
+        }
+        true
     }
 
     fn outcome(&self, ran: usize, failed: usize, skipped: usize) -> Outcome {
@@ -287,9 +507,20 @@ impl Session {
     /// lets timers play out for a few seconds of page time.
     pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, prefetch: Prefetch, cookie: Rc<dyn Fn(Option<String>) -> String>) -> Option<(Session, Outcome)> {
         let rt = Runtime::new().ok()?;
-        rt.set_memory_limit(256 << 20);
-        rt.set_max_stack_size(1 << 20);
         let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(4)));
+        rt.set_memory_limit(256 << 20);
+        let web = Rc::new(Web {
+            page: url.to_string(),
+            maps: import_maps(doc, url),
+            got: Default::default(),
+            prefetch,
+            deadline: deadline.clone(),
+            started: Cell::new(Instant::now()),
+            files: Cell::new(0),
+            bytes: Cell::new(0),
+        });
+        rt.set_loader(Names(web.clone()), Files(web.clone()));
+        rt.set_max_stack_size(1 << 20);
         let d2 = deadline.clone();
         rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > d2.get())));
         if std::env::var("NAKEDEYE_DEBUG").is_ok() {
@@ -303,7 +534,7 @@ impl Session {
         }
         use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays};
         let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise)>(&rt).ok()?;
-        let s = Session { _rt: rt, ctx, deadline };
+        let s = Session { _rt: rt, ctx, deadline, web: web.clone() };
         let ok = s.ctx.with(|ctx| -> rquickjs::Result<()> {
             let g = ctx.globals();
             g.set("__url", url)?;
@@ -322,11 +553,16 @@ impl Session {
             g.set("__join", Function::new(ctx.clone(), |b: String, r: String| join(&b, &r))?)?;
             g.set("__urlparts", Function::new(ctx.clone(), |u: String| parts_json(&u))?)?;
             let f2 = fetch.clone();
-            g.set("__fetch", Function::new(ctx.clone(), move |m: String, u: String, body: String, _h: String| {
+            let w2 = web.clone();
+            g.set("__fetch", Function::new(ctx.clone(), move |m: String, u: String, body: String, h: String| {
                 let m = m.to_ascii_lowercase();
                 let body = if m == "get" || m == "head" { None } else { Some(body) };
                 let mut o = String::from("{");
-                match f2(&m, &u, body) {
+                let t = Instant::now();
+                let r = if w2.spent() { Err("this page has downloaded enough".into()) } else { f2(&m, &u, body, &h) };
+                w2.deadline.set(w2.deadline.get() + t.elapsed());
+                w2.files.set(w2.files.get() + 1);
+                match r {
                     Ok((fu, st, ct, b)) => {
                         o.push_str("\"status\":");
                         o.push_str(&st.to_string());
@@ -364,73 +600,41 @@ impl Session {
         let list: String = s.ctx.with(|ctx| ctx.globals().get::<_, Function>("__scripts").ok()?.call::<_, String>(()).ok())?;
         let scripts: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap_or_default();
         let (mut ran, mut failed, mut skipped) = (0usize, 0usize, 0usize);
-        // download every external script at once, as a browser does
-        let wanted: Vec<String> = scripts
-            .iter()
-            .take(60)
-            .filter_map(|sc| sc.get(1).and_then(|v| v.as_str()).map(|src| join(url, src)))
-            .filter(|full| !SKIP.iter().any(|t| full.contains(t)))
-            .collect();
-        let mut got: std::collections::HashMap<String, Option<Vec<u8>>> = wanted.iter().cloned().zip(prefetch(wanted.clone())).collect();
-        let mut total = 0usize;
-        let started = Instant::now();
-        for sc in scripts.iter().take(60) {
+        let src = |sc: &serde_json::Value| sc.get(1).and_then(|v| v.as_str()).map(|src| join(url, src));
+        // download every script file (and module the page says it will need) at once, as a browser does
+        let mut wanted: Vec<String> = scripts.iter().filter_map(src).collect();
+        let preload = doc.nodes.iter().filter(|n| n.tag == "link" && n.attr("rel").is_some_and(|r| r.eq_ignore_ascii_case("modulepreload")));
+        wanted.extend(preload.filter_map(|n| n.attr("href")).map(|h| join(url, h)));
+        web.want(&wanted);
+        for (i, sc) in scripts.iter().take(400).enumerate() {
             let id = sc.get(0).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let module = sc.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
-            let code = if let Some(src) = sc.get(1).and_then(|v| v.as_str()) {
-                let full = join(url, src);
-                if SKIP.iter().any(|t| full.contains(t)) || started.elapsed() > Duration::from_secs(10) {
+            s.host("__begin", id, None);
+            let ok = match src(sc) {
+                Some(full) if tracker(&full) => {
                     skipped += 1;
                     continue;
                 }
-                let body = match got.remove(&full) {
-                    Some(b) => b,
-                    None => fetch("get", &full, None).ok().filter(|r| r.1 < 400).map(|r| r.3),
-                };
-                match body {
-                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
-                    None => {
-                        failed += 1;
-                        continue;
-                    }
+                Some(full) if module => s.import(&full),
+                Some(full) => match web.take(&full) {
+                    Some(code) => s.eval(code, &full, false),
+                    None => false,
+                },
+                None => {
+                    let code = sc.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let name = if module { format!("{url}#module-{i}") } else { url.to_string() };
+                    s.eval(code, &name, module)
                 }
-            } else {
-                sc.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string()
             };
-            total += code.len();
-            if std::env::var("NAKEDEYE_DEBUG").is_ok() {
-                eprintln!("js: run {} ({} bytes)", sc.get(1).and_then(|v| v.as_str()).unwrap_or("inline"), code.len());
-            }
-            if total > (12 << 20) {
-                skipped += 1;
-                continue;
-            }
-            s.budget(3000);
-            let r = s.ctx.with(|ctx| {
-                if let Ok(b) = ctx.globals().get::<_, Function>("__begin") {
-                    let _ = b.call::<_, ()>((id,));
-                }
-                match ctx.eval_with_options::<rquickjs::Value, _>(code, opts(!module)) {
-                    Ok(_) => true,
-                    Err(_) => {
-                        let m = exc(&ctx);
-                        if let Ok(f) = ctx.globals().get::<_, Function>("__err") {
-                            let _ = f.call::<_, ()>((m,));
-                        }
-                        false
-                    }
-                }
-            });
-            s.jobs();
-            if std::env::var("NAKEDEYE_DEBUG").is_ok() {
-                eprintln!("js: done ok={r}");
-            }
-            if r {
+            if ok {
                 ran += 1;
             } else {
                 failed += 1;
             }
         }
+        // what those scripts added usually arrives before the page counts as loaded
+        s.budget(3000);
+        s.run_added();
         s.budget(3000);
         s.ctx.with(|ctx| {
             if let Ok(f) = ctx.globals().get::<_, Function>("__ready") {
@@ -447,6 +651,7 @@ impl Session {
     }
 
     fn act(&self, js: &str, args: (u32, String, String)) -> bool {
+        self.web.fresh();
         self.budget(3000);
         let r = self.ctx.with(|ctx| {
             let f: Function = ctx.globals().get(js).ok()?;
@@ -457,6 +662,7 @@ impl Session {
     }
 
     pub fn click(&self, id: u32) -> Option<Outcome> {
+        self.web.fresh();
         self.ctx.with(|ctx| {
             let f: Function = ctx.globals().get("__click").ok()?;
             self.budget(3000);
@@ -474,6 +680,7 @@ impl Session {
     }
 
     pub fn submit(&self, form: u32, submitter: Option<u32>) -> Option<Outcome> {
+        self.web.fresh();
         self.budget(3000);
         let r = self.ctx.with(|ctx| {
             let f: Function = ctx.globals().get("__submit").ok()?;
@@ -491,16 +698,28 @@ impl Session {
 mod tests {
     use super::*;
 
+    fn files(url: &str) -> Option<Vec<u8>> {
+        let body = match url {
+            "http://shop.test/app.js" => "import {a} from './part.js'; import {b} from 'lib'; document.body.append(a + b); import('./late.js').then(m => document.body.append(m.c))",
+            "http://shop.test/part.js" => "export const a = 'from-module ';",
+            "http://shop.test/vendor/lib.js" => "export const b = 'from-import-map ';",
+            "http://shop.test/late.js" => "export const c = 'from-dynamic-import ';",
+            "http://shop.test/chunk.js" => "document.body.append('chunk-ran ')",
+            _ => return None,
+        };
+        Some(body.as_bytes().to_vec())
+    }
+
     fn run(html: &str) -> (Session, Outcome) {
         let doc = nakedeye::page::parse(html);
-        let fetch: Fetch = Rc::new(|_m: &str, u: &str, _b: Option<String>| {
+        let fetch: Fetch = Rc::new(|_m: &str, u: &str, _b: Option<String>, _h: &str| {
             if u.ends_with("/data.json") {
                 Ok((u.to_string(), 200, "application/json".into(), br#"{"items":["kettle","toaster"]}"#.to_vec()))
             } else {
                 Err("offline".into())
             }
         });
-        let pre: Prefetch = Box::new(|v: Vec<String>| v.iter().map(|_| None).collect());
+        let pre: Prefetch = Rc::new(|v: Vec<String>| v.iter().map(|u| files(u)).collect());
         let jar = Rc::new(RefCell::new(String::new()));
         let cookie: Rc<dyn Fn(Option<String>) -> String> = Rc::new(move |v: Option<String>| match v {
             Some(v) => {
@@ -543,6 +762,29 @@ mod tests {
     fn script_navigation_and_cookies() {
         let (_, o) = run(r#"<script>document.cookie='a=1';if(document.cookie.indexOf('a=1')>=0)location.replace('/next#note')</script>"#);
         assert!(matches!(o.nav, Some(Nav::Get(ref u)) if u == "http://shop.test/next#note"));
+    }
+
+    #[test]
+    fn modules_and_import_maps() {
+        let (_, o) = run(r#"<script type="importmap">{"imports":{"lib":"/vendor/lib.js"}}</script><script type="module" src="/app.js"></script><p>x</p>"#);
+        for want in ["from-module", "from-import-map", "from-dynamic-import"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
+    fn scripts_added_by_scripts_run() {
+        let (_, o) = run(r#"<p>x</p><script>var s=document.createElement('script');s.src='/chunk.js';s.onload=()=>document.body.append('loaded ');document.head.appendChild(s);var m=document.createElement('script');m.src='/nope.js';m.onerror=()=>document.body.append('failed ');document.head.appendChild(m);document.body.appendChild(Object.assign(document.createElement('div'),{innerHTML:"<script>document.body.append('NEVER')<\/script>"}))</script>"#);
+        for want in ["chunk-ran", "loaded", "failed"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+        assert!(!o.html.contains("body.append('NEVER')") || !o.html.contains(">NEVER"), "{}", o.html);
+    }
+
+    #[test]
+    fn bare_event_calls_and_scratch_documents() {
+        let (_, o) = run(r#"<p id=p>keep me</p><script>addEventListener('load', () => document.body.append('loaded ')); var d = document.implementation.createHTMLDocument(''); d.body.innerHTML = '<form></form><form></form>'; document.body.append('forms=' + d.body.childNodes.length)</script>"#);
+        assert!(o.html.contains("keep me") && o.html.contains("loaded") && o.html.contains("forms=2"), "{}", o.html);
     }
 
     #[test]

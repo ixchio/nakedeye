@@ -168,6 +168,7 @@ struct Cookie {
     host_only: bool,
     path: String,
     secure: bool,
+    http_only: bool,
 }
 
 #[derive(Default)]
@@ -186,6 +187,7 @@ impl Jar {
             host_only: true,
             path: url.path[..url.path.rfind('/').unwrap_or(0).max(1)].to_string(),
             secure: false,
+            http_only: false,
         };
         let mut expired = false;
         for a in parts {
@@ -209,6 +211,7 @@ impl Jar {
                     }
                 }
                 "secure" => c.secure = true,
+                "httponly" => c.http_only = true,
                 "max-age" => expired = v.parse::<i64>().map_or(false, |x| x <= 0),
                 "expires" => expired = v.contains("1970") || v.contains("Thu, 01 Jan 1970"),
                 _ => {}
@@ -221,10 +224,29 @@ impl Jar {
     }
 
     pub fn header(&self, url: &Url) -> Option<String> {
+        self.cookies(url, false)
+    }
+
+    /// document.cookie: what a page's script may see. HttpOnly cookies stay hidden from it.
+    pub fn script_header(&self, url: &Url) -> Option<String> {
+        self.cookies(url, true)
+    }
+
+    /// A cookie set by a script, which may not replace an HttpOnly one.
+    pub fn script_store(&mut self, url: &Url, header: &str) {
+        let name = header.split('=').next().unwrap_or("").trim();
+        let h = url.host_only();
+        if !self.list.iter().any(|c| c.http_only && c.name == name && (h == c.domain || h.ends_with(&format!(".{}", c.domain)))) {
+            self.store(url, header);
+        }
+    }
+
+    fn cookies(&self, url: &Url, script: bool) -> Option<String> {
         let h = url.host_only();
         let v: Vec<String> = self
             .list
             .iter()
+            .filter(|c| !(script && c.http_only))
             .filter(|c| if c.host_only { h == c.domain } else { h == c.domain || h.ends_with(&format!(".{}", c.domain)) })
             .filter(|c| url.path.starts_with(&c.path))
             .filter(|c| !c.secure || url.scheme == "https")

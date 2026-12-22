@@ -7,6 +7,8 @@
   var G = globalThis;
   var NOW = __now0, CLOCK = 0;
   var ids = 0, timers = [], timerSeq = 0, dialogs = [], navTo = null, errors = [];
+  // injected: scripts added by scripts, waiting for the host to fetch them. registry: custom elements.
+  var booting = false, injected = [], byInjected = {}, registry = {}, defined = {}, upgrading = null, creating = null;
   var VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
   var RAW = /^(script|style|textarea|title|xmp|noscript)$/;
 
@@ -101,7 +103,7 @@
       var list = this._adopt(c), i = ref ? this.childNodes.indexOf(ref) : -1;
       if (i < 0) i = this.childNodes.length;
       for (var j = 0; j < list.length; j++) { list[j].parentNode = this; this.childNodes.splice(i + j, 0, list[j]); }
-      list.forEach(function (n) { n._connected && n._connected(); });
+      if (!booting && this.isConnected) list.forEach(function (n) { if (n.nodeType === 1) connected(n); });
       return c;
     }
     removeChild(c) { var i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } return c; }
@@ -128,7 +130,7 @@
       if (this.nodeType === 3) return document.createTextNode(this.data);
       if (this.nodeType === 8) return document.createComment(this.data);
       if (this.nodeType === 11) n = document.createDocumentFragment();
-      else { n = document.createElement(this.localName); n._a = this._a.map(function (a) { return [a[0], a[1]]; }); if ("_v" in this) n._v = this._v; if (this._content) n._content = this._content.cloneNode(true); }
+      else { n = new Element(this.localName); n._started = this._started; n._a = this._a.map(function (a) { return [a[0], a[1]]; }); if ("_v" in this) n._v = this._v; if (this._content) n._content = this._content.cloneNode(true); }
       if (deep) this.childNodes.forEach(function (c) { n.appendChild(c.cloneNode(true)); });
       return n;
     }
@@ -213,17 +215,38 @@
   var STR = { id: "id", className: "class", title: "title", lang: "lang", dir: "dir", name: "name", alt: "alt", rel: "rel", target: "target", placeholder: "placeholder", htmlFor: "for", role: "role", method: "method", enctype: "enctype", min: "min", max: "max", step: "step", pattern: "pattern", accept: "accept", autocomplete: "autocomplete", charset: "charset", width: "width", height: "height", label: "label" };
 
   class Element extends Parent {
-    constructor(tag) { super(1); this.localName = String(tag).toLowerCase(); this._a = []; }
+    constructor(tag) {
+      super(1);
+      // a custom element's class calls super(): hand it the element being upgraded or created
+      if (upgrading) { var u = upgrading; upgrading = null; return u; }
+      if (tag === undefined) { tag = creating; creating = null; for (var k in registry) if (!tag && registry[k].ctor === new.target) tag = k; }
+      this.localName = String(tag || "unknown").toLowerCase(); this._a = [];
+    }
     get tagName() { return this.localName.toUpperCase(); }
     get nodeName() { return this.tagName; }
-    get attributes() { return list(this._a.map(function (a) { return { name: a[0], value: a[1], nodeName: a[0], nodeValue: a[1] }; })); }
+    get attributes() {
+      var e = this, a = list(this._a.map(function (a) { return { name: a[0], localName: a[0], value: a[1], nodeName: a[0], nodeValue: a[1], specified: true, ownerElement: e }; }));
+      a.forEach(function (x) { if (!(x.name in a)) a[x.name] = x; });
+      a.getNamedItem = function (k) { return a.filter(function (x) { return x.name === String(k).toLowerCase(); })[0] || null; };
+      return a;
+    }
     getAttribute(k) { k = String(k).toLowerCase(); for (var i = 0; i < this._a.length; i++) if (this._a[i][0] === k) return this._a[i][1]; return null; }
     setAttribute(k, v) {
       k = String(k).toLowerCase(); v = String(v);
-      for (var i = 0; i < this._a.length; i++) if (this._a[i][0] === k) { this._a[i][1] = v; return; }
-      this._a.push([k, v]);
+      var old = null, hit = false;
+      for (var i = 0; i < this._a.length && !hit; i++) if (this._a[i][0] === k) { old = this._a[i][1]; this._a[i][1] = v; hit = true; }
+      if (!hit) this._a.push([k, v]);
+      if (this._up) attrChanged(this, k, old, v);
+      else if (k === "src" && this.localName === "script" && this.isConnected) runScript(this);
     }
-    removeAttribute(k) { k = String(k).toLowerCase(); this._a = this._a.filter(function (a) { return a[0] !== k; }); }
+    removeAttribute(k) { k = String(k).toLowerCase(); var old = this.getAttribute(k); this._a = this._a.filter(function (a) { return a[0] !== k; }); if (this._up && old !== null) attrChanged(this, k, old, null); }
+    getAttributeNames() { return this._a.map(function (a) { return a[0]; }); }
+    get relList() { var e = this; return { supports: function () { return true; }, contains: function (t) { return (e.getAttribute("rel") || "").split(/\s+/).indexOf(t) >= 0; }, add: function () {}, remove: function () {} }; }
+    get contentDocument() { return this.localName === "iframe" ? this._doc || (this._doc = newDocument()) : null; }
+    get contentWindow() { if (this.localName !== "iframe") return null; var d = this.contentDocument; return this._win || (this._win = { document: d, location: location, navigator: G.navigator, parent: G, top: G, postMessage: function () {}, addEventListener: function () {}, removeEventListener: function () {} }); }
+    getContext() { return null; } canPlayType() { return ""; } play() { return Promise.resolve(); } pause() {} load() {}
+    showModal() { this.setAttribute("open", ""); } show() { this.setAttribute("open", ""); } close() { this.removeAttribute("open"); }
+    showPopover() {} hidePopover() {} togglePopover() {} setPointerCapture() {} releasePointerCapture() {} getAnimations() { return []; }
     hasAttribute(k) { return this.getAttribute(k) !== null; }
     hasAttributes() { return this._a.length > 0; }
     toggleAttribute(k, f) { var h = this.hasAttribute(k); if (f === undefined) f = !h; if (f) this.setAttribute(k, ""); else this.removeAttribute(k); return f; }
@@ -266,7 +289,7 @@
     get offsetParent() { return this.parentNode; }
     focus() { document.activeElement = this; } blur() {} scrollIntoView() {} scrollTo() {} scroll() {} select() {}
     animate() { return { finished: Promise.resolve(), cancel: function () {}, play: function () {}, pause: function () {}, onfinish: null }; }
-    attachShadow() { var f = document.createElement("ne-shadow"); this.insertBefore(f, this.firstChild); this.shadowRoot = f; return f; }
+    attachShadow() { var f = new Element("ne-shadow"); attach(this, f); this.insertBefore(f, this.firstChild); return f; }
     get href() { var h = this.getAttribute("href"); return h == null ? "" : __join(location.href, h); }
     set href(v) { this.setAttribute("href", v); }
     get src() { var h = this.getAttribute("src"); return h == null ? "" : __join(location.href, h); }
@@ -332,6 +355,13 @@
     Object.defineProperty(Element.prototype, k, {
       get: function () { var v = this.getAttribute(STR[k]); return v === null ? "" : v; },
       set: function (v) { this.setAttribute(STR[k], v); },
+    });
+  });
+
+  "protocol host hostname port pathname search hash origin".split(" ").forEach(function (k) {
+    Object.defineProperty(Element.prototype, k, { configurable: true,
+      get: function () { if (this.localName !== "a" && this.localName !== "area") return undefined; var h = this.getAttribute("href"); if (h == null) return ""; var p = JSON.parse(__urlparts(__join(location.href, h))); return p.error ? "" : p[k]; },
+      set: function (v) { Object.defineProperty(this, k, { value: v, writable: true, configurable: true, enumerable: true }); },
     });
   });
 
@@ -488,13 +518,17 @@
   function mk(t) {
     if (typeof t === "string") return new Text(t);
     if (t.c !== undefined) return new Comment(t.c);
-    var e = document.createElement(t[0]);
+    var shadow = t[0] === "template" && t[1].some(function (a) { return a[0] === "shadowrootmode"; });
+    var e = new Element(shadow ? "ne-shadow" : t[0]);
     e._a = t[1];
+    if (e.localName === "script") e._started = true;
     // template children live in .content, outside the live tree, as in a browser
-    var host = t[0] === "template" ? e.content : e;
-    t[2].forEach(function (c) { var n = mk(c); n.parentNode = host; host.childNodes.push(n); });
+    var host = e.localName === "template" ? e.content : e;
+    t[2].forEach(function (c) { var n = mk(c); n.parentNode = host; host.childNodes.push(n); if (n.localName === "ne-shadow" && host.nodeType === 1) attach(host, n); });
     return e;
   }
+  function attach(host, f) { host.shadowRoot = f; Object.defineProperty(f, "host", { value: host, configurable: true }); }
+  function live(ns) { ns.forEach(function (n) { if (n.nodeType === 1) { if (n.localName === "script") n._started = false; live(n.childNodes); } }); return ns; }
   function ser(n) {
     if (n.nodeType === 3) return n.parentNode && RAW.test(n.parentNode.localName) ? n.data : esc(n.data);
     if (n.nodeType === 8) return "<!--" + n.data + "-->";
@@ -539,14 +573,32 @@
     get characterSet() { return "UTF-8"; } get compatMode() { return "CSS1Compat"; } get contentType() { return "text/html"; }
     get fonts() { return { ready: Promise.resolve(), add: function () {}, load: function () { return Promise.resolve([]); }, check: function () { return true; } }; }
     getElementById(id) { var r = null; id = String(id); walk(this, function (e) { if (e.getAttribute("id") === id) { r = e; return true; } }); return r; }
-    createElement(t) { var e = new Element(t); return e; }
+    createElement(t) {
+      t = String(t).toLowerCase();
+      var d = registry[t];
+      if (d) { creating = t; try { var c = new d.ctor(); c._up = true; return c; } catch (x) { errors.push(errText(x)); } finally { creating = null; } }
+      return new Element(t);
+    }
     createElementNS(_, t) { return this.createElement(t); }
     createTextNode(d) { return new Text(d); }
     createComment(d) { return new Comment(d); }
     createDocumentFragment() { return new DocumentFragment(); }
     createEvent() { return new Event(""); }
-    createRange() { return { selectNodeContents: function () {}, setStart: function () {}, setEnd: function () {}, collapse: function () {}, createContextualFragment: function (h) { var f = new DocumentFragment(); build(__parse(String(h), 1)).forEach(function (n) { f.appendChild(n); }); return f; }, getBoundingClientRect: function () { return { top: 0, left: 0, width: 0, height: 0 }; } }; }
-    createTreeWalker(root) { var a = []; (function w(n) { n.childNodes.forEach(function (c) { a.push(c); w(c); }); })(root); var i = -1; return { currentNode: root, nextNode: function () { i++; this.currentNode = a[i] || null; return this.currentNode; } }; }
+    createRange() { return { selectNodeContents: function () {}, setStart: function () {}, setEnd: function () {}, collapse: function () {}, createContextualFragment: function (h) { var f = new DocumentFragment(); live(build(__parse(String(h), 1))).forEach(function (n) { f.appendChild(n); }); return f; }, getBoundingClientRect: function () { return { top: 0, left: 0, width: 0, height: 0 }; } }; }
+    createTreeWalker(root, show) {
+      show = show === undefined ? -1 : show;
+      return { root: root, currentNode: root, nextNode: function () {
+        var n = this.currentNode;
+        for (;;) {
+          if (n.childNodes.length) n = n.childNodes[0];
+          else { while (n !== root && n && !n.nextSibling) n = n.parentNode; if (!n || n === root) return null; n = n.nextSibling; }
+          if (show & (1 << (n.nodeType - 1))) return (this.currentNode = n);
+        }
+      } };
+    }
+    createNodeIterator(root, show) { return this.createTreeWalker(root, show); }
+    get styleSheets() { return []; } get scrollingElement() { return this.documentElement; }
+    elementFromPoint() { return null; } getAnimations() { return []; }
     importNode(n, d) { return n.cloneNode(d); }
     adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); return n; }
     hasFocus() { return true; }
@@ -554,15 +606,210 @@
     getSelection() { return { toString: function () { return ""; }, removeAllRanges: function () {}, addRange: function () {}, rangeCount: 0 }; }
     execCommand() { return false; }
     write() {
-      var h = Array.prototype.join.call(arguments, ""), s = this.currentScript, ns = build(__parse(h, 1));
+      var h = Array.prototype.join.call(arguments, ""), s = this.currentScript, ns = live(build(__parse(h, 1)));
       var p = s && s.parentNode ? s.parentNode : this.body || this.documentElement, ref = s && s.parentNode ? s.nextSibling : null;
       ns.forEach(function (n) { p.insertBefore(n, ref); });
     }
     writeln() { this.write(Array.prototype.join.call(arguments, "") + "\n"); }
     open() { return this; } close() {}
-    get implementation() { return { createHTMLDocument: function () { return document; }, hasFeature: function () { return true; } }; }
+    get implementation() { return { createHTMLDocument: newDocument, createDocument: function () { return newDocument(); }, hasFeature: function () { return true; } }; }
   }
   var document = new Document();
+
+  // a separate empty document: libraries (jQuery first of all) write test markup into it
+  function newDocument(title) {
+    var d = new Document(), h = new Element("html"), hd = new Element("head"), b = new Element("body");
+    h.appendChild(hd); h.appendChild(b); h.parentNode = d; d.childNodes = [h]; d.readyState = "complete";
+    if (typeof title === "string") { var t = new Element("title"); t.textContent = title; hd.appendChild(t); }
+    return d;
+  }
+
+  // ---------------- what happens when elements join the page ----------------
+  function connected(n) {
+    var t = n.localName;
+    if (t === "script") runScript(n);
+    else if (t === "link") linkLoad(n);
+    else if (registry[t]) upgrade(n);
+    n.childNodes.slice().forEach(function (c) { if (c.nodeType === 1) connected(c); });
+  }
+  // a script added by a script: inline code runs now, a file is queued for the host to fetch
+  function runScript(s) {
+    if (s._started || s.hasAttribute("nomodule")) return;
+    var type = (s.getAttribute("type") || "").toLowerCase(), src = s.getAttribute("src"), module = type === "module";
+    if (type && !module && !/javascript|ecmascript/.test(type)) return;
+    var code = src ? null : s.textContent;
+    if (!src && !code) return;
+    s._started = true;
+    if (src || module) { byInjected[s._id] = s; injected.push([s._id, src, code, module]); return; }
+    var prev = document.currentScript; document.currentScript = s;
+    try { (0, eval)(code); } catch (x) { errors.push(errText(x)); }
+    document.currentScript = prev;
+  }
+  // pages wait for a stylesheet or preload to "load" before they draw; there is nothing to wait for here
+  function linkLoad(l) {
+    if (l._loaded || !l.getAttribute("href") || !/stylesheet|preload|prefetch/.test(l.getAttribute("rel") || "")) return;
+    l._loaded = true;
+    addTimer(function () { l.dispatchEvent(new Event("load")); }, 1, [], false);
+  }
+  function callback(e, name, args) { if (typeof e[name] === "function") try { e[name].apply(e, args || []); } catch (x) { errors.push(errText(x)); } }
+  function attrChanged(e, k, old, v) { var d = registry[e.localName]; if (d && d.observed.indexOf(k) >= 0) callback(e, "attributeChangedCallback", [k, old, v, null]); }
+  function upgrade(e) {
+    var d = registry[e.localName];
+    if (!e._up) {
+      e._up = true;
+      Object.setPrototypeOf(e, d.ctor.prototype);
+      upgrading = e;
+      try { new d.ctor(); } catch (x) { errors.push(errText(x)); }
+      upgrading = null;
+      d.observed.forEach(function (a) { var v = e.getAttribute(a); if (v !== null) attrChanged(e, a, null, v); });
+    }
+    if (e.isConnected) callback(e, "connectedCallback");
+  }
+  var customElements = {
+    define: function (name, ctor) {
+      name = String(name).toLowerCase();
+      if (registry[name]) return;
+      registry[name] = { ctor: ctor, observed: [].concat(ctor.observedAttributes || []) };
+      var found = []; walk(document, function (e) { if (e.localName === name) found.push(e); }); found.forEach(upgrade);
+      if (defined[name]) defined[name].r(ctor);
+    },
+    get: function (n) { return registry[n] && registry[n].ctor; },
+    getName: function (c) { for (var k in registry) if (registry[k].ctor === c) return k; return null; },
+    whenDefined: function (n) {
+      if (registry[n]) return Promise.resolve(registry[n].ctor);
+      if (!defined[n]) { var r, p = new Promise(function (res) { r = res; }); defined[n] = { p: p, r: r }; }
+      return defined[n].p;
+    },
+    upgrade: function () {},
+  };
+
+  // ---------------- streams (frameworks hydrate from them) ----------------
+  class ReadableStream {
+    constructor(src) {
+      var s = this;
+      this._src = src || {}; this._q = []; this._wait = []; this._done = false; this._err = null; this.locked = false;
+      this._ctl = { enqueue: function (c) { s._q.push(c); s._flush(); }, close: function () { s._done = true; s._flush(); }, error: function (e) { s._err = e || new Error("stream failed"); s._flush(); }, desiredSize: 1 };
+      if (this._src.start) try { this._src.start(this._ctl); } catch (e) { this._ctl.error(e); }
+    }
+    _flush() {
+      while (this._wait.length && (this._q.length || this._done || this._err)) {
+        var w = this._wait.shift();
+        if (this._q.length) w[0]({ value: this._q.shift(), done: false }); else if (this._err) w[1](this._err); else w[0]({ value: undefined, done: true });
+      }
+    }
+    _read() {
+      var s = this;
+      return new Promise(function (res, rej) {
+        s._wait.push([res, rej]); s._flush();
+        if (s._wait.length && s._src.pull && !s._pulling) {
+          s._pulling = true;
+          Promise.resolve(s._src.pull(s._ctl)).then(function () { s._pulling = false; s._flush(); }, s._ctl.error);
+        }
+      });
+    }
+    getReader() { var s = this; s.locked = true; return { read: function () { return s._read(); }, releaseLock: function () { s.locked = false; }, cancel: function () { return s.cancel(); }, closed: Promise.resolve() }; }
+    cancel() { this._done = true; this._q = []; this._flush(); return Promise.resolve(); }
+    _each(f) { var r = this.getReader(); return (function next() { return r.read().then(function (x) { if (!x.done) return Promise.resolve(f(x.value)).then(next); }); })(); }
+    pipeTo(d) { var w = d.getWriter(); return this._each(function (v) { return w.write(v); }).then(function () { return w.close(); }); }
+    pipeThrough(t) { this.pipeTo(t.writable); return t.readable; }
+    tee() {
+      var a = new ReadableStream(), b = new ReadableStream();
+      this._each(function (v) { a._ctl.enqueue(v); b._ctl.enqueue(v); }).then(function () { a._ctl.close(); b._ctl.close(); }, function (e) { a._ctl.error(e); b._ctl.error(e); });
+      return [a, b];
+    }
+    [Symbol.asyncIterator]() { var r = this.getReader(); return { next: function () { return r.read(); }, return: function () { return Promise.resolve({ done: true }); }, [Symbol.asyncIterator]: function () { return this; } }; }
+  }
+  class WritableStream {
+    constructor(sink) { this._s = sink || {}; this._p = Promise.resolve(); if (this._s.start) this._s.start({ error: function () {} }); }
+    getWriter() {
+      var w = this, s = this._s;
+      return { write: function (c) { return (w._p = w._p.then(function () { return s.write && s.write(c, {}); })); }, close: function () { return (w._p = w._p.then(function () { return s.close && s.close(); })); }, abort: function (e) { return Promise.resolve(s.abort && s.abort(e)); }, releaseLock: function () {}, ready: Promise.resolve(), closed: Promise.resolve() };
+    }
+  }
+  class TransformStream {
+    constructor(t) {
+      t = t || {};
+      var out = (this.readable = new ReadableStream());
+      var c = { enqueue: function (x) { out._ctl.enqueue(x); }, terminate: function () { out._ctl.close(); }, error: function (e) { out._ctl.error(e); } };
+      if (t.start) t.start(c);
+      this.writable = new WritableStream({ write: function (x) { return t.transform ? t.transform(x, c) : c.enqueue(x); }, close: function () { return Promise.resolve(t.flush && t.flush(c)).then(c.terminate); } });
+    }
+  }
+  function TextEncoder() {}
+  TextEncoder.prototype.encode = function (s) { var b = unescape(encodeURIComponent(s === undefined ? "" : String(s))), a = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; };
+  function TextDecoder() { this._rest = []; }
+  TextDecoder.prototype.decode = function (a, o) {
+    var b = a ? (a instanceof ArrayBuffer ? new Uint8Array(a) : new Uint8Array(a.buffer, a.byteOffset, a.byteLength)) : [], r = this._rest, out = "", part = [];
+    var n = r.length + b.length, at = function (i) { return i < r.length ? r[i] : b[i - r.length]; };
+    for (var i = 0; i < n; ) {
+      var c = at(i), k = c < 128 ? 1 : c >= 240 ? 4 : c >= 224 ? 3 : c >= 192 ? 2 : 1;
+      if (i + k > n) break;
+      var cp = k === 1 ? (c < 128 ? c : 65533) : c & (127 >> k);
+      for (var j = 1; j < k; j++) cp = (cp << 6) | (at(i + j) & 63);
+      i += k;
+      if (cp > 65535) { cp -= 65536; part.push(55296 | (cp >> 10), 56320 | (cp & 1023)); } else part.push(cp);
+      if (part.length > 8000) { out += String.fromCharCode.apply(null, part); part = []; }
+    }
+    var keep = []; if (o && o.stream) for (; i < n; i++) keep.push(at(i));
+    this._rest = keep;
+    return out + String.fromCharCode.apply(null, part);
+  };
+
+  // ---------------- Intl: plain US English, enough for a page to print its dates and numbers ----------------
+  var MONTHS = "January February March April May June July August September October November December".split(" ");
+  function fmtDate(d, o) {
+    d = d === undefined ? new Date() : new Date(+d); o = o || {};
+    if (isNaN(+d)) return "Invalid Date";
+    var day = d.getUTCDate(), y = d.getUTCFullYear(), m = d.getUTCMonth(), out;
+    var time = o.hour || o.minute || o.timeStyle, date = !time || o.year || o.month || o.day || o.dateStyle;
+    var mon = o.month === "long" || o.dateStyle === "long" || o.dateStyle === "full" ? MONTHS[m] : o.month === "short" || o.dateStyle === "medium" ? MONTHS[m].slice(0, 3) : "";
+    out = !date ? "" : mon ? mon + (o.day || o.dateStyle ? " " + day + "," : "") + (o.year || o.dateStyle || (!o.month && !o.day) ? " " + y : "") : o.year && !o.month && !o.day ? "" + y : (m + 1) + "/" + day + (o.month && !o.year ? "" : "/" + y);
+    if (time) { var h = d.getUTCHours(), mm = d.getUTCMinutes(); out += (out ? ", " : "") + (h % 12 || 12) + ":" + (mm < 10 ? "0" : "") + mm + (h < 12 ? " AM" : " PM"); }
+    return out.replace(/,$/, "");
+  }
+  function fmtNum(n, o) {
+    n = Number(n); o = o || {};
+    if (!isFinite(n)) return String(n);
+    var suffix = "", prefix = "";
+    if (o.style === "percent") { n *= 100; suffix = "%"; }
+    if (o.style === "currency") prefix = { USD: "$", EUR: "\u20ac", GBP: "\u00a3", INR: "\u20b9", JPY: "\u00a5" }[o.currency] || o.currency + " ";
+    if (o.notation === "compact") { var u = ["", "K", "M", "B", "T"], i = 0; while (Math.abs(n) >= 1000 && i < 4) { n /= 1000; i++; } n = +n.toFixed(Math.abs(n) < 10 ? 1 : 0); suffix = u[i] + suffix; }
+    var max = o.maximumFractionDigits, min = o.minimumFractionDigits;
+    if (min === undefined) min = o.style === "currency" ? 2 : 0;
+    if (max === undefined) max = Math.max(min, o.style === "percent" ? 0 : o.style === "currency" ? 2 : 3);
+    var p = Math.abs(n).toFixed(Math.min(20, max)).split("."), frac = p[1] || "";
+    while (frac.length > min && frac.charAt(frac.length - 1) === "0") frac = frac.slice(0, -1);
+    var whole = o.useGrouping === false ? p[0] : p[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return (n < 0 && +(p[0] + "." + frac) ? "-" : "") + prefix + whole + (frac ? "." + frac : "") + suffix;
+  }
+  function formatter(make) {
+    var F = function (l, o) { if (!(this instanceof F)) return new F(l, o); o = o || {}; Object.assign(this, make(o)); this.resolvedOptions = function () { return Object.assign({ locale: "en-US", timeZone: "UTC", calendar: "gregory", numberingSystem: "latn", pluralCategories: ["one", "other"] }, o); }; };
+    F.supportedLocalesOf = function (l) { return [].concat(l || []); };
+    return F;
+  }
+  var Intl = {
+    DateTimeFormat: formatter(function (o) { var f = function (d) { return fmtDate(d, o); }; return { format: f, formatToParts: function (d) { return [{ type: "literal", value: f(d) }]; }, formatRange: function (a, b) { return f(a) + " - " + f(b); } }; }),
+    NumberFormat: formatter(function (o) { var f = function (n) { return fmtNum(n, o); }; return { format: f, formatToParts: function (n) { return [{ type: "integer", value: f(n) }]; } }; }),
+    Collator: formatter(function () { return { compare: function (a, b) { return String(a).localeCompare(String(b)); } }; }),
+    PluralRules: formatter(function () { return { select: function (n) { return Number(n) === 1 ? "one" : "other"; } }; }),
+    RelativeTimeFormat: formatter(function () { return { format: function (v, u) { var a = Math.abs(v), w = a + " " + String(u).replace(/s$/, "") + (a === 1 ? "" : "s"); return v < 0 ? w + " ago" : "in " + w; } }; }),
+    ListFormat: formatter(function () { return { format: function (l) { l = Array.from(l); return l.length < 2 ? l.join("") : l.slice(0, -1).join(", ") + " and " + l[l.length - 1]; } }; }),
+    Segmenter: formatter(function () { return { segment: function (s) { var i = 0; return Array.from(String(s)).map(function (c) { var r = { segment: c, index: i, input: s }; i += c.length; return r; }); } }; }),
+    DisplayNames: formatter(function () { return { of: function (c) { return String(c); } }; }),
+    Locale: function (t) { var p = String(t).split("-"); this.language = p[0]; this.region = p[1]; this.baseName = String(t); this.toString = function () { return String(t); }; this.maximize = this.minimize = function () { return this; }; },
+    getCanonicalLocales: function (l) { return [].concat(l || []); },
+    supportedValuesOf: function () { return []; },
+  };
+
+  // ---------------- things pages expect to exist, even if they can do nothing here ----------------
+  function later(f) { addTimer(f, 0, [], false); }
+  function quiet(extra) { return Object.assign({ addEventListener: function () {}, removeEventListener: function () {}, dispatchEvent: function () { return true; }, postMessage: function () {}, send: function () {}, close: function () {}, terminate: function () {} }, extra); }
+  function idbRequest() { var r = { result: null, error: new Error("IndexedDB is not available"), readyState: "done", addEventListener: function (t, f) { this["on" + t] = f; }, removeEventListener: function () {} }; later(function () { if (r.onerror) call(r.onerror, r, { target: r, type: "error", preventDefault: function () {} }); }); return r; }
+  function MessageChannel() {
+    function port() { return { onmessage: null, _f: [], postMessage: function (d) { var p = this._to; later(function () { var e = new Event("message"); e.data = d; if (p.onmessage) call(p.onmessage, p, e); p._f.forEach(function (f) { call(f, p, e); }); }); }, addEventListener: function (t, f) { this._f.push(f); }, removeEventListener: function () {}, start: function () {}, close: function () {} }; }
+    this.port1 = port(); this.port2 = port(); this.port1._to = this.port2; this.port2._to = this.port1;
+  }
+  function DOMException(m, n) { var e = new Error(m); e.name = n || "Error"; return e; }
 
   // ---------------- window ----------------
   var loc = { href: __url };
@@ -598,8 +845,22 @@
     entries() { var m = this.m; return Object.keys(m).map(function (k) { return [k, m[k]]; })[Symbol.iterator](); }
     [Symbol.iterator]() { return this.entries(); }
   }
+  class Request {
+    constructor(u, i) {
+      var from = u instanceof Request ? u : null;
+      Object.assign(this, from, i);
+      this.url = from ? from.url : __join(loc.href, String(u));
+      this.method = String(this.method || "GET").toUpperCase();
+      this.headers = new Headers(this.headers);
+      if (!this.signal) this.signal = new AbortController().signal;
+    }
+    clone() { return new Request(this); }
+  }
+  function AbortController() { var s = (this.signal = { aborted: false, reason: undefined, addEventListener: function () {}, removeEventListener: function () {}, throwIfAborted: function () {} }); this.abort = function () {}; return this; }
+  var AbortSignal = { timeout: function () { return new AbortController().signal; }, any: function () { return new AbortController().signal; }, abort: function () { return new AbortController().signal; } };
   class Response {
     constructor(body, o) { o = o || {}; this._b = body == null ? "" : String(body); this.status = o.status || 200; this.ok = this.status >= 200 && this.status < 300; this.headers = new Headers(o.headers); this.url = o.url || ""; this.statusText = ""; this.redirected = false; this.type = "basic"; }
+    get body() { var b = this._b; return this._s || (this._s = new ReadableStream({ start: function (c) { if (b) c.enqueue(new TextEncoder().encode(b)); c.close(); } })); }
     text() { return Promise.resolve(this._b); }
     json() { var b = this._b; return new Promise(function (r, j) { try { r(JSON.parse(b)); } catch (e) { j(e); } }); }
     blob() { return Promise.resolve({ size: this._b.length, type: "", text: function () { return Promise.resolve(""); } }); }
@@ -613,22 +874,22 @@
     if (b instanceof FormData) return b._p.map(function (p) { return encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1]); }).join("&");
     return String(b);
   }
-  function hostFetch(method, url, body, headers) {
-    var r = JSON.parse(__fetch(method, __join(loc.href, String(url)), bodyStr(body), JSON.stringify(headers || {})));
-    return r;
+  function hostFetch(method, url, body, headers, credentials) {
+    return JSON.parse(__fetch(method, __join(loc.href, String(url)), bodyStr(body), JSON.stringify({ h: headers || {}, c: credentials || "same-origin" })));
   }
   function fetch(input, init) {
-    init = init || {};
-    var url = typeof input === "string" ? input : input && input.url ? input.url : String(input);
-    var h = init.headers ? new Headers(init.headers).m : {};
+    var from = input instanceof Request ? input : null;
+    init = Object.assign({}, from, init);
+    var url = from ? from.url : String(input);
+    var h = new Headers(init.headers).m;
     return new Promise(function (res, rej) {
-      var r = hostFetch((init.method || "GET").toUpperCase(), url, init.body, h);
+      var r = hostFetch(String(init.method || "GET").toUpperCase(), url, init.body, h, init.credentials);
       if (r.error) rej(new TypeError("Failed to fetch")); else res(new Response(r.body, { status: r.status, headers: { "content-type": r.ctype }, url: r.url }));
     });
   }
   class XMLHttpRequest extends Target {
     constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ""; this.response = ""; this.responseType = ""; this._h = {}; this.upload = new Target(); this.withCredentials = false; this.timeout = 0; this.responseURL = ""; this.statusText = ""; }
-    open(m, u) { this._m = m; this._u = u; this.readyState = 1; }
+    open(m, u, a) { this._m = m; this._u = u; this._sync = a === false; this.readyState = 1; }
     setRequestHeader(k, v) { this._h[k] = v; }
     getResponseHeader(k) { return String(k).toLowerCase() === "content-type" ? this._ct || null : null; }
     getAllResponseHeaders() { return this._ct ? "content-type: " + this._ct + "\r\n" : ""; }
@@ -636,13 +897,14 @@
     abort() {}
     send(b) {
       var x = this;
-      setTimeout(function () {
-        var r = hostFetch(String(x._m || "GET").toUpperCase(), x._u, b, x._h);
+      var go = function () {
+        var r = hostFetch(String(x._m || "GET").toUpperCase(), x._u, b, x._h, x.withCredentials ? "include" : "same-origin");
         x.readyState = 4; x.status = r.error ? 0 : r.status; x._ct = r.ctype; x.responseText = r.body || ""; x.responseURL = r.url || ""; x.statusText = r.error ? "" : "OK";
         x.response = x.responseType === "json" ? (function () { try { return JSON.parse(x.responseText); } catch (e) { return null; } })() : x.responseText;
         var ev = function (t) { var e = new Event(t); e.target = x; x._fire(e); };
         ev("readystatechange"); ev(r.error ? "error" : "load"); ev("loadend");
-      }, 0);
+      };
+      if (this._sync) go(); else setTimeout(go, 0);
     }
   }
   class URLSearchParams {
@@ -708,15 +970,25 @@
 
   var W = {
     window: G, self: G, top: G, parent: G, frames: G, globalThis: G, document: document, location: location,
-    navigator: { userAgent: __ua, language: "en-US", languages: ["en-US", "en"], platform: "Linux x86_64", cookieEnabled: true, onLine: true, webdriver: false, hardwareConcurrency: 4, maxTouchPoints: 0, vendor: "", doNotTrack: "1", sendBeacon: function () { return true; }, clipboard: { writeText: function () { return Promise.resolve(); } }, serviceWorker: undefined, userAgentData: undefined },
+    navigator: { userAgent: __ua, appVersion: __ua.replace(/^Mozilla\//, ""), appName: "Netscape", product: "Gecko", language: "en-US", languages: ["en-US", "en"], platform: "Linux x86_64", cookieEnabled: true, onLine: true, webdriver: false, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, vendor: "", doNotTrack: "1", plugins: [], mimeTypes: [], pdfViewerEnabled: false, javaEnabled: function () { return false; }, sendBeacon: function () { return true; }, clipboard: { writeText: function () { return Promise.resolve(); } }, serviceWorker: undefined, userAgentData: undefined },
     screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24, orientation: { type: "landscape-primary" } },
     innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: "", closed: false, isSecureContext: true, origin: "",
     history: { length: 1, state: null, pushState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, replaceState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, back: function () {}, forward: function () {}, go: function () {}, scrollRestoration: "auto" },
     localStorage: Storage(), sessionStorage: Storage(),
     Node: Node, Element: Element, HTMLElement: Element, ShadowRoot: DocumentFragment, NodeList: Array, HTMLCollection: Array, DOMParser: function () { this.parseFromString = function (h) { var d = new Document(); var html = document.createElement("html"); build(__parse(String(h), 1)).forEach(function (n) { html.appendChild(n); }); html.parentNode = d; d.childNodes = [html]; return d; }; }, SVGElement: Element, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: Target,
     Event: Event, CustomEvent: CustomEvent, UIEvent: Event, MouseEvent: Event, KeyboardEvent: Event, FocusEvent: Event, InputEvent: Event, PointerEvent: Event, PopStateEvent: Event, HashChangeEvent: Event, ErrorEvent: Event, MessageEvent: Event, ProgressEvent: Event,
-    Headers: Headers, Response: Response, Request: function (u, i) { this.url = u; Object.assign(this, i || {}); }, fetch: fetch, XMLHttpRequest: XMLHttpRequest,
-    URL: URL, URLSearchParams: URLSearchParams, FormData: FormData, Blob: function (p) { this.size = (p || []).join("").length; }, File: function () {}, FileReader: function () {}, AbortController: function () { this.signal = { aborted: false, addEventListener: function () {} }; this.abort = function () {}; },
+    Headers: Headers, Response: Response, Request: Request, fetch: fetch, XMLHttpRequest: XMLHttpRequest,
+    URL: URL, URLSearchParams: URLSearchParams, FormData: FormData, Blob: function (p) { this.size = (p || []).join("").length; }, File: function () {}, FileReader: function () {}, AbortController: AbortController, AbortSignal: AbortSignal,
+    ReadableStream: ReadableStream, WritableStream: WritableStream, TransformStream: TransformStream, TextEncoder: TextEncoder, TextDecoder: TextDecoder, Intl: Intl, MessageChannel: MessageChannel, DOMException: DOMException,
+    TextDecoderStream: function () { var d = new TextDecoder(); return new TransformStream({ transform: function (x, c) { c.enqueue(d.decode(x, { stream: true })); } }); },
+    TextEncoderStream: function () { var e = new TextEncoder(); return new TransformStream({ transform: function (x, c) { c.enqueue(e.encode(x)); } }); },
+    structuredClone: function (v) { return v === undefined ? v : JSON.parse(JSON.stringify(v)); },
+    reportError: function (e) { errors.push(errText(e)); },
+    indexedDB: { open: idbRequest, deleteDatabase: idbRequest, databases: function () { return Promise.resolve([]); }, cmp: function () { return 0; } }, IDBKeyRange: { only: function (v) { return v; }, bound: function () { return null; }, lowerBound: function () { return null; }, upperBound: function () { return null; } },
+    WebSocket: function (u) { return quiet({ url: u, readyState: 0 }); }, EventSource: function (u) { return quiet({ url: u, readyState: 0 }); }, Worker: function () { return quiet(); }, BroadcastChannel: function (n) { return quiet({ name: n }); },
+    Notification: { permission: "denied", requestPermission: function () { return Promise.resolve("denied"); } },
+    CSSStyleSheet: function () { this.cssRules = []; this.insertRule = function () { return 0; }; this.deleteRule = this.replaceSync = function () {}; this.replace = function () { return Promise.resolve(this); }; },
+    visualViewport: quiet({ width: 1280, height: 800, scale: 1, offsetTop: 0, offsetLeft: 0, pageTop: 0, pageLeft: 0 }),
     setTimeout: function (f, ms) { return addTimer(f, ms, Array.prototype.slice.call(arguments, 2), false); },
     setInterval: function (f, ms) { return addTimer(f, ms, Array.prototype.slice.call(arguments, 2), true); },
     clearTimeout: clearTimer, clearInterval: clearTimer,
@@ -727,27 +999,32 @@
     getComputedStyle: function (e) { var m = e && e.getAttribute ? parseStyle(e.getAttribute("style")) : {}; return new Proxy({ getPropertyValue: function (k) { return m[k] || ""; } }, { get: function (t, k) { if (k in t) return t[k]; if (k === "display") return m.display || "block"; if (k === "visibility") return m.visibility || "visible"; return typeof k === "string" ? m[kebab(k)] || "" : undefined; } }); },
     matchMedia: function (q) { var w = /max-width:\s*(\d+)/.exec(q), mn = /min-width:\s*(\d+)/.exec(q); var r = w ? 1280 <= +w[1] : mn ? 1280 >= +mn[1] : /prefers-color-scheme:\s*light|screen|all/.test(q) && !/reduce|dark|print/.test(q); return { matches: !!r, media: q, addListener: function () {}, removeListener: function () {}, addEventListener: function () {}, removeEventListener: function () {}, onchange: null }; },
     IntersectionObserver: function (cb) { return Obs(cb); }, ResizeObserver: function (cb) { return Obs(null); }, MutationObserver: function () { return { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } }; }, PerformanceObserver: function () { return { observe: function () {}, disconnect: function () {} }; },
-    customElements: { define: function () {}, get: function () { return undefined; }, whenDefined: function () { return Promise.resolve(); } },
-    performance: { now: function () { return CLOCK; }, mark: function () {}, measure: function () {}, getEntriesByType: function () { return []; }, getEntriesByName: function () { return []; }, timing: { navigationStart: NOW }, timeOrigin: NOW },
-    crypto: { getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; }, randomUUID: function () { return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, function (c) { return (c ^ (Math.random() * 16) >> (c / 4)).toString(16); }); } },
+    customElements: customElements,
+    performance: { now: function () { return CLOCK; }, mark: function () {}, measure: function () {}, clearMarks: function () {}, clearMeasures: function () {}, getEntries: function () { return []; }, getEntriesByType: function (t) { return t === "navigation" ? [{ type: "navigate", name: __url, entryType: t, startTime: 0, duration: 0, responseStart: 0, responseEnd: 0, domInteractive: 0, domContentLoadedEventEnd: 0, loadEventStart: 0, loadEventEnd: 0, activationStart: 0, transferSize: 0 }] : []; }, getEntriesByName: function () { return []; }, addEventListener: function () {}, timing: { navigationStart: NOW, fetchStart: NOW, responseStart: NOW, responseEnd: NOW, domInteractive: NOW, domContentLoadedEventStart: NOW, domContentLoadedEventEnd: NOW, loadEventStart: NOW, loadEventEnd: NOW }, navigation: { type: 0 }, timeOrigin: NOW },
+    crypto: { getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; }, randomUUID: function () { return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, function (c) { return (c ^ (Math.random() * 16) >> (c / 4)).toString(16); }); }, subtle: { digest: function () { return Promise.reject(new Error("not available")); } } },
     btoa: b64e, atob: b64d,
     alert: function (m) { dialogs.push("alert: " + m); }, confirm: function (m) { dialogs.push("confirm: " + m); return true; }, prompt: function (m) { dialogs.push("prompt: " + m); return null; },
     open: function (u) { if (u) navTo = __join(loc.href, String(u)); return null; }, close: function () {}, print: function () {}, focus: function () {}, blur: function () {}, stop: function () {},
-    scrollTo: function () {}, scrollBy: function () {}, scroll: function () {}, postMessage: function () {}, getSelection: function () { return document.getSelection(); },
+    scrollTo: function () {}, scrollBy: function () {}, scroll: function () {}, getSelection: function () { return document.getSelection(); },
+    postMessage: function (d) { later(function () { var e = new Event("message"); e.data = d; e.source = G; e.origin = location.origin; G.dispatchEvent(e); }); },
     console: { log: function () {}, info: function () {}, warn: function () {}, error: function () {}, debug: function () {}, trace: function () {}, dir: function () {}, table: function () {}, group: function () {}, groupEnd: function () {}, groupCollapsed: function () {}, time: function () {}, timeEnd: function () {}, assert: function () {}, count: function () {} },
     Image: function () { return document.createElement("img"); }, Option: function (t, v) { var o = document.createElement("option"); o.textContent = t || ""; if (v !== undefined) o.setAttribute("value", v); return o; },
     XPathEvaluator: function () { this.evaluate = function () { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; } }; }; this.createExpression = function () { return { evaluate: this.evaluate }; }; },
     XPathResult: { ORDERED_NODE_SNAPSHOT_TYPE: 7, FIRST_ORDERED_NODE_TYPE: 9, ANY_TYPE: 0 },
     NodeFilter: { SHOW_ALL: -1, SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     CSS: { supports: function () { return false; }, escape: function (s) { return String(s).replace(/([^\w-])/g, "\\$1"); } },
-    TextEncoder: function () { this.encode = function (s) { return new Uint8Array(unescape(encodeURIComponent(s)).split("").map(function (c) { return c.charCodeAt(0); })); }; },
-    TextDecoder: function () { this.decode = function (a) { try { return decodeURIComponent(escape(String.fromCharCode.apply(null, a || []))); } catch (e) { return ""; } }; },
   };
   "Anchor Area Audio Base Body BR Button Canvas Data DataList Details Dialog Div DList Embed FieldSet Form Frame FrameSet Head Heading HR Html IFrame Image Input Label Legend LI Link Map Media Menu Meta Meter Mod Object OList OptGroup Option Output Paragraph Param Picture Pre Progress Quote Script Select Slot Source Span Style Table TableCaption TableCell TableCol TableRow TableSection Template TextArea Time Title Track UList Unknown Video".split(" ").forEach(function (n) { W["HTML" + n + "Element"] = Element; });
-  W.SVGSVGElement = Element; W.SVGGraphicsElement = Element; W.MathMLElement = Element; W.CharacterData = Node; W.Attr = Object; W.Range = Object; W.Selection = Object; W.Window = Object; W.Location = Object; W.Storage = Object; W.History = Object; W.Navigator = Object; W.Screen = Object;
+  W.SVGSVGElement = Element; W.SVGGraphicsElement = Element; W.MathMLElement = Element; W.CharacterData = Node; W.DOMTokenList = ClassList; W.MutationRecord = W.NamedNodeMap = W.DOMStringMap = W.CSSStyleDeclaration = W.CSSRule = W.CSSStyleRule = W.StyleSheet = W.MediaList = W.DOMRect = W.DOMRectReadOnly = W.FileList = W.DataTransfer = W.TreeWalker = W.NodeIterator = W.MessagePort = W.IDBRequest = W.IDBDatabase = W.IDBTransaction = W.IDBObjectStore = W.IDBIndex = W.IDBCursor = function () {};
+  "Touch Wheel Drag Clipboard Animation Transition Submit PromiseRejection BeforeUnload Storage Composition Close MediaQueryList PageTransition SecurityPolicyViolation".split(" ").forEach(function (n) { W[n + "Event"] = Event; });
+  "ELEMENT ATTRIBUTE TEXT CDATA_SECTION ENTITY_REFERENCE ENTITY PROCESSING_INSTRUCTION COMMENT DOCUMENT DOCUMENT_TYPE DOCUMENT_FRAGMENT".split(" ").forEach(function (n, i) { Node[n + "_NODE"] = Node.prototype[n + "_NODE"] = i + 1; });
+  "UNSENT OPENED HEADERS_RECEIVED LOADING DONE".split(" ").forEach(function (n, i) { XMLHttpRequest[n] = XMLHttpRequest.prototype[n] = i; });
+  W.Attr = Object; W.Range = Object; W.Selection = Object; W.Window = Object; W.Location = Object; W.Storage = Object; W.History = Object; W.Navigator = Object; W.Screen = Object;
   Object.keys(W).forEach(function (k) { try { G[k] = W[k]; } catch (e) {} });
-  Target.prototype.constructor; // window events: give the global object the listener methods
-  ["addEventListener", "removeEventListener", "dispatchEvent", "_fire"].forEach(function (k) { G[k] = Target.prototype[k]; });
+  "onabort onblur onchange onclick onerror onfocus onhashchange oninput onkeydown onkeyup onload onmessage onmousedown onmousemove onmouseup onpagehide onpageshow onpopstate onreset onresize onscroll onstorage onsubmit onunload".split(" ").forEach(function (k) { if (!(k in G)) G[k] = null; });
+  // window events. Scripts call addEventListener() bare, with no `this`: that means the window.
+  ["addEventListener", "removeEventListener", "dispatchEvent"].forEach(function (k) { var f = Target.prototype[k]; G[k] = function () { return f.apply(this == null ? G : this, arguments); }; });
+  G._fire = Target.prototype._fire;
   G.Date = (function (D) {
     function ND(a, b, c, d, e, f, g) { if (!(this instanceof ND)) return new D(NOW + CLOCK).toString(); if (arguments.length === 0) return new D(NOW + CLOCK); return new (Function.prototype.bind.apply(D, [null].concat(Array.prototype.slice.call(arguments))))(); }
     ND.prototype = D.prototype; ND.now = function () { return NOW + CLOCK; }; ND.parse = D.parse; ND.UTC = D.UTC;
@@ -756,6 +1033,7 @@
 
   // ---------------- host entry points ----------------
   G.__load = function (tree) {
+    booting = true;
     var nodes = build(tree), html = nodes.filter(function (n) { return n.localName === "html"; })[0];
     if (!html) { html = document.createElement("html"); nodes.forEach(function (n) { html.appendChild(n); }); }
     html.parentNode = document; document.childNodes = [html];
@@ -771,16 +1049,22 @@
       });
       html.appendChild(body);
     }
+    booting = false;
   };
   G.__scripts = function () {
-    // classic scripts in document order: [id, src|null, code|null]
-    return JSON.stringify(document.getElementsByTagName("script").filter(function (s) {
-      var t = (s.getAttribute("type") || "").toLowerCase();
-      return (!t || /javascript|ecmascript|^module$/.test(t)) && !s.hasAttribute("nomodule");
-    }).map(function (s) { return [s._id, s.getAttribute("src"), s.getAttribute("src") ? null : s.textContent, (s.getAttribute("type") || "").toLowerCase() === "module"]; }));
+    // [id, src|null, code|null, is a module], in the order a browser runs them: modules and deferred files last
+    var now = [], after = [];
+    document.getElementsByTagName("script").forEach(function (s) {
+      var t = (s.getAttribute("type") || "").toLowerCase(), src = s.getAttribute("src"), m = t === "module";
+      if ((t && !m && !/javascript|ecmascript/.test(t)) || s.hasAttribute("nomodule")) return;
+      (m || (src && s.hasAttribute("defer")) ? after : now).push([s._id, src, src ? null : s.textContent, m]);
+    });
+    return JSON.stringify(now.concat(after));
   };
   G.__byId = function (id) { var r = null; if (document._id === id) return document; walk(document, function (e) { if (e._id === id) { r = e; return true; } }); return r; };
-  G.__begin = function (id) { document.currentScript = __byId(id); };
+  G.__begin = function (id) { document.currentScript = byInjected[id] || __byId(id); };
+  G.__injected = function () { if (!injected.length) return ""; var q = injected; injected = []; return JSON.stringify(q); };
+  G.__loaded = function (id, ok) { document.currentScript = null; var s = byInjected[id]; delete byInjected[id]; if (s) s.dispatchEvent(new Event(ok ? "load" : "error")); };
   G.__ready = function () {
     document.currentScript = null;
     document.readyState = "interactive";

@@ -489,7 +489,8 @@ impl<'a> R<'a> {
             return;
         }
         let tag = n.tag.clone();
-        if SKIP.contains(&tag.as_str()) {
+        // (a <template shadowrootmode> is a declarative shadow root: people see what is in it)
+        if SKIP.contains(&tag.as_str()) && !(tag == "template" && n.attr("shadowrootmode").is_some()) {
             if tag == "iframe" {
                 if let Some(src) = n.attr("src") {
                     let src = src.to_string();
