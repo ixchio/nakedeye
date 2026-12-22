@@ -127,6 +127,8 @@ struct Ask<'a> {
     credentials: String,
     /// a form the page posts: the browser goes there, no script reads the answer
     form: bool,
+    /// mode: "no-cors", where the request goes out but the answer stays closed
+    opaque: bool,
 }
 
 fn private_ip(ip: IpAddr) -> bool {
@@ -253,7 +255,7 @@ fn http(agent_for: &dyn Fn(&Url) -> Result<ureq::Agent, String>, jar: &RefCell<J
             own.push(("Cookie", c));
         }
         let res = if method == "post" {
-            if !chose("content-type") {
+            if !script && !chose("content-type") {
                 own.push(("Content-Type", "application/x-www-form-urlencoded"));
             }
             own.iter().fold(agent.post(&us), |rq, (k, v)| rq.header(*k, *v)).send(body.clone().unwrap_or_default().as_bytes())
@@ -282,6 +284,9 @@ fn http(agent_for: &dyn Fn(&Url) -> Result<ureq::Agent, String>, jar: &RefCell<J
         }
         // another site's answer is only the script's to read if that site says so
         if let Some(a) = ask.filter(|_| cross && script) {
+            if a.opaque {
+                return Ok((String::new(), 0, String::new(), vec![]));
+            }
             let h = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
             let (allow, own) = (h("access-control-allow-origin"), a.page.origin());
             let ok = if cookies { allow == own && h("access-control-allow-credentials") == "true" } else { allow == "*" || allow == own };
@@ -471,7 +476,7 @@ impl Browser {
     }
 
     fn fetch(&self, method: &str, url: &str, body: Option<String>) -> Result<(String, u16, String, Vec<u8>), String> {
-        let ask = self.form_from.as_ref().map(|page| Ask { page, headers: vec![], credentials: String::new(), form: true });
+        let ask = self.form_from.as_ref().map(|page| Ask { page, headers: vec![], credentials: String::new(), form: true, opaque: false });
         http(&|u: &Url| self.agent_for(u), &self.jar, self.tor.as_ref().map(|t| (t.host.clone(), t.port)), method, url, body, ask.as_ref())
     }
 
@@ -494,7 +499,7 @@ impl Browser {
         std::rc::Rc::new(move |m: &str, u: &str, body: Option<String>, wants: &str| {
             let v: serde_json::Value = serde_json::from_str(wants).unwrap_or_default();
             let headers = v["h"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
-            let ask = Ask { page: &page, headers, credentials: v["c"].as_str().unwrap_or("same-origin").to_string(), form: false };
+            let ask = Ask { page: &page, headers, credentials: v["c"].as_str().unwrap_or("same-origin").to_string(), form: false, opaque: v["m"] == "no-cors" };
             let a = agent.clone();
             let is_tor = tor.is_some();
             let pick = move |x: &Url| -> Result<ureq::Agent, String> {

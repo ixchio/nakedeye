@@ -4,7 +4,7 @@
 use nakedeye::page::{Doc, Node};
 use nakedeye::weburl::Url;
 use rquickjs::context::EvalOptions;
-use rquickjs::loader::{Loader, Resolver};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declared, Module};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use std::cell::{Cell, RefCell};
@@ -77,10 +77,11 @@ impl Web {
     /// One file's text, counted against the page's limits.
     fn take(&self, url: &str) -> Option<String> {
         self.want(&[url.to_string()]);
-        let b = self.got.borrow_mut().remove(url)?;
-        if self.spent() {
-            return None;
+        let b = self.got.borrow_mut().remove(url).filter(|_| !self.spent());
+        if b.is_none() && std::env::var("NAKEDEYE_DEBUG").is_ok() {
+            eprintln!("js: fetch failed: file {url}{}", if self.spent() { " (over this page's download limit)" } else { "" });
         }
+        let b = b?;
         self.files.set(self.files.get() + 1);
         self.bytes.set(self.bytes.get() + b.len());
         Some(String::from_utf8_lossy(&b).into_owned())
@@ -109,14 +110,14 @@ impl Web {
 
 struct Names(Rc<Web>);
 impl Resolver for Names {
-    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str) -> rquickjs::Result<String> {
+    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<String> {
         self.0.resolve(base, name).ok_or_else(|| rquickjs::Error::new_resolving(base, name))
     }
 }
 
 struct Files(Rc<Web>);
 impl Loader for Files {
-    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, Declared>> {
         let code = self.0.take(name).ok_or_else(|| rquickjs::Error::new_loading(name))?;
         let m = Module::declare(ctx.clone(), name, code)?;
         if let Ok(meta) = m.meta() {
@@ -276,7 +277,16 @@ fn parts_json(u: &str) -> String {
         Some(i) => (&u[..i], &u[i..]),
         None => (u, ""),
     };
-    let Some(p) = Url::parse(base) else { return "{\"error\":1}".into() };
+    let Some(p) = Url::parse(base) else {
+        // about:blank, data:, mailto: and the like
+        return match base.split_once(':') {
+            Some((s, rest)) if s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && !matches!(s, "http" | "https" | "ws" | "wss" | "ftp") => {
+                let v = serde_json::json!({"opaque": true, "protocol": format!("{s}:"), "host": "", "hostname": "", "port": "", "pathname": rest, "search": "", "hash": hash, "origin": "null"});
+                v.to_string()
+            }
+            _ => "{\"error\":1}".into(),
+        };
+    };
     let mut s = String::from("{");
     let (hostname, port) = match p.host.rsplit_once(':') {
         Some((h, pt)) if pt.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), pt.to_string()),
@@ -347,18 +357,22 @@ fn json_list(s: &str) -> Vec<String> {
     }
 }
 
+/// Runs the queued promise jobs. One that throws does not stop the ones after it.
+fn drain(ctx: &Ctx, deadline: &Cell<Instant>) {
+    for _ in 0..64 {
+        if ctx.drain_jobs().is_ok() || Instant::now() > deadline.get() {
+            break;
+        }
+    }
+}
+
 impl Session {
     fn budget(&self, ms: u64) {
         self.deadline.set(Instant::now() + Duration::from_millis(ms));
     }
 
     fn jobs(&self) {
-        for _ in 0..10_000 {
-            match self._rt.execute_pending_job() {
-                Ok(true) => {}
-                _ => break,
-            }
-        }
+        self.ctx.with(|ctx| drain(&ctx, &self.deadline));
     }
 
     /// Runs timers (and promise jobs, and scripts that scripts add) up to `virtual_ms` of page time.
@@ -412,7 +426,7 @@ impl Session {
         self.budget(3000);
         let ok = self.ctx.with(|ctx| {
             let loaded = Module::import(&ctx, url).and_then(|p| {
-                while ctx.execute_pending_job() {}
+                drain(&ctx, &self.deadline);
                 p.result::<rquickjs::Value>().unwrap_or_else(|| Ok(rquickjs::Value::new_undefined(ctx.clone())))
             });
             if loaded.is_ok() {
@@ -532,8 +546,8 @@ impl Session {
                 }
             })));
         }
-        use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays};
-        let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise)>(&rt).ok()?;
+        use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays, WeakRef};
+        let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise, WeakRef)>(&rt).ok()?;
         let s = Session { _rt: rt, ctx, deadline, web: web.clone() };
         let ok = s.ctx.with(|ctx| -> rquickjs::Result<()> {
             let g = ctx.globals();
@@ -574,6 +588,9 @@ impl Session {
                         jstr(&mut o, &String::from_utf8_lossy(&b[..b.len().min(4 << 20)]));
                     }
                     Err(e) => {
+                        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                            eprintln!("js: fetch failed: {e}");
+                        }
                         o.push_str("\"error\":");
                         jstr(&mut o, &e);
                     }
@@ -785,6 +802,24 @@ mod tests {
     fn bare_event_calls_and_scratch_documents() {
         let (_, o) = run(r#"<p id=p>keep me</p><script>addEventListener('load', () => document.body.append('loaded ')); var d = document.implementation.createHTMLDocument(''); d.body.innerHTML = '<form></form><form></form>'; document.body.append('forms=' + d.body.childNodes.length)</script>"#);
         assert!(o.html.contains("keep me") && o.html.contains("loaded") && o.html.contains("forms=2"), "{}", o.html);
+    }
+
+    #[test]
+    fn what_sites_expect_of_a_browser() {
+        let (_, o) = run(r#"<p id=p>x</p><input id=i><canvas id=c></canvas><script>
+        var w = (t) => document.body.append(' ' + t);
+        var i = document.getElementById('i');
+        w('types=' + [i instanceof HTMLInputElement, i instanceof HTMLIFrameElement, i instanceof HTMLElement, document.head instanceof HTMLHeadElement]);
+        class A extends HTMLAnchorElement {} customElements.define('x-a', A); var a = new A(); w('sub=' + [a instanceof A, i instanceof A, a instanceof HTMLElement]);
+        var g = document.getElementById('c').getContext('2d'); g.fillStyle = 'red'; g.fillRect(0, 0, 1, 1); g.createLinearGradient(0, 0, 1, 1).addColorStop(0, 'red'); w('canvas-' + g.measureText('ab').width);
+        w('url=' + [new URL('/docs', 'a://').pathname, new URL('about:blank').href, new URL('/q?z=1', window.origin).href, new URL('r', document.baseURI).href, new URL('a://').href]);
+        w('workers-' + [typeof navigator.serviceWorker.getRegistration, typeof navigator.permissions.query]);
+        location.href = 'about:blank';
+        </script>"#);
+        for want in ["types=true,false,true,true", "sub=true,false,true", "canvas-14", "url=/docs,about:blank,http://shop.test/q?z=1,http://shop.test/r,a://", "workers-function,function"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+        assert!(o.nav.is_none());
     }
 
     #[test]

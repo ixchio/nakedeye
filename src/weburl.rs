@@ -82,7 +82,8 @@ impl Url {
         if let Some(at) = host.rfind('@') {
             host = host[at + 1..].to_string(); // drop user:pass@
         }
-        if host.is_empty() || !host.is_ascii() || host.contains(' ') {
+        // (only web addresses need a host: apps build paths on bases like a://)
+        if (host.is_empty() && matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp")) || !host.is_ascii() || host.contains(' ') {
             return None;
         }
         let tail = &rest[hend..];

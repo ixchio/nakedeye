@@ -334,7 +334,7 @@ def run_nakedeye(binary, url):
                 errors += json.loads(l[11:])
             except ValueError:
                 errors.append(l[11:300])
-        elif l.startswith("js: unhandled rejection: ") or l.startswith("js: page model failed"):
+        elif l.startswith(("js: unhandled rejection: ", "js: page model failed", "js: fetch failed: ")):
             errors.append(l[4:300])
     if code not in (0,):
         errors.insert(0, f"nakedeye exited with {code}: {err.strip().splitlines()[-1][:200] if err.strip() else ''}")
