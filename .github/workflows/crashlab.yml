@@ -1,0 +1,51 @@
+name: crash lab
+
+# Temporary: which change stops the script engine crashing on these sites?
+on:
+  push:
+    branches: [crashlab]
+
+permissions:
+  contents: read
+
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: checkout
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: build the variants
+        run: |
+          mkdir -p lab
+          cargo build --release --locked && cp target/release/nakedeye lab/base
+          cp src/js.rs js.rs.orig
+          sed -i '/rt.set_interrupt_handler/d' src/js.rs
+          cargo build --release --locked && cp target/release/nakedeye lab/nointr
+          cp js.rs.orig src/js.rs
+          git apply lab-qjs015.patch
+          cargo build --release && cp target/release/nakedeye lab/newer
+          git apply -R lab-qjs015.patch
+          rustup toolchain install nightly-2026-12-08 --profile minimal --component rust-src
+          CC=clang RUSTFLAGS=-Zsanitizer=address CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_LTO=false \
+            cargo +nightly-2026-12-08 build --release -Zbuild-std=std,panic_abort --target x86_64-unknown-linux-gnu
+          cp target/x86_64-unknown-linux-gnu/release/nakedeye lab/asan
+      - name: run the crashing sites
+        run: |
+          export ASAN_SYMBOLIZER_PATH="$(ls /usr/bin/llvm-symbolizer* | tail -1)"
+          for url in https://dev.to/ https://edition.cnn.com/ https://wellfound.com/jobs https://zoom.us/pricing https://www.nytimes.com/ https://react.dev/learn; do
+            printf 'open %s\nquit\n' "$url" > in.txt
+            for v in base nointr newer; do
+              codes=""
+              for i in 1 2 3; do code=0; timeout 100 lab/$v < in.txt > out.txt 2> err.txt || code=$?; codes="$codes $code"; grep -ao 'Assertion.*failed' err.txt >> $v.txt || true; done
+              echo "== $url $v: exit codes$codes $(tail -1 $v.txt 2>/dev/null)"
+              rm -f $v.txt
+            done
+            code=0; ASAN_OPTIONS=detect_leaks=0 timeout 250 lab/asan < in.txt > out.txt 2> asan.txt || code=$?
+            echo "== $url asan: exit $code"
+            grep -a -m1 -A75 "ERROR: AddressSanitizer" asan.txt | cut -c1-200 || grep -ao 'Assertion.*failed' asan.txt || true
+          done
