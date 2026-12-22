@@ -313,12 +313,13 @@ def find_chrome(explicit):
 
 # ---------------------------------------------------------------- nakedeye
 NOISE = ("[nakedeye]", "URL:", "TITLE:", "STATUS:", "(…continuing", "(…page continues", "(end of page)", "nakedeye 0.")
+FRAME = re.compile(r"(https?://[^\s()'\"]+?):(\d+):(\d+)")  # a place in a page's script, from a stack trace
 
 
-def run_nakedeye(binary, url):
+def run_nakedeye(binary, url, args=()):
     t0 = time.time()
     try:
-        p = subprocess.run([binary], input=(f"open {url}\n" + "more\n" * 60 + "quit\n").encode(), capture_output=True,
+        p = subprocess.run([binary, *args], input=(f"open {url}\n" + "more\n" * 60 + "quit\n").encode(), capture_output=True,
                            timeout=90, env=dict(os.environ, NAKEDEYE_DEBUG="1"))
         out, err, code = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace"), p.returncode
     except subprocess.TimeoutExpired as e:
@@ -338,8 +339,9 @@ def run_nakedeye(binary, url):
             errors.append(l[4:300])
     if code not in (0,):
         errors.insert(0, f"nakedeye exited with {code}: {err.strip().splitlines()[-1][:200] if err.strip() else ''}")
+    frames = [m.groups() for m in (FRAME.search(str(e)) for e in errors) if m]
     return {"status": int(status.group(1)) if status else 200, "text": text, "raw": out, "log": err, "error": failed.group(1)[:200] if failed else "",
-            "errors": [str(e)[:300] for e in errors], "crashed": code != 0, "seconds": round(time.time() - t0, 1),
+            "errors": [str(e)[:300] for e in errors], "frames": list(dict.fromkeys(frames))[:3], "crashed": code != 0, "seconds": round(time.time() - t0, 1),
             "warnings": len(re.findall(r"\[nakedeye\] ⚠", out))}
 
 
@@ -425,6 +427,8 @@ def check(todo, total, rows, binary, exe, out, jobs, min_free):
                 used = 25
             n = ahead[u].result()
             record(rows, out, i, u, c_status, c_text, n)
+            if rows[-1]["verdict"] in ("partial", "broken", "crash", "error"):
+                why_not(rows[-1], binary, c_status, c_text, n)
             print(f"  [{i + 1}/{total}] {rows[-1]['verdict']:12s} {rows[-1]['coverage']:4.0%}  {u}", flush=True)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -449,6 +453,32 @@ def record(rows, out, i, u, c_status, c_text, n):
     os.replace(os.path.join(out, "results.json.tmp"), os.path.join(out, "results.json"))
 
 
+def source_at(url, line, col, files={}):
+    """The code around one place in a page's script."""
+    try:
+        if url not in files:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; nakedeye-sitecheck)"})
+            files[url] = urllib.request.urlopen(req, timeout=15).read(8 << 20).decode("utf-8", "replace").split("\n")
+        s = files[url][int(line) - 1]
+        return s[max(0, int(col) - 161):int(col) - 1] + " >>> " + s[int(col) - 1:int(col) + 79]
+    except Exception as e:
+        return f"(not fetched: {type(e).__name__})"
+
+
+def plain(s):
+    """Page text made safe to print in a build log, where lines that start with :: are commands."""
+    return "".join(c if c.isprintable() else " " for c in s).replace("::", ": :")
+
+
+def why_not(row, binary, c_status, c_text, n):
+    """What helps to find out why a page was not read well."""
+    have = set(WORD.findall(n["text"].lower()))
+    row["missed"] = " ".join(list(dict.fromkeys(w for w in WORD.findall(c_text.lower()) if w not in have))[:30])
+    row["read"] = " ".join(n["text"].split())[:240]
+    row["without_scripts"] = round(judge(c_status, c_text, run_nakedeye(binary, row["url"], ("--no-js",)))[1], 2)
+    row["source"] = [f"{u.rsplit('/', 1)[-1][-60:]}:{line}:{col}  {source_at(u, line, col)}" for u, line, col in n["frames"]]
+
+
 def report(rows, version, out):
     count = collections.Counter(r["verdict"] for r in rows)
     counted = len(rows) - count["no-reference"]
@@ -459,7 +489,10 @@ def report(rows, version, out):
     for r in sorted((r for r in rows if r["verdict"] not in ("good", "no-reference")), key=lambda r: (r["verdict"], r["coverage"])):
         why = r["error"] or (r["script_errors"][0] if r["script_errors"] else "")
         lines.append(f"  {r['verdict']:8s} {r['coverage']:4.0%} {r['status']:3d} {r['seconds']:5.1f}s {r['url']}  {why[:160]}")
-        lines += [f"                 {e.replace(chr(10), ' ')[:220]}" for e in r["script_errors"][0 if r["error"] else 1:4]]
+        lines += [f"                 {plain(e)[:220]}" for e in r["script_errors"][0 if r["error"] else 1:4]]
+        if "without_scripts" in r:
+            lines += [f"         | with scripts off: {r['without_scripts']:.0%}", f"         | missed: {plain(r['missed'])}", f"         | read: {plain(r['read'])}"]
+            lines += [f"         | at {plain(s)}" for s in r["source"]]
     errs = collections.Counter()
     where = {}
     for r in rows:

@@ -273,8 +273,8 @@
         getOwnPropertyDescriptor: function (_, k) { var v = e.getAttribute("data-" + kebab(String(k))); return v === null ? undefined : { value: v, enumerable: true, configurable: true, writable: true }; },
       });
     }
-    get innerHTML() { return this.childNodes.map(ser).join(""); }
-    set innerHTML(h) { this.replaceChildren(); var self = this; build(__parse(String(h), 1)).forEach(function (n) { self.appendChild(n); }); }
+    get innerHTML() { return (this.localName === "template" ? this.content : this).childNodes.map(ser).join(""); }
+    set innerHTML(h) { var into = this.localName === "template" ? this.content : this; into.replaceChildren(); build(__parse(String(h), 1)).forEach(function (n) { into.appendChild(n); }); }
     get outerHTML() { return ser(this); }
     set outerHTML(h) { var p = this.parentNode; if (!p) return; var self = this; build(__parse(String(h), 1)).forEach(function (n) { p.insertBefore(n, self); }); p.removeChild(this); }
     get innerText() { return this.textContent; }
@@ -592,18 +592,37 @@
     createDocumentFragment() { return new DocumentFragment(); }
     createEvent() { return new Event(""); }
     createRange() { return { selectNodeContents: function () {}, setStart: function () {}, setEnd: function () {}, collapse: function () {}, createContextualFragment: function (h) { var f = new DocumentFragment(); live(build(__parse(String(h), 1))).forEach(function (n) { f.appendChild(n); }); return f; }, getBoundingClientRect: function () { return { top: 0, left: 0, width: 0, height: 0 }; } }; }
-    createTreeWalker(root, show) {
+    createTreeWalker(root, show, filter) {
       show = show === undefined ? -1 : show;
-      return { root: root, currentNode: root, nextNode: function () {
-        var n = this.currentNode;
+      var test = function (n) { return !(show & (1 << (n.nodeType - 1))) ? 3 : !filter ? 1 : (filter.acceptNode || filter).call(filter, n); };
+      var walker = { root: root, currentNode: root, filter: filter || null, whatToShow: show, nextNode: function () {
+        var n = this.currentNode, r = 1;
         for (;;) {
-          if (n.childNodes.length) n = n.childNodes[0];
+          if (r !== 2 && n.childNodes.length) n = n.childNodes[0];
           else { while (n !== root && n && !n.nextSibling) n = n.parentNode; if (!n || n === root) return null; n = n.nextSibling; }
-          if (show & (1 << (n.nodeType - 1))) return (this.currentNode = n);
+          if ((r = test(n)) === 1) return (this.currentNode = n);
         }
+      }, parentNode: function () {
+        for (var n = this.currentNode; n && n !== root;) { n = n.parentNode; if (n && test(n) === 1) return (this.currentNode = n); }
+        return null;
+      }, firstChild: function () {
+        for (var n = this.currentNode.childNodes[0]; n; n = n.nextSibling) if (test(n) === 1) return (this.currentNode = n);
+        return null;
+      }, nextSibling: function () {
+        for (var n = this.currentNode === root ? null : this.currentNode.nextSibling; n; n = n.nextSibling) if (test(n) === 1) return (this.currentNode = n);
+        return null;
       } };
+      walker._test = test;
+      return walker;
     }
-    createNodeIterator(root, show) { return this.createTreeWalker(root, show); }
+    createNodeIterator(root, show, filter) {
+      var w = this.createTreeWalker(root, show, filter), first = true, next = w.nextNode;
+      w.nextNode = function () {
+        if (first) { first = false; if (w._test(root) === 1) return root; }
+        return next.call(w);
+      };
+      return w;
+    }
     get styleSheets() { return []; } get scrollingElement() { return this.documentElement; }
     elementFromPoint() { return null; } getAnimations() { return []; }
     importNode(n, d) { return n.cloneNode(d); }
@@ -1017,7 +1036,7 @@
     Image: function () { return document.createElement("img"); }, Option: function (t, v) { var o = document.createElement("option"); o.textContent = t || ""; if (v !== undefined) o.setAttribute("value", v); return o; },
     XPathEvaluator: function () { this.evaluate = function () { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; } }; }; this.createExpression = function () { return { evaluate: this.evaluate }; }; },
     XPathResult: { ORDERED_NODE_SNAPSHOT_TYPE: 7, FIRST_ORDERED_NODE_TYPE: 9, ANY_TYPE: 0 },
-    NodeFilter: { SHOW_ALL: -1, SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
+    NodeFilter: { SHOW_ALL: -1, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     CSS: { supports: function () { return false; }, escape: function (s) { return String(s).replace(/([^\w-])/g, "\\$1"); } },
   };
   ("Anchor:a Area Audio Base Body BR Button Canvas Data DataList Details Dialog Div DList:dl Embed FieldSet Form Frame FrameSet Head Heading:h1,h2,h3,h4,h5,h6 HR Html IFrame Image:img Input Label Legend LI Link Map Media:audio,video Menu Meta Meter Mod:ins,del Object OList:ol OptGroup Option Output Paragraph:p Param Picture Pre Progress Quote:q,blockquote Script Select Slot Source Span Style Table TableCaption:caption TableCell:td,th TableCol:col,colgroup TableRow:tr TableSection:tbody,thead,tfoot Template TextArea Time Title Track UList:ul Unknown:? Video").split(" ").forEach(function (entry) {
@@ -1028,7 +1047,7 @@
     W["HTML" + n + "Element"] = C;
   });
   W.HTMLScriptElement.supports = function (t) { return t === "classic" || t === "module" || t === "importmap"; };
-  W.SVGSVGElement = Element; W.SVGGraphicsElement = Element; W.MathMLElement = Element; W.CharacterData = Node; W.DOMTokenList = ClassList; W.MutationRecord = W.NamedNodeMap = W.DOMStringMap = W.CSSStyleDeclaration = W.CSSRule = W.CSSStyleRule = W.StyleSheet = W.MediaList = W.DOMRect = W.DOMRectReadOnly = W.FileList = W.DataTransfer = W.TreeWalker = W.NodeIterator = W.MessagePort = W.IDBRequest = W.IDBDatabase = W.IDBTransaction = W.IDBObjectStore = W.IDBIndex = W.IDBCursor = function () {};
+  W.SVGSVGElement = Element; W.SVGGraphicsElement = Element; W.MathMLElement = Element; W.CharacterData = Node; W.DOMTokenList = ClassList; W.MutationRecord = W.NamedNodeMap = W.DOMStringMap = W.CSSStyleDeclaration = W.CSSRule = W.CSSStyleRule = W.StyleSheet = W.MediaList = W.DOMRect = W.DOMRectReadOnly = W.FileList = W.DataTransfer = W.TreeWalker = W.NodeIterator = W.DocumentType = W.MessagePort = W.IDBRequest = W.IDBDatabase = W.IDBTransaction = W.IDBObjectStore = W.IDBIndex = W.IDBCursor = function () {};
   "Touch Wheel Drag Clipboard Animation Transition Submit PromiseRejection BeforeUnload Storage Composition Close MediaQueryList PageTransition SecurityPolicyViolation".split(" ").forEach(function (n) { W[n + "Event"] = Event; });
   "ELEMENT ATTRIBUTE TEXT CDATA_SECTION ENTITY_REFERENCE ENTITY PROCESSING_INSTRUCTION COMMENT DOCUMENT DOCUMENT_TYPE DOCUMENT_FRAGMENT".split(" ").forEach(function (n, i) { Node[n + "_NODE"] = Node.prototype[n + "_NODE"] = i + 1; });
   "UNSENT OPENED HEADERS_RECEIVED LOADING DONE".split(" ").forEach(function (n, i) { XMLHttpRequest[n] = XMLHttpRequest.prototype[n] = i; });

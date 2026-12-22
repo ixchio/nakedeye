@@ -267,17 +267,21 @@ pub fn parse(html: &str) -> Doc {
         let t = decode_entities(&s[text_start..i]);
         p.text(&t);
         if s[i..].starts_with("<!--") {
-            let end = s[i + 4..].find("-->").map(|e| i + 4 + e).unwrap_or(b.len());
-            let c = s[i + 4..end].to_string();
+            // (searching from the dashes: <!--> and <!---> are complete, empty comments)
+            let end = s[i + 2..].find("-->").map(|e| i + 2 + e).unwrap_or(b.len());
+            let c = s[(i + 4).min(end)..end].to_string();
             p.add("#comment".into(), vec![], c);
             i = (end + 3).min(b.len());
             text_start = i;
             continue;
         }
         if next == b'!' || next == b'?' {
-            // doctype, CDATA, processing instruction: skip
-            let end = s[i..].find('>').map(|e| i + e + 1).unwrap_or(b.len());
-            i = end;
+            // the doctype makes no node; anything else like this (<!>, <?xml?>) is a comment, as in a browser
+            let end = s[i..].find('>').map(|e| i + e).unwrap_or(b.len());
+            if !b[i + 2..].get(..7).is_some_and(|w| w.eq_ignore_ascii_case(b"doctype")) {
+                p.add("#comment".into(), vec![], s[i + if next == b'!' { 2 } else { 1 }..end].to_string());
+            }
+            i = (end + 1).min(b.len());
             text_start = i;
             continue;
         }

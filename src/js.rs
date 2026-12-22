@@ -24,8 +24,8 @@ pub type Fetch = Rc<dyn Fn(&str, &str, Option<String>, &str) -> Result<(String, 
 pub type Prefetch = Rc<dyn Fn(Vec<String>) -> Vec<Option<Vec<u8>>>>;
 
 // what one page (or one click on it) may download
-const MAX_FILES: usize = 250;
-const MAX_BYTES: usize = 16 << 20;
+const MAX_FILES: usize = 400;
+const MAX_BYTES: usize = 32 << 20;
 const MAX_TIME: Duration = Duration::from_secs(20);
 
 /// The script files and modules of a page: where names point, what has arrived, what is left.
@@ -177,6 +177,7 @@ const SKIP: &[&str] = &[
     "outbrain.", "newrelic.", "nr-data.", "sentry.io", "browser.sentry-cdn", "intercom.", "hs-scripts.", "hs-analytics.", "mixpanel.",
     "amplitude.com", "optimizely.", "cookielaw.org", "onetrust.", "cookiebot.", "recaptcha", "hcaptcha.", "turnstile", "plausible.io",
     "matomo", "fullstory.", "heap.io", "heapanalytics.", "tiktok.com/i18n/pixel", "snap.licdn", "ads-twitter.", "bat.bing.",
+    "posthog.", "datadoghq", "media.net/",
 ];
 
 pub fn has_scripts(doc: &Doc) -> bool {
@@ -820,6 +821,24 @@ mod tests {
             assert!(o.html.contains(want), "{want}: {}", o.html);
         }
         assert!(o.nav.is_none());
+    }
+
+    #[test]
+    fn templates_walkers_and_odd_comments() {
+        let (_, o) = run(r#"<div id=h>one<!--ngtns-->two<!--ngetn--><b>three</b></div><p id=c>a<!>b<!-->c</p><script>
+        var w = (t) => document.body.append(' ' + t);
+        var t = document.createElement('template'); t.innerHTML = '<ul><li>x</li></ul>';
+        w('template=' + [t.content.firstChild.nodeName, t.childNodes.length, t.innerHTML, document.importNode(t.content, true).childNodes.length]);
+        var h = document.getElementById('h');
+        var it = document.createNodeIterator(h, NodeFilter.SHOW_COMMENT, { acceptNode: (n) => n.textContent === 'ngetn' ? 1 : 2 });
+        var found = [], n; while ((n = it.nextNode())) found.push(n.textContent);
+        var walker = document.createTreeWalker(h, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT), all = []; while ((n = walker.nextNode())) all.push(n.nodeName);
+        w('found=' + found + ' walked=' + all + ' comments=' + document.getElementById('c').childNodes.length);
+        </script>"#);
+        for want in ["template=UL,0,&lt;ul&gt;&lt;li&gt;x&lt;/li&gt;&lt;/ul&gt;,1", "found=ngetn walked=#comment,#comment,B comments=5"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+        assert!(o.html.contains("three"), "{}", o.html);
     }
 
     #[test]
