@@ -23,6 +23,22 @@ jobs:
           git checkout -q FETCH_HEAD
       - run: cargo build --release --locked
       - run: python3 scripts/sitecheck.py --bin target/release/nakedeye --jobs 4 --out out
+      # where a crash happened: rebuild with symbols and run those sites again under gdb
+      - name: crash traces
+        if: always()
+        run: |
+          [ -f out/results.json ] || exit 0
+          python3 -I -c 'import json; print("".join(r["url"] + chr(10) for r in json.load(open("out/results.json")) if r["verdict"] == "crash"), end="")' > crashed.txt
+          [ -s crashed.txt ] || exit 0
+          CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release --locked --target-dir target/symbols
+          command -v gdb || sudo apt-get install -y gdb
+          head -3 crashed.txt | while read -r url; do
+            printf 'open %s\nquit\n' "$url" > in.txt
+            code=0; timeout 90 target/release/nakedeye < in.txt > /dev/null 2>&1 || code=$?
+            echo "=== $url: exit $code without NAKEDEYE_DEBUG"
+            NAKEDEYE_DEBUG=1 timeout 300 gdb -batch -ex 'run < in.txt > run.out 2> run.err' -ex bt target/symbols/release/nakedeye 2>&1 | cut -c1-250 | tail -45
+            grep -a Assertion run.err | tail -2 || true
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -459,6 +459,7 @@ def report(rows, version, out):
     for r in sorted((r for r in rows if r["verdict"] not in ("good", "no-reference")), key=lambda r: (r["verdict"], r["coverage"])):
         why = r["error"] or (r["script_errors"][0] if r["script_errors"] else "")
         lines.append(f"  {r['verdict']:8s} {r['coverage']:4.0%} {r['status']:3d} {r['seconds']:5.1f}s {r['url']}  {why[:160]}")
+        lines += [f"                 {e.replace(chr(10), ' ')[:220]}" for e in r["script_errors"][0 if r["error"] else 1:4]]
     errs = collections.Counter()
     where = {}
     for r in rows:
