@@ -533,6 +533,7 @@ impl Browser {
             let mut doc = page::parse(&html);
             smuggled = doc.smuggled.clone();
             let mut before: Option<page::Doc> = None;
+            let mut last_html = String::new();
             // run the page's scripts, then shield whatever they built
             if self.js && crate::js::has_scripts(&doc) {
                 let jar = self.jar.clone();
@@ -547,6 +548,13 @@ impl Browser {
                 let ua = if self.tor.is_some() { TOR_UA } else { UA };
                 if let Some((sess, out)) = crate::js::Session::start(&doc, &final_url, ua, self.js_fetch(&u), self.js_prefetch(&u), cookie) {
                     if let Some(nav) = out.nav {
+                        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                            let to = match &nav {
+                                crate::js::Nav::Get(u) => u,
+                                crate::js::Nav::Submit { url, .. } => url,
+                            };
+                            eprintln!("js: the page sent us on to {to}");
+                        }
                         if self.hops < 4 {
                             self.hops += 1;
                             let r = self.follow(nav, push, &u);
@@ -556,6 +564,7 @@ impl Browser {
                     }
                     self.hops = 0;
                     before = Some(std::mem::replace(&mut doc, page::parse(&out.html)));
+                    last_html = out.html.clone();
                     notes = dialog_notes(&out.dialogs);
                     if out.failed > 0 && std::env::var("NAKEDEYE_DEBUG").is_ok() {
                         notes.push(format!("[nakedeye] JavaScript: {} scripts ran, {} failed, {} skipped", out.ran, out.failed, out.skipped));
@@ -574,6 +583,15 @@ impl Browser {
                 let s = self.sheet_for(&b, &u, &mut got);
                 (page::render(&b, &s), s)
             });
+            if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                eprintln!("js: text after scripts: {} bytes, as served: {:?}", after.text.len(), served.as_ref().map(|(p, _)| p.text.len()));
+            }
+            // TEMPORARY, to find out why two pages lose their text
+            if std::env::var("NAKEDEYE_DUMP").is_ok() {
+                if let Some(at) = last_html.find("<body") {
+                    eprintln!("dom: {} bytes, body: {}", last_html.len(), last_html[at..].chars().take(3000).collect::<String>());
+                }
+            }
             match served {
                 Some((original, s)) if after.text.len() * 2 < original.text.len() => {
                     sheet = s;

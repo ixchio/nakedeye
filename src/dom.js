@@ -845,10 +845,11 @@
     if (s._started || s.hasAttribute("nomodule")) return;
     var type = (s.getAttribute("type") || "").toLowerCase(), src = s.getAttribute("src"), module = type === "module";
     if (type && !module && !/javascript|ecmascript/.test(type)) return;
-    var code = src ? null : s.textContent;
+    var external = !!src, code = external ? null : s.textContent;
+    if (external && /^(data|blob):/i.test(src)) { code = held(src); src = null; }
     if (!src && !code) return;
     s._started = true;
-    if (src || module) { byInjected[s._id] = s; injected.push([s._id, src, code, module]); return; }
+    if (external || module) { byInjected[s._id] = s; injected.push([s._id, src, code, module]); return; }
     var prev = document.currentScript; document.currentScript = s;
     try { (0, eval)(code); } catch (x) { errors.push(errText(x)); }
     document.currentScript = prev;
@@ -1080,7 +1081,7 @@
     get body() { var b = this._b; return this._s || (this._s = new ReadableStream({ start: function (c) { if (b) c.enqueue(new TextEncoder().encode(b)); c.close(); } })); }
     text() { return Promise.resolve(this._b); }
     json() { var b = this._b; return new Promise(function (r, j) { try { r(JSON.parse(b)); } catch (e) { j(e); } }); }
-    blob() { return Promise.resolve({ size: this._b.length, type: "", text: function () { return Promise.resolve(""); } }); }
+    blob() { return Promise.resolve(new Blob([this._b], { type: this.headers.get("content-type") || "" })); }
     arrayBuffer() { return this.bytes().then(function (b) { return b.buffer; }); }
     bytes() { return Promise.resolve(new TextEncoder().encode(this._b)); }
     clone() { return new Response(this._b, { status: this.status, headers: this.headers }); }
@@ -1092,12 +1093,8 @@
     else if (body instanceof FormData) { text = body._p.map(function (p) { return '--nakedeye\r\nContent-Disposition: form-data; name="' + p[0].replace(/["\r\n]/g, "_") + '"\r\n\r\n' + p[1] + "\r\n"; }).join("") + "--nakedeye--\r\n"; type = "multipart/form-data; boundary=nakedeye"; }
     else if (body != null) text = String(body);
     if (type && !Object.keys(h).some(function (k) { return k.toLowerCase() === "content-type"; })) h["content-type"] = type;
-    var data = /^data:([^,]*?)(;base64)?,([\s\S]*)$/.exec(url);
-    if (data) {
-      var d = data[3];
-      try { d = data[2] ? decodeURIComponent(escape(b64d(d))) : decodeURIComponent(d); } catch (e) { if (data[2]) d = b64d(d); }
-      return { status: 200, url: String(url), ctype: data[1] || "text/plain", body: d };
-    }
+    var d = held(String(url));
+    if (d !== null) return { status: 200, url: String(url), ctype: (/^data:([^,;]+)/.exec(url) || [])[1] || "text/plain", body: d };
     return JSON.parse(__fetch(method, __join(loc.href, String(url)), text, JSON.stringify({ h: h, c: credentials || "same-origin", m: mode })));
   }
   function fetch(input, init) {
@@ -1166,6 +1163,21 @@
     forEach(f) { this._p.forEach(function (p) { f(p[1], p[0]); }); }
     [Symbol.iterator]() { return this.entries(); }
   }
+  var blobs = {}, blobCount = 0;
+  function Blob(parts, o) {
+    var t = Array.from(parts || []).map(function (p) { return typeof p === "string" ? p : p && p._t !== undefined ? p._t : p instanceof ArrayBuffer || ArrayBuffer.isView(p) ? new TextDecoder().decode(p) : String(p); }).join("");
+    this._t = t; this.size = t.length; this.type = o && o.type || "";
+  }
+  Blob.prototype.text = function () { return Promise.resolve(this._t); };
+  Blob.prototype.arrayBuffer = function () { return Promise.resolve(new TextEncoder().encode(this._t).buffer); };
+  Blob.prototype.slice = function (a, b, type) { return new Blob([this._t.slice(a, b)], { type: type }); };
+  // what a data: or blob: address holds, or null for any other address
+  function held(url) {
+    if (blobs.hasOwnProperty(url)) return blobs[url];
+    var m = /^data:([^,]*?)(;base64)?,([\s\S]*)$/.exec(url);
+    if (!m) return null;
+    try { return m[2] ? decodeURIComponent(escape(b64d(m[3]))) : decodeURIComponent(m[3]); } catch (e) { return m[2] ? b64d(m[3]) : m[3]; }
+  }
   class URL {
     constructor(u, base) {
       var full = base !== undefined ? __join(String(base), String(u)) : String(u);
@@ -1177,7 +1189,7 @@
     }
     get href() { var q = this.searchParams.toString(); return this.protocol + (this.opaque ? "" : "//" + this.host) + this.pathname + (q ? "?" + q : "") + this.hash; }
     toString() { return this.href; } toJSON() { return this.href; }
-    static createObjectURL() { return "blob:nakedeye"; } static revokeObjectURL() {}
+    static createObjectURL(b) { var u = "blob:nakedeye/" + ++blobCount; blobs[u] = b && b._t || ""; return u; } static revokeObjectURL() {}
   }
   function Obs(cb) { return { observe: function (el) { if (cb && el) addTimer(function () { cb([{ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: el.getBoundingClientRect(), contentRect: el.getBoundingClientRect() }], this); }, 0, [], false); }, unobserve: function () {}, disconnect: function () {}, takeRecords: function () { return []; } }; }
   function b64e(s) {
@@ -1243,7 +1255,7 @@
     Node: Node, Element: Element, HTMLElement: Element, ShadowRoot: DocumentFragment, NodeList: Array, HTMLCollection: Array, DOMParser: function () { this.parseFromString = function (h) { var d = new Document(); var html = document.createElement("html"); build(__parse(String(h), 1)).forEach(function (n) { html.appendChild(n); }); html.parentNode = d; d.childNodes = [html]; return d; }; }, SVGElement: Element, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: Target,
     Event: Event, CustomEvent: CustomEvent, UIEvent: Event, MouseEvent: Event, KeyboardEvent: Event, FocusEvent: Event, InputEvent: Event, PointerEvent: Event, PopStateEvent: Event, HashChangeEvent: Event, ErrorEvent: Event, MessageEvent: Event, ProgressEvent: Event,
     Headers: Headers, Response: Response, Request: Request, fetch: fetch, XMLHttpRequest: XMLHttpRequest,
-    URL: URL, URLSearchParams: URLSearchParams, FormData: FormData, Blob: function (p) { this.size = (p || []).join("").length; }, File: function () {}, FileReader: function () {}, AbortController: AbortController, AbortSignal: AbortSignal,
+    URL: URL, URLSearchParams: URLSearchParams, FormData: FormData, Blob: Blob, File: function (parts, name, o) { var f = new Blob(parts, o); f.name = String(name); return f; }, FileReader: function () {}, AbortController: AbortController, AbortSignal: AbortSignal,
     ReadableStream: ReadableStream, WritableStream: WritableStream, TransformStream: TransformStream, TextEncoder: TextEncoder, TextDecoder: TextDecoder, Intl: Intl, MessageChannel: MessageChannel, DOMException: DOMException,
     TextDecoderStream: function () { var d = new TextDecoder(); return new TransformStream({ transform: function (x, c) { c.enqueue(d.decode(x, { stream: true })); } }); },
     TextEncoderStream: function () { var e = new TextEncoder(); return new TransformStream({ transform: function (x, c) { c.enqueue(e.encode(x)); } }); },
@@ -1340,7 +1352,8 @@
     document.getElementsByTagName("script").forEach(function (s) {
       var t = (s.getAttribute("type") || "").toLowerCase(), src = s.getAttribute("src"), m = t === "module";
       if ((t && !m && !/javascript|ecmascript/.test(t)) || s.hasAttribute("nomodule")) return;
-      (m || (src && s.hasAttribute("defer")) ? after : now).push([s._id, src, src ? null : s.textContent, m]);
+      var last = m || (src && s.hasAttribute("defer")), code = src ? held(src) : s.textContent;
+      (last ? after : now).push([s._id, code === null ? src : null, code, m]);
     });
     return JSON.stringify(now.concat(after));
   };

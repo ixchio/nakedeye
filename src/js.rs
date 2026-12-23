@@ -926,6 +926,17 @@ mod tests {
     }
 
     #[test]
+    fn scripts_from_blobs_and_data() {
+        let (_, o) = run(r#"<script src="data:text/javascript;base64,ZG9jdW1lbnQuYm9keS5hcHBlbmQoJ2Zyb20tZGF0YSAnKQ=="></script><script>
+        var s = document.createElement('script'); s.src = URL.createObjectURL(new Blob(["document.body.append('from-' + 'blob ')"]));
+        s.onload = () => document.body.append('load' + 'ed '); document.head.appendChild(s);
+        </script>"#);
+        for want in ["from-data ", "from-blob ", "loaded "] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
     fn static_imports_are_seen() {
         let code = r#"import{a}from"./a.js";import "./b.js?v=2"; export * from '../c.mjs'; import x from 'lib'; Array.from("./d.js"); import('./e.js')"#;
         let mut found: Vec<&str> = imports(code).collect();
