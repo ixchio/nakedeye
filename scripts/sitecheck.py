@@ -15,7 +15,7 @@ It runs one site at a time at low priority and stops by itself when the machine 
 import argparse, base64, collections, concurrent.futures, hashlib, json, os, platform, re, shutil, signal, socket, struct
 import subprocess, sys, tempfile, threading, time, urllib.request
 
-RELEASE = "https://github.com/ixchio/nakedeye/releases/download/v0.3.0/"
+RELEASE = "https://github.com/ixchio/nakedeye/releases/download/v0.3.1/"
 
 SITES = """
 https://github.com/microsoft/playwright
