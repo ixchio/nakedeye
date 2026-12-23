@@ -8,17 +8,20 @@ target="$1"; out="${2:-}"
 nightly="${NAKEDEYE_NIGHTLY:-nightly-2026-12-08}"
 limit=2000000
 # fmt-debug=shallow: error debug text keeps variant names only, which is ~20 KB of code less
-flags="-Zunstable-options -Cpanic=immediate-abort -Zfmt-debug=shallow"
+# location-detail=none: no source file names in the binary (panics abort without printing them anyway)
+flags="-Zunstable-options -Cpanic=immediate-abort -Zfmt-debug=shallow -Zlocation-detail=none"
 case "$target" in
   *linux-musl)
-    flags="$flags -C relocation-model=static -C target-feature=+crt-static -C force-unwind-tables=no -C link-arg=-Wl,--no-eh-frame-hdr"
+    flags="$flags -C linker-features=+lld -C link-arg=-Wl,--icf=all -C relocation-model=static -C target-feature=+crt-static -C force-unwind-tables=no -C link-arg=-Wl,--no-eh-frame-hdr"
     tv=$(echo "$target" | tr '-' '_')
     export "CC_${tv}=${CC_MUSL:-gcc}"
     export "CFLAGS_${tv}=-Oz -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-asynchronous-unwind-tables -fno-stack-protector -ffunction-sections -fdata-sections"
     ;;
   *windows-msvc) flags="$flags -C target-feature=+crt-static" ;;
 esac
-RUSTFLAGS="$flags" cargo "+$nightly" build --release --locked --target "$target" -Z build-std=std,panic_abort
+# the script engine's internal self-checks cost 45 KB; tests and debug builds keep them
+RUSTFLAGS="$flags" cargo "+$nightly" build --release --locked --target "$target" --features rquickjs/disable-assertions \
+  -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
 bin="target/$target/release/nakedeye"; [[ "$target" == *windows* ]] && bin="$bin.exe"
 size=$(wc -c < "$bin" | tr -d ' ')
 echo "nakedeye for $target: $size bytes"

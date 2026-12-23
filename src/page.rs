@@ -516,7 +516,8 @@ impl<'a> R<'a> {
         }
         if tag == "noscript" {
             let t = text_of(self.doc, i);
-            if guard::check(&t).is_some() || guard::check_visible(&t).is_some() {
+            // once scripts have run (self.js), this is what a browser never shows
+            if self.js || guard::check(&t).is_some() || guard::check_visible(&t).is_some() {
                 return self.hide(i, "noscript (people with JavaScript never see it)");
             }
         }

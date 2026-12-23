@@ -127,6 +127,8 @@ struct Ask<'a> {
     credentials: String,
     /// a form the page posts: the browser goes there, no script reads the answer
     form: bool,
+    /// mode: "no-cors", where the request goes out but the answer stays closed
+    opaque: bool,
 }
 
 fn private_ip(ip: IpAddr) -> bool {
@@ -253,7 +255,7 @@ fn http(agent_for: &dyn Fn(&Url) -> Result<ureq::Agent, String>, jar: &RefCell<J
             own.push(("Cookie", c));
         }
         let res = if method == "post" {
-            if !chose("content-type") {
+            if !script && !chose("content-type") {
                 own.push(("Content-Type", "application/x-www-form-urlencoded"));
             }
             own.iter().fold(agent.post(&us), |rq, (k, v)| rq.header(*k, *v)).send(body.clone().unwrap_or_default().as_bytes())
@@ -282,6 +284,9 @@ fn http(agent_for: &dyn Fn(&Url) -> Result<ureq::Agent, String>, jar: &RefCell<J
         }
         // another site's answer is only the script's to read if that site says so
         if let Some(a) = ask.filter(|_| cross && script) {
+            if a.opaque {
+                return Ok((String::new(), 0, String::new(), vec![]));
+            }
             let h = |name: &str| res.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
             let (allow, own) = (h("access-control-allow-origin"), a.page.origin());
             let ok = if cookies { allow == own && h("access-control-allow-credentials") == "true" } else { allow == "*" || allow == own };
@@ -471,7 +476,7 @@ impl Browser {
     }
 
     fn fetch(&self, method: &str, url: &str, body: Option<String>) -> Result<(String, u16, String, Vec<u8>), String> {
-        let ask = self.form_from.as_ref().map(|page| Ask { page, headers: vec![], credentials: String::new(), form: true });
+        let ask = self.form_from.as_ref().map(|page| Ask { page, headers: vec![], credentials: String::new(), form: true, opaque: false });
         http(&|u: &Url| self.agent_for(u), &self.jar, self.tor.as_ref().map(|t| (t.host.clone(), t.port)), method, url, body, ask.as_ref())
     }
 
@@ -494,7 +499,7 @@ impl Browser {
         std::rc::Rc::new(move |m: &str, u: &str, body: Option<String>, wants: &str| {
             let v: serde_json::Value = serde_json::from_str(wants).unwrap_or_default();
             let headers = v["h"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
-            let ask = Ask { page: &page, headers, credentials: v["c"].as_str().unwrap_or("same-origin").to_string(), form: false };
+            let ask = Ask { page: &page, headers, credentials: v["c"].as_str().unwrap_or("same-origin").to_string(), form: false, opaque: v["m"] == "no-cors" };
             let a = agent.clone();
             let is_tor = tor.is_some();
             let pick = move |x: &Url| -> Result<ureq::Agent, String> {
@@ -542,6 +547,13 @@ impl Browser {
                 let ua = if self.tor.is_some() { TOR_UA } else { UA };
                 if let Some((sess, out)) = crate::js::Session::start(&doc, &final_url, ua, self.js_fetch(&u), self.js_prefetch(&u), cookie) {
                     if let Some(nav) = out.nav {
+                        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                            let to = match &nav {
+                                crate::js::Nav::Get(u) => u,
+                                crate::js::Nav::Submit { url, .. } => url,
+                            };
+                            eprintln!("js: the page sent us on to {to}");
+                        }
                         if self.hops < 4 {
                             self.hops += 1;
                             let r = self.follow(nav, push, &u);
@@ -559,25 +571,25 @@ impl Browser {
                 }
             }
             doc.smuggled = smuggled.clone();
-            let (links, inline) = page::stylesheets(&doc);
-            if self.css {
-                let base = page::base_href(&doc).and_then(|b| u.join(&b)).unwrap_or(u.clone());
-                let urls: Vec<String> = links.iter().filter_map(|l| base.join(l)).map(|x| x.to_string()).take(8).collect();
-                // stylesheets ride the page's own circuit, like Tor Browser's first-party isolation
-                let agent = self.agent_for(&u).unwrap_or_else(|_| self.agent.clone());
-                for c in files(&agent, &u, None, urls, self.tor.is_some(), 2 << 20).into_iter().flatten() {
-                    sheet.add_css(&String::from_utf8_lossy(&c));
-                }
-            }
-            sheet.add_css(&inline);
+            let mut got = vec![];
+            sheet = self.sheet_for(&doc, &u, &mut got);
             let after = page::render(&doc, &sheet);
-            // scripts must never make a page worse: if they wiped most of the text, keep the page as served
-            match before {
-                Some(mut b) if after.text.len() * 2 < page::render(&b, &sheet).text.len() => {
-                    b.smuggled = smuggled.clone();
+            // scripts must never make a page worse: if they wiped or hid most of the text, keep the page
+            // as served, under its own styles and not the ones scripts added
+            let served = before.map(|mut b| {
+                b.smuggled = smuggled.clone();
+                let s = self.sheet_for(&b, &u, &mut got);
+                (page::render(&b, &s), s)
+            });
+            if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                eprintln!("js: text after scripts: {} bytes, as served: {:?}", after.text.len(), served.as_ref().map(|(p, _)| p.text.len()));
+            }
+            match served {
+                Some((original, s)) if after.text.len() * 2 < original.text.len() => {
+                    sheet = s;
                     session = None;
                     notes.push("[nakedeye] this page's scripts removed most of its text, so you see it as the server sent it".into());
-                    page::render(&b, &sheet)
+                    original
                 }
                 _ => after,
             }
@@ -595,6 +607,28 @@ impl Browser {
         }
         self.cur = Some(Loaded { url: u, status, page, offset: 0, _kind: ctype, sheet, js: session, smuggled, notes });
         self.view()
+    }
+
+    /// The page's style rules: the stylesheets it links (each fetched once, kept in `got`) and its own <style>s.
+    fn sheet_for(&self, doc: &page::Doc, u: &Url, got: &mut Vec<(String, Vec<u8>)>) -> Sheet {
+        let mut sheet = Sheet::default();
+        let (links, inline) = page::stylesheets(doc);
+        if self.css {
+            let base = page::base_href(doc).and_then(|b| u.join(&b)).unwrap_or(u.clone());
+            let urls: Vec<String> = links.iter().filter_map(|l| base.join(l)).map(|x| x.to_string()).take(8).collect();
+            let new: Vec<String> = urls.iter().filter(|x| !got.iter().any(|(y, _)| y == *x)).cloned().collect();
+            if !new.is_empty() {
+                // stylesheets ride the page's own circuit, like Tor Browser's first-party isolation
+                let agent = self.agent_for(u).unwrap_or_else(|_| self.agent.clone());
+                let bodies = files(&agent, u, None, new.clone(), self.tor.is_some(), 2 << 20);
+                got.extend(new.into_iter().zip(bodies).map(|(x, c)| (x, c.unwrap_or_default())));
+            }
+            for (_, c) in urls.iter().filter_map(|x| got.iter().find(|(y, _)| y == x)) {
+                sheet.add_css(&String::from_utf8_lossy(c));
+            }
+        }
+        sheet.add_css(&inline);
+        sheet
     }
 
     /// Where a script (or a scripted form) sent the page.

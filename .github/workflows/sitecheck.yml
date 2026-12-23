@@ -1,47 +1,34 @@
-name: site check
-
-# How well the browser built from this branch reads popular sites, compared with Chrome.
-# The summary is printed in the job log; every page it did not read well is in the "sitecheck" artifact.
+name: compare two builds
+# Temporary branch: the same few pages with the build before the frame fix and the one after.
 on:
   push:
-    branches: [real-sites]
+    branches: [crashlab]
 
 permissions:
   contents: read
 
 jobs:
-  sites:
+  look:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
-      # this repository uses SHA-256 object ids, which actions/checkout does not support yet
       - name: checkout
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - run: cargo build --release --locked
-      - run: python3 scripts/sitecheck.py --bin target/release/nakedeye --jobs 4 --out out
-      # where a crash happened: rebuild with symbols and run those sites again under gdb
-      - name: crash traces
-        if: always()
+          git fetch -q --depth 1 origin d56dcd85b190e0256505a42b6f2c14351a52c3a4bd6ebd093c8ca84a2457ae29
+      - name: build both
         run: |
-          [ -f out/results.json ] || exit 0
-          python3 -I -c 'import json; print("".join(r["url"] + chr(10) for r in json.load(open("out/results.json")) if r["verdict"] == "crash"), end="")' > crashed.txt
-          [ -s crashed.txt ] || exit 0
-          CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release --locked --target-dir target/symbols
-          command -v gdb || sudo apt-get install -y gdb
-          head -3 crashed.txt | while read -r url; do
-            printf 'open %s\nquit\n' "$url" > in.txt
-            code=0; timeout 90 target/release/nakedeye < in.txt > /dev/null 2>&1 || code=$?
-            echo "=== $url: exit $code without NAKEDEYE_DEBUG"
-            NAKEDEYE_DEBUG=1 timeout 300 gdb -batch -ex 'run < in.txt > run.out 2> run.err' -ex bt target/symbols/release/nakedeye 2>&1 | cut -c1-250 | tail -45
-            grep -a Assertion run.err | tail -2 || true
-          done
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: sitecheck
-          path: out
-          retention-days: 14
+          cargo build --release --locked && cp target/release/nakedeye /tmp/new
+          git checkout -q d56dcd85b190e0256505a42b6f2c14351a52c3a4bd6ebd093c8ca84a2457ae29 -- src build.rs Cargo.toml Cargo.lock
+          cargo build --release --locked && cp target/release/nakedeye /tmp/old
+          git checkout -q HEAD -- src build.rs Cargo.toml Cargo.lock
+      - name: score both, twice
+        run: |
+          printf '%s\n' 'https://www.atlassian.com/software/jira' 'https://ai.google.dev/gemini-api/docs' 'https://www.bing.com/search?q=rust+programming' 'https://www.linkedin.com/company/anthropicresearch/' 'https://medium.com/tag/programming' > only.txt
+          for round in 1 2; do for b in old new; do echo "##### $b round $round"; python3 scripts/sitecheck.py --bin /tmp/$b --only only.txt --jobs 1 --out out-$b-$round 2>&1 | cut -c1-400 | head -60; done; done
+      - name: what each build removed
+        run: |
+          for b in old new; do for u in 'https://www.atlassian.com/software/jira' 'https://ai.google.dev/gemini-api/docs'; do echo "##### $b $u"; printf 'open %s\nhidden\nquit\n' "$u" | NAKEDEYE_DEBUG=1 timeout 150 /tmp/$b 2>&1 | cut -c1-260 | head -400; done; done

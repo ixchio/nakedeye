@@ -4,11 +4,11 @@
 use nakedeye::page::{Doc, Node};
 use nakedeye::weburl::Url;
 use rquickjs::context::EvalOptions;
-use rquickjs::loader::{Loader, Resolver};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declared, Module};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -24,8 +24,8 @@ pub type Fetch = Rc<dyn Fn(&str, &str, Option<String>, &str) -> Result<(String, 
 pub type Prefetch = Rc<dyn Fn(Vec<String>) -> Vec<Option<Vec<u8>>>>;
 
 // what one page (or one click on it) may download
-const MAX_FILES: usize = 250;
-const MAX_BYTES: usize = 16 << 20;
+const MAX_FILES: usize = 1000;
+const MAX_BYTES: usize = 32 << 20;
 const MAX_TIME: Duration = Duration::from_secs(20);
 
 /// The script files and modules of a page: where names point, what has arrived, what is left.
@@ -34,6 +34,8 @@ struct Web {
     /// import map: (scope, [(specifier, address)]), the most specific scope first
     maps: Vec<(String, Vec<(String, String)>)>,
     got: RefCell<HashMap<String, Vec<u8>>>,
+    /// files already handed to the engine
+    taken: RefCell<HashSet<String>>,
     prefetch: Prefetch,
     deadline: Rc<Cell<Instant>>,
     started: Cell<Instant>,
@@ -74,13 +76,25 @@ impl Web {
         }
     }
 
+    /// The modules a file imports, fetched together before the engine asks for them one at a time.
+    fn ahead(&self, base: &str, code: &str) {
+        let next: Vec<String> = {
+            let taken = self.taken.borrow();
+            imports(code).filter_map(|name| self.resolve(base, name)).filter(|u| !taken.contains(u)).take(100).collect()
+        };
+        self.want(&next);
+    }
+
     /// One file's text, counted against the page's limits.
     fn take(&self, url: &str) -> Option<String> {
         self.want(&[url.to_string()]);
-        let b = self.got.borrow_mut().remove(url)?;
-        if self.spent() {
-            return None;
+        let b = self.got.borrow_mut().remove(url).filter(|_| !self.spent());
+        if b.is_none() && std::env::var("NAKEDEYE_DEBUG").is_ok() {
+            let over = format!(" (over this page's download limit: {} files, {} bytes)", self.files.get(), self.bytes.get());
+            eprintln!("js: fetch failed: file {url}{}", if self.spent() { over.as_str() } else { "" });
         }
+        let b = b?;
+        self.taken.borrow_mut().insert(url.to_string());
         self.files.set(self.files.get() + 1);
         self.bytes.set(self.bytes.get() + b.len());
         Some(String::from_utf8_lossy(&b).into_owned())
@@ -107,17 +121,31 @@ impl Web {
     }
 }
 
+/// The names a script file imports as it loads: `from "…"` and `import "…"`.
+fn imports(code: &str) -> impl Iterator<Item = &str> {
+    ["from", "import"].into_iter().flat_map(move |word| {
+        code.match_indices(word).filter_map(move |(i, _)| {
+            let rest = code[i + word.len()..].trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let name = rest[1..].split_once(quote)?.0;
+            let file = name.split(['?', '#']).next().unwrap_or(name);
+            (name.len() < 512 && (file.ends_with(".js") || file.ends_with(".mjs"))).then_some(name)
+        })
+    })
+}
+
 struct Names(Rc<Web>);
 impl Resolver for Names {
-    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str) -> rquickjs::Result<String> {
+    fn resolve<'js>(&mut self, _ctx: &Ctx<'js>, base: &str, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<String> {
         self.0.resolve(base, name).ok_or_else(|| rquickjs::Error::new_resolving(base, name))
     }
 }
 
 struct Files(Rc<Web>);
 impl Loader for Files {
-    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str) -> rquickjs::Result<Module<'js, Declared>> {
+    fn load<'js>(&mut self, ctx: &Ctx<'js>, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<Module<'js, Declared>> {
         let code = self.0.take(name).ok_or_else(|| rquickjs::Error::new_loading(name))?;
+        self.0.ahead(name, &code);
         let m = Module::declare(ctx.clone(), name, code)?;
         if let Ok(meta) = m.meta() {
             let _ = meta.set("url", name);
@@ -176,6 +204,7 @@ const SKIP: &[&str] = &[
     "outbrain.", "newrelic.", "nr-data.", "sentry.io", "browser.sentry-cdn", "intercom.", "hs-scripts.", "hs-analytics.", "mixpanel.",
     "amplitude.com", "optimizely.", "cookielaw.org", "onetrust.", "cookiebot.", "recaptcha", "hcaptcha.", "turnstile", "plausible.io",
     "matomo", "fullstory.", "heap.io", "heapanalytics.", "tiktok.com/i18n/pixel", "snap.licdn", "ads-twitter.", "bat.bing.",
+    "posthog.", "datadoghq", "media.net/",
 ];
 
 pub fn has_scripts(doc: &Doc) -> bool {
@@ -248,12 +277,14 @@ fn node_json(doc: &Doc, i: usize, out: &mut String, depth: usize) {
     out.push_str("]]");
 }
 
-pub fn doc_json(doc: &Doc) -> String {
+/// The parsed tree as the page model reads it. A whole page drops the blank text around <html>;
+/// a piece of markup keeps every space, which frameworks count on when they walk it.
+pub fn doc_json(doc: &Doc, piece: bool) -> String {
     let mut out = String::from("[");
     if let Some(root) = doc.nodes.first() {
         let mut first = true;
         for &c in &root.children {
-            if doc.nodes[c].tag.is_empty() && doc.nodes[c].text.trim().is_empty() {
+            if !piece && doc.nodes[c].tag.is_empty() && doc.nodes[c].text.trim().is_empty() {
                 continue;
             }
             if !first {
@@ -276,7 +307,16 @@ fn parts_json(u: &str) -> String {
         Some(i) => (&u[..i], &u[i..]),
         None => (u, ""),
     };
-    let Some(p) = Url::parse(base) else { return "{\"error\":1}".into() };
+    let Some(p) = Url::parse(base) else {
+        // about:blank, data:, mailto: and the like
+        return match base.split_once(':') {
+            Some((s, rest)) if s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && !matches!(s, "http" | "https" | "ws" | "wss" | "ftp") => {
+                let v = serde_json::json!({"opaque": true, "protocol": format!("{s}:"), "host": "", "hostname": "", "port": "", "pathname": rest, "search": "", "hash": hash, "origin": "null"});
+                v.to_string()
+            }
+            _ => "{\"error\":1}".into(),
+        };
+    };
     let mut s = String::from("{");
     let (hostname, port) = match p.host.rsplit_once(':') {
         Some((h, pt)) if pt.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), pt.to_string()),
@@ -347,18 +387,22 @@ fn json_list(s: &str) -> Vec<String> {
     }
 }
 
+/// Runs the queued promise jobs. One that throws does not stop the ones after it.
+fn drain(ctx: &Ctx, deadline: &Cell<Instant>) {
+    for _ in 0..64 {
+        if ctx.drain_jobs().is_ok() || Instant::now() > deadline.get() {
+            break;
+        }
+    }
+}
+
 impl Session {
     fn budget(&self, ms: u64) {
         self.deadline.set(Instant::now() + Duration::from_millis(ms));
     }
 
     fn jobs(&self) {
-        for _ in 0..10_000 {
-            match self._rt.execute_pending_job() {
-                Ok(true) => {}
-                _ => break,
-            }
-        }
+        self.ctx.with(|ctx| drain(&ctx, &self.deadline));
     }
 
     /// Runs timers (and promise jobs, and scripts that scripts add) up to `virtual_ms` of page time.
@@ -412,7 +456,7 @@ impl Session {
         self.budget(3000);
         let ok = self.ctx.with(|ctx| {
             let loaded = Module::import(&ctx, url).and_then(|p| {
-                while ctx.execute_pending_job() {}
+                drain(&ctx, &self.deadline);
                 p.result::<rquickjs::Value>().unwrap_or_else(|| Ok(rquickjs::Value::new_undefined(ctx.clone())))
             });
             if loaded.is_ok() {
@@ -513,6 +557,7 @@ impl Session {
             page: url.to_string(),
             maps: import_maps(doc, url),
             got: Default::default(),
+            taken: Default::default(),
             prefetch,
             deadline: deadline.clone(),
             started: Cell::new(Instant::now()),
@@ -532,8 +577,8 @@ impl Session {
                 }
             })));
         }
-        use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays};
-        let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise)>(&rt).ok()?;
+        use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays, WeakRef};
+        let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise, WeakRef)>(&rt).ok()?;
         let s = Session { _rt: rt, ctx, deadline, web: web.clone() };
         let ok = s.ctx.with(|ctx| -> rquickjs::Result<()> {
             let g = ctx.globals();
@@ -541,15 +586,7 @@ impl Session {
             g.set("__ua", ua)?;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
             g.set("__now0", now)?;
-            g.set("__parse", Function::new(ctx.clone(), |h: String, frag: Option<i32>| {
-                let d = nakedeye::page::parse(&h);
-                let j = doc_json(&d);
-                if frag.unwrap_or(0) == 1 {
-                    // a fragment: drop the html/head/body wrappers the parser may add
-                    return j;
-                }
-                j
-            })?)?;
+            g.set("__parse", Function::new(ctx.clone(), |h: String, frag: Option<i32>| doc_json(&nakedeye::page::parse(&h), frag == Some(1)))?)?;
             g.set("__join", Function::new(ctx.clone(), |b: String, r: String| join(&b, &r))?)?;
             g.set("__urlparts", Function::new(ctx.clone(), |u: String| parts_json(&u))?)?;
             let f2 = fetch.clone();
@@ -564,6 +601,9 @@ impl Session {
                 w2.files.set(w2.files.get() + 1);
                 match r {
                     Ok((fu, st, ct, b)) => {
+                        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                            eprintln!("js: request {m} {u} -> {st}, {} bytes", b.len());
+                        }
                         o.push_str("\"status\":");
                         o.push_str(&st.to_string());
                         o.push_str(",\"url\":");
@@ -574,6 +614,9 @@ impl Session {
                         jstr(&mut o, &String::from_utf8_lossy(&b[..b.len().min(4 << 20)]));
                     }
                     Err(e) => {
+                        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+                            eprintln!("js: fetch failed: {e}");
+                        }
                         o.push_str("\"error\":");
                         jstr(&mut o, &e);
                     }
@@ -585,7 +628,7 @@ impl Session {
             g.set("__cookie", Function::new(ctx.clone(), move |v: Option<String>| ck(v))?)?;
             ctx.eval_with_options::<(), _>(dom_js(), opts(true))?;
             let load: Function = g.get("__load")?;
-            load.call::<_, ()>((doc_json(doc),))?;
+            load.call::<_, ()>((doc_json(doc, false),))?;
             Ok(())
         });
         if let Err(e) = ok {
@@ -623,6 +666,9 @@ impl Session {
                 None => {
                     let code = sc.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let name = if module { format!("{url}#module-{i}") } else { url.to_string() };
+                    if module {
+                        web.ahead(&name, &code);
+                    }
                     s.eval(code, &name, module)
                 }
             };
@@ -785,6 +831,129 @@ mod tests {
     fn bare_event_calls_and_scratch_documents() {
         let (_, o) = run(r#"<p id=p>keep me</p><script>addEventListener('load', () => document.body.append('loaded ')); var d = document.implementation.createHTMLDocument(''); d.body.innerHTML = '<form></form><form></form>'; document.body.append('forms=' + d.body.childNodes.length)</script>"#);
         assert!(o.html.contains("keep me") && o.html.contains("loaded") && o.html.contains("forms=2"), "{}", o.html);
+    }
+
+    #[test]
+    fn what_sites_expect_of_a_browser() {
+        let (_, o) = run(r#"<p id=p>x</p><input id=i><canvas id=c></canvas><script>
+        var w = (t) => document.body.append(' ' + t);
+        var i = document.getElementById('i');
+        w('types=' + [i instanceof HTMLInputElement, i instanceof HTMLIFrameElement, i instanceof HTMLElement, document.head instanceof HTMLHeadElement]);
+        class A extends HTMLAnchorElement {} customElements.define('x-a', A); var a = new A(); w('sub=' + [a instanceof A, i instanceof A, a instanceof HTMLElement]);
+        var g = document.getElementById('c').getContext('2d'); g.fillStyle = 'red'; g.fillRect(0, 0, 1, 1); g.createLinearGradient(0, 0, 1, 1).addColorStop(0, 'red'); w('canvas-' + g.measureText('ab').width);
+        w('url=' + [new URL('/docs', 'a://').pathname, new URL('about:blank').href, new URL('/q?z=1', window.origin).href, new URL('r', document.baseURI).href, new URL('a://').href]);
+        w('workers-' + [typeof navigator.serviceWorker.getRegistration, typeof navigator.permissions.query]);
+        location.href = 'about:blank';
+        </script>"#);
+        for want in ["types=true,false,true,true", "sub=true,false,true", "canvas-14", "url=/docs,about:blank,http://shop.test/q?z=1,http://shop.test/r,a://", "workers-function,function"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+        assert!(o.nav.is_none());
+    }
+
+    #[test]
+    fn templates_walkers_and_odd_comments() {
+        let (_, o) = run(r#"<div id=h>one<!--ngtns-->two<!--ngetn--><b>three</b></div><p id=c>a<!>b<!-->c</p><script>
+        var w = (t) => document.body.append(' ' + t);
+        var t = document.createElement('template'); t.innerHTML = '<ul><li>x</li></ul>';
+        w('template=' + [t.content.firstChild.nodeName, t.childNodes.length, t.innerHTML, document.importNode(t.content, true).childNodes.length]);
+        var h = document.getElementById('h');
+        var it = document.createNodeIterator(h, NodeFilter.SHOW_COMMENT, { acceptNode: (n) => n.textContent === 'ngetn' ? 1 : 2 });
+        var found = [], n; while ((n = it.nextNode())) found.push(n.textContent);
+        var walker = document.createTreeWalker(h, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT), all = []; while ((n = walker.nextNode())) all.push(n.nodeName);
+        w('found=' + found + ' walked=' + all + ' comments=' + document.getElementById('c').childNodes.length);
+        </script>"#);
+        for want in ["template=UL,0,&lt;ul&gt;&lt;li&gt;x&lt;/li&gt;&lt;/ul&gt;,1", "found=ngetn walked=#comment,#comment,B comments=5"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+        assert!(o.html.contains("three"), "{}", o.html);
+    }
+
+    #[test]
+    fn what_app_frameworks_lean_on() {
+        let (_, o) = run(r#"<div id=h></div><script>
+        var w = (t) => document.body.append(' ' + t);
+        var q = new URLSearchParams(new URLSearchParams('b=2&a=1')); q.sort(); w('query=' + q + ':' + q.size);
+        class In extends HTMLElement { connectedCallback() { this.textContent = 'inner-connected'; } } customElements.define('x-in', In);
+        var s = document.getElementById('h').attachShadow({ mode: 'open' }); s.innerHTML = '<x-in></x-in>'; w('shadow=' + s.firstChild.isConnected);
+        document.adoptedStyleSheets.push(new CSSStyleSheet()); document.adoptedStyleSheets = [...document.adoptedStyleSheets, 1]; w('sheets=' + document.adoptedStyleSheets.length);
+        var p = document.createElement('div'); p.innerHTML = '<b></b> <i></i>\n'; w('kids=' + p.childNodes.length);
+        w('idb=' + (indexedDB.open('x') instanceof IDBRequest));
+        fetch('data:application/json;base64,eyJrIjoiw6kifQ==').then(r => r.json()).then(j => w('data=' + j.k));
+        </script>"#);
+        for want in ["query=a=1&amp;b=2:2", "inner-connected", "shadow=true", "sheets=2", "kids=4", "idb=true", "data=é"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
+    fn what_single_page_apps_measure_and_style() {
+        let (_, o) = run(r#"<p class=secret>x</p><my-el></my-el><script>
+        var w = (t) => document.body.append(' ' + t);
+        var st = document.createElement('style'); document.head.appendChild(st);
+        st.sheet.insertRule('.secret{display:none}', st.sheet.cssRules.length);
+        var a = new CSSStyleSheet(); a.replaceSync('.adopted{display:none}'); document.adoptedStyleSheets = [a];
+        customElements.define('my-el', class extends HTMLElement { connectedCallback() { this.options = 1; this.form = 2; this.rows = 3; this.textContent = 'own=' + (this.options + this.form + this.rows); } });
+        var r = document.createRange(); r.selectNodeContents(document.body);
+        w('at=' + [document.body.scrollTop + document.body.clientLeft, document.body.namespaceURI.includes('xhtml'), r.getClientRects().length, PerformanceObserver.supportedEntryTypes.length]);
+        </script>"#);
+        for want in [".secret{display:none}</style>", "<style>.adopted{display:none}</style></head>", "own=6", "at=0,true,1,0"] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
+    fn hashes_signals_and_prototypes_behave() {
+        let (_, o) = run(r#"<div id=d></div><script>
+        var w = (t) => document.body.append(' ' + t);
+        var hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+        var text = new TextEncoder().encode('abc');
+        Promise.all([crypto.subtle.digest('SHA-256', text), crypto.subtle.digest({ name: 'sha-1' }, new TextEncoder().encode('a'.repeat(200)))]).then(([a, b]) => w('sha=' + hex(a) + ' ' + hex(b)));
+        Object.defineProperty(HTMLTemplateElement.prototype, 'appendChild', { value: function () { throw new Error('templates only'); } });
+        document.getElementById('d').appendChild(document.createElement('b')); w('kids=' + document.getElementById('d').children.item(0).tagName);
+        w('has=' + ['transform' in document.body.style, new AbortController().signal instanceof AbortSignal]);
+        navigator.locks.request('x', () => 'held').then((v) => w('lock=' + v));
+        console.error(new Error('shown when debugging'));
+        </script>"#);
+        for want in [
+            "sha=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad e61cfffe0d9195a525fc6cf06ca2d77119c24a40",
+            "kids=B",
+            "has=true,true",
+            "lock=held",
+        ] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
+    fn scripts_from_blobs_and_data() {
+        let (_, o) = run(r#"<script src="data:text/javascript;base64,ZG9jdW1lbnQuYm9keS5hcHBlbmQoJ2Zyb20tZGF0YSAnKQ=="></script><script>
+        var s = document.createElement('script'); s.src = URL.createObjectURL(new Blob(["document.body.append('from-' + 'blob ')"]));
+        s.onload = () => document.body.append('load' + 'ed '); document.head.appendChild(s);
+        </script>"#);
+        for want in ["from-data ", "from-blob ", "loaded "] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
+    fn frames_and_popups_do_not_move_the_page() {
+        let (_, o) = run(r#"<iframe name=f></iframe><form action=/x target=f></form><p>stay</p><script>
+        var i = document.querySelector('iframe'); i.contentWindow.location.replace('/a'); i.contentWindow.location.href = '/b'; i.contentDocument.location = '/c';
+        window.open('/popup'); document.querySelector('form').submit();
+        </script>"#);
+        assert!(o.nav.is_none() && o.html.contains("stay"), "{}", o.html);
+        // opening in this same window is no pop-up
+        let (_, o) = run("<p>x</p><script>window.open('/go', '_self')</script>");
+        assert!(o.nav.is_some(), "{}", o.html);
+    }
+
+    #[test]
+    fn static_imports_are_seen() {
+        let code = r#"import{a}from"./a.js";import "./b.js?v=2"; export * from '../c.mjs'; import x from 'lib'; Array.from("./d.js"); import('./e.js')"#;
+        let mut found: Vec<&str> = imports(code).collect();
+        found.sort();
+        assert_eq!(found, ["../c.mjs", "./a.js", "./b.js?v=2"]);
     }
 
     #[test]
