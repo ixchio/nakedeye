@@ -937,6 +937,15 @@ mod tests {
     }
 
     #[test]
+    fn frames_and_popups_do_not_move_the_page() {
+        let (_, o) = run(r#"<iframe name=f></iframe><form action=/x target=f></form><p>stay</p><script>
+        var i = document.querySelector('iframe'); i.contentWindow.location.replace('/a'); i.contentWindow.location.href = '/b'; i.contentDocument.location = '/c';
+        window.open('/popup'); document.querySelector('form').submit();
+        </script>"#);
+        assert!(o.nav.is_none() && o.html.contains("stay"), "{}", o.html);
+    }
+
+    #[test]
     fn static_imports_are_seen() {
         let code = r#"import{a}from"./a.js";import "./b.js?v=2"; export * from '../c.mjs'; import x from 'lib'; Array.from("./d.js"); import('./e.js')"#;
         let mut found: Vec<&str> = imports(code).collect();

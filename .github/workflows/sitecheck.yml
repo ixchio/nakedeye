@@ -22,15 +22,7 @@ jobs:
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
       - run: cargo build --release --locked
-      # TEMPORARY: look closely at three pages instead of the full run
-      - name: look closer
-        run: |
-          for u in https://react.dev/learn https://www.airbnb.com/ "https://www.bing.com/search?q=rust+programming"; do
-            echo "=== $u"
-            printf 'open %s\nquit\n' "$u" | NAKEDEYE_DEBUG=1 NAKEDEYE_DUMP=1 timeout 90 target/release/nakedeye > out.txt 2> err.txt || true
-            grep -vE "^js: (run|request) " err.txt | cut -c1-3200 | head -60 | sed 's/^/| /'
-            echo "--- output"; head -c 2500 out.txt | sed 's/^/| /'; echo
-          done
+      - run: python3 scripts/sitecheck.py --bin target/release/nakedeye --jobs 4 --out out
       # where a crash happened: rebuild with symbols and run those sites again under gdb
       - name: crash traces
         if: always()

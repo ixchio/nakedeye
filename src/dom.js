@@ -280,7 +280,7 @@
     getAttributeNames() { return this._a.map(function (a) { return a[0]; }); }
     get relList() { var e = this; return { supports: function () { return true; }, contains: function (t) { return (e.getAttribute("rel") || "").split(/\s+/).indexOf(t) >= 0; }, add: function () {}, remove: function () {} }; }
     get contentDocument() { return this.localName === "iframe" ? this._doc || (this._doc = newDocument()) : null; }
-    get contentWindow() { if (this.localName !== "iframe") return null; var d = this.contentDocument; return this._win || (this._win = { document: d, location: location, navigator: G.navigator, parent: G, top: G, postMessage: function () {}, addEventListener: function () {}, removeEventListener: function () {} }); }
+    get contentWindow() { if (this.localName !== "iframe") return null; var d = this.contentDocument; return this._win || (this._win = { document: d, location: d.location, navigator: G.navigator, parent: G, top: G, postMessage: noop, addEventListener: noop, removeEventListener: noop }); }
     getContext(t) { return this.localName === "canvas" && t === "2d" ? this._ctx || (this._ctx = canvas2d(this)) : null; } canPlayType() { return ""; } play() { return Promise.resolve(); } pause() {} load() {}
     showModal() { this.setAttribute("open", ""); } show() { this.setAttribute("open", ""); } close() { this.removeAttribute("open"); }
     showPopover() {} hidePopover() {} togglePopover() {} setPointerCapture() {} releasePointerCapture() {} getAnimations() { return []; }
@@ -376,7 +376,7 @@
       }
       if (!this.dispatchEvent(e)) return;
       var a = this.closest("a[href]");
-      if (a) { var h = a.getAttribute("href"); if (h && !/^javascript:/i.test(h) && h[0] !== "#") navTo = __join(location.href, h); return; }
+      if (a) { var h = a.getAttribute("href"); if (h && !/^javascript:/i.test(h) && h[0] !== "#" && !framed(a.getAttribute("target"))) navTo = __join(location.href, h); return; }
       if ((this.localName === "button" && t === "submit") || (this.localName === "input" && (t === "submit" || t === "image"))) { var fm = this.form; if (fm) submitForm(fm, this, true); }
     }
   }
@@ -547,11 +547,15 @@
     }
   }
 
+  // a form or link aimed at a frame of the page loads there, not here
+  function framed(name) { var found = false; if (name) walk(document, function (e) { if (e.localName === "iframe" && e.getAttribute("name") === name) return (found = true); }); return found; }
+  var acting = false; // set once the person clicks, types or submits
   function submitForm(form, submitter, events) {
     if (events) {
       var e = new Event("submit", { bubbles: true, cancelable: true }); e.submitter = submitter;
       if (!form.dispatchEvent(e)) return;
     }
+    if (framed(submitter && submitter.getAttribute("formtarget") || form.getAttribute("target"))) return;
     var pairs = formPairs(form, submitter), m = (form.getAttribute("method") || "get").toLowerCase();
     navTo = { url: form.action || location.href, method: m === "post" ? "post" : "get", body: pairs };
   }
@@ -829,6 +833,7 @@
     var d = new Document(), h = new Element("html"), hd = new Element("head"), b = new Element("body");
     h.appendChild(hd); h.appendChild(b); h.parentNode = d; d.childNodes = [h]; d.readyState = "complete";
     if (typeof title === "string") { var t = new Element("title"); t.textContent = title; hd.appendChild(t); }
+    own(d, "location", { href: "about:blank", origin: "null", assign: noop, replace: noop, reload: noop, toString: function () { return "about:blank"; } });
     return d;
   }
 
@@ -1284,7 +1289,7 @@
     crypto: { getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; }, randomUUID: function () { return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, function (c) { return (c ^ (Math.random() * 16) >> (c / 4)).toString(16); }); }, subtle: { digest: function (alg, data) { return new Promise(function (ok) { ok(hash(alg, data)); }); } } },
     btoa: b64e, atob: b64d,
     alert: function (m) { dialogs.push("alert: " + m); }, confirm: function (m) { dialogs.push("confirm: " + m); return true; }, prompt: function (m) { dialogs.push("prompt: " + m); return null; },
-    open: function (u) { if (u) navTo = __join(loc.href, String(u)); return null; }, close: function () {}, print: function () {}, focus: function () {}, blur: function () {}, stop: function () {},
+    open: function (u) { if (u && acting) navTo = __join(loc.href, String(u)); return null; }, close: function () {}, print: function () {}, focus: function () {}, blur: function () {}, stop: function () {},
     scrollTo: function () {}, scrollBy: function () {}, scroll: function () {}, getSelection: function () { return document.getSelection(); },
     postMessage: function (d) { later(function () { var e = new Event("message"); e.data = d; e.source = G; e.origin = location.origin; G.dispatchEvent(e); }); },
     console: { log: function () {}, info: function () {}, warn: note, error: note, debug: function () {}, trace: function () {}, dir: function () {}, table: function () {}, group: function () {}, groupEnd: function () {}, groupCollapsed: function () {}, time: function () {}, timeEnd: function () {}, assert: function () {}, count: function () {} },
@@ -1388,14 +1393,14 @@
   G.__dialogs = function () { var d = dialogs; dialogs = []; return JSON.stringify(d); };
   G.__errors = function () { var e = errors.concat(notes); errors = []; notes = []; return JSON.stringify(e); };
   G.__err = function (x) { errors.push(String(x)); };
-  G.__click = function (id) { var e = __byId(id); if (!e) return 0; e.click(); return 1; };
+  G.__click = function (id) { var e = __byId(id); if (!e) return 0; acting = true; e.click(); return 1; };
   G.__set = function (id, v, kind) {
-    var e = __byId(id); if (!e) return 0;
+    var e = __byId(id); if (!e) return 0; acting = true;
     if (kind === "check") e.checked = v === "true"; else e.value = v;
     e.dispatchEvent(new Event("input", { bubbles: true })); e.dispatchEvent(new Event("change", { bubbles: true }));
     return 1;
   };
-  G.__submit = function (id, subId) { var f = __byId(id); if (!f) return 0; submitForm(f, subId ? __byId(subId) : null, true); return 1; };
-  G.__key = function (id, k) { var e = __byId(id); if (!e) return 0; e.dispatchEvent(new Event("keydown", { bubbles: true, cancelable: true, key: k })); e.dispatchEvent(new Event("keyup", { bubbles: true, key: k })); return 1; };
+  G.__submit = function (id, subId) { var f = __byId(id); if (!f) return 0; acting = true; submitForm(f, subId ? __byId(subId) : null, true); return 1; };
+  G.__key = function (id, k) { var e = __byId(id); if (!e) return 0; acting = true; e.dispatchEvent(new Event("keydown", { bubbles: true, cancelable: true, key: k })); e.dispatchEvent(new Event("keyup", { bubbles: true, key: k })); return 1; };
   G.__setUrl = function (u) { loc.href = u; };
 })();
