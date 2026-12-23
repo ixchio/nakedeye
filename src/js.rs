@@ -949,6 +949,14 @@ mod tests {
     }
 
     #[test]
+    fn a_scripted_page_shows_no_noscript() {
+        let mut d = nakedeye::page::parse("<p>shown</p><noscript>only without scripts</noscript>");
+        d.scripted = true;
+        let t = nakedeye::page::render(&d, &nakedeye::css::Sheet::default()).text;
+        assert!(t.contains("shown") && !t.contains("only without"), "{t}");
+    }
+
+    #[test]
     fn static_imports_are_seen() {
         let code = r#"import{a}from"./a.js";import "./b.js?v=2"; export * from '../c.mjs'; import x from 'lib'; Array.from("./d.js"); import('./e.js')"#;
         let mut found: Vec<&str> = imports(code).collect();

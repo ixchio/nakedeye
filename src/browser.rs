@@ -563,6 +563,7 @@ impl Browser {
                     }
                     self.hops = 0;
                     before = Some(std::mem::replace(&mut doc, page::parse(&out.html)));
+                    doc.scripted = true;
                     notes = dialog_notes(&out.dialogs);
                     if out.failed > 0 && std::env::var("NAKEDEYE_DEBUG").is_ok() {
                         notes.push(format!("[nakedeye] JavaScript: {} scripts ran, {} failed, {} skipped", out.ran, out.failed, out.skipped));
@@ -578,6 +579,8 @@ impl Browser {
             // as served, under its own styles and not the ones scripts added
             let served = before.map(|mut b| {
                 b.smuggled = smuggled.clone();
+                // compare like with like: a big <noscript> would otherwise look like text the scripts removed
+                b.scripted = true;
                 let s = self.sheet_for(&b, &u, &mut got);
                 (page::render(&b, &s), s)
             });
@@ -671,6 +674,7 @@ impl Browser {
         let c = self.cur.as_mut().unwrap();
         let mut doc = page::parse(&out.html);
         doc.smuggled = c.smuggled.clone();
+        doc.scripted = true;
         let old = std::mem::take(&mut c.page.text);
         c.page = page::render(&doc, &c.sheet);
         c.notes = dialog_notes(&out.dialogs);

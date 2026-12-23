@@ -24,6 +24,8 @@ pub struct Doc {
     pub nodes: Vec<Node>,
     /// messages spelled in invisible Unicode (tag characters, variation selectors)
     pub smuggled: Vec<String>,
+    /// shown to someone whose browser runs scripts, who never sees <noscript>
+    pub scripted: bool,
 }
 
 pub fn parse(html: &str) -> Doc {
@@ -516,8 +518,8 @@ impl<'a> R<'a> {
         }
         if tag == "noscript" {
             let t = text_of(self.doc, i);
-            // once scripts have run (self.js), this is what a browser never shows
-            if self.js || guard::check(&t).is_some() || guard::check_visible(&t).is_some() {
+            // once scripts have run, this is what a browser never shows
+            if self.js || self.doc.scripted || guard::check(&t).is_some() || guard::check_visible(&t).is_some() {
                 return self.hide(i, "noscript (people with JavaScript never see it)");
             }
         }
