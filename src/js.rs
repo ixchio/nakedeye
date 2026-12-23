@@ -943,6 +943,9 @@ mod tests {
         window.open('/popup'); document.querySelector('form').submit();
         </script>"#);
         assert!(o.nav.is_none() && o.html.contains("stay"), "{}", o.html);
+        // opening in this same window is no pop-up
+        let (_, o) = run("<p>x</p><script>window.open('/go', '_self')</script>");
+        assert!(o.nav.is_some(), "{}", o.html);
     }
 
     #[test]
