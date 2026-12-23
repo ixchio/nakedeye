@@ -903,6 +903,29 @@ mod tests {
     }
 
     #[test]
+    fn hashes_signals_and_prototypes_behave() {
+        let (_, o) = run(r#"<div id=d></div><script>
+        var w = (t) => document.body.append(' ' + t);
+        var hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+        var text = new TextEncoder().encode('abc');
+        Promise.all([crypto.subtle.digest('SHA-256', text), crypto.subtle.digest({ name: 'sha-1' }, new TextEncoder().encode('a'.repeat(200)))]).then(([a, b]) => w('sha=' + hex(a) + ' ' + hex(b)));
+        Object.defineProperty(HTMLTemplateElement.prototype, 'appendChild', { value: function () { throw new Error('templates only'); } });
+        document.getElementById('d').appendChild(document.createElement('b')); w('kids=' + document.getElementById('d').children.item(0).tagName);
+        w('has=' + ['transform' in document.body.style, new AbortController().signal instanceof AbortSignal]);
+        navigator.locks.request('x', () => 'held').then((v) => w('lock=' + v));
+        console.error(new Error('shown when debugging'));
+        </script>"#);
+        for want in [
+            "sha=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad e61cfffe0d9195a525fc6cf06ca2d77119c24a40",
+            "kids=B",
+            "has=true,true",
+            "lock=held",
+        ] {
+            assert!(o.html.contains(want), "{want}: {}", o.html);
+        }
+    }
+
+    #[test]
     fn static_imports_are_seen() {
         let code = r#"import{a}from"./a.js";import "./b.js?v=2"; export * from '../c.mjs'; import x from 'lib'; Array.from("./d.js"); import('./e.js')"#;
         let mut found: Vec<&str> = imports(code).collect();

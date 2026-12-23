@@ -8,6 +8,7 @@
   var NOW = __now0, CLOCK = 0;
   var ids = 0, timers = [], timerSeq = 0, dialogs = [], navTo = null, errors = [];
   // injected: scripts added by scripts, waiting for the host to fetch them. registry: custom elements.
+  var TEMPLATE; // the prototype of <template>s
   var booting = false, injected = [], byInjected = {}, registry = {}, defined = {}, upgrading = null, creating = null;
   var VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
   var RAW = /^(script|style|textarea|title|xmp|noscript)$/;
@@ -82,6 +83,10 @@
     try { return f.call(self, a); } catch (x) { errors.push(errText(x)); }
   }
   function errText(x) { return x && x.stack ? String(x) + "\n" + x.stack : String(x); }
+  var notes = []; // the first few things the page reports as warnings or errors
+  function note() {
+    if (notes.length < 5) try { notes.push("console: " + Array.prototype.map.call(arguments, function (a) { return a && a.stack ? errText(a) : String(a); }).join(" ").slice(0, 200)); } catch (x) {}
+  }
 
   // ---------------- nodes ----------------
   class Node extends Target {
@@ -172,7 +177,7 @@
   function all(n, test) { var r = []; walk(n, function (e) { if (test(e)) r.push(e); }); return r; }
 
   class Parent extends Node {
-    get children() { return elems(this); }
+    get children() { return list(elems(this)); }
     get childElementCount() { return elems(this).length; }
     get firstElementChild() { return elems(this)[0] || null; }
     get lastElementChild() { var e = elems(this); return e[e.length - 1] || null; }
@@ -238,6 +243,7 @@
     return new Proxy(api, {
       get: function (t, k) { if (k in t) return t[k]; if (typeof k !== "string") return undefined; return t.getPropertyValue(kebab(k)); },
       set: function (t, k, v) { if (k === "cssText") { t.cssText = v; return true; } t.setProperty(kebab(String(k)), v == null ? "" : String(v)); return true; },
+      has: function (t, k) { return k in t || typeof k === "string" && /^[a-z][a-zA-Z]*$/.test(k); },
     });
   }
 
@@ -251,6 +257,7 @@
       if (upgrading) { var u = upgrading; upgrading = null; return u; }
       if (tag === undefined) { tag = creating; creating = null; for (var k in registry) if (!tag && registry[k].ctor === new.target) tag = k; }
       this.localName = String(tag || "unknown").toLowerCase(); this._a = [];
+      if (this.localName === "template" && TEMPLATE) Object.setPrototypeOf(this, TEMPLATE);
     }
     get tagName() { return this.localName.toUpperCase(); }
     get nodeName() { return this.tagName; }
@@ -424,7 +431,7 @@
     get paused() { return is(this, " video audio ") || undefined; },
     get currentTime() { return is(this, " video audio ") ? 0 : undefined; }, set currentTime(v) {},
     get readyState() { return is(this, " video audio ") ? 0 : undefined; },
-    get textTracks() { return is(this, " video audio ") ? [] : undefined; },
+    get textTracks() { return is(this, " video audio ") ? quiet({ length: 0 }) : undefined; },
     toDataURL: function () { return "data:,"; }, toBlob: function (f) { later(function () { f(null); }); },
     // forms, text boxes, tables
     get length() { return this.localName === "form" ? this.elements.length : this.localName === "select" ? this.options.length : undefined; },
@@ -1060,8 +1067,14 @@
     }
     clone() { return new Request(this); }
   }
-  function AbortController() { var s = (this.signal = { aborted: false, reason: undefined, addEventListener: function () {}, removeEventListener: function () {}, throwIfAborted: function () {} }); this.abort = function () {}; return this; }
-  var AbortSignal = { timeout: function () { return new AbortController().signal; }, any: function () { return new AbortController().signal; }, abort: function () { return new AbortController().signal; } };
+  class AbortSignal extends Target {
+    constructor() { super(); this.aborted = false; this.reason = undefined; }
+    throwIfAborted() {}
+    static timeout() { return new AbortSignal(); }
+    static any() { return new AbortSignal(); }
+    static abort() { return new AbortSignal(); }
+  }
+  function AbortController() { this.signal = new AbortSignal(); this.abort = function () {}; }
   class Response {
     constructor(body, o) { o = o || {}; this._b = body == null ? "" : String(body); this.status = o.status === 0 ? 0 : o.status || 200; this.ok = this.status >= 200 && this.status < 300; this.headers = new Headers(o.headers); this.url = o.url || ""; this.statusText = ""; this.redirected = false; this.type = this.status ? "basic" : "opaque"; }
     get body() { var b = this._b; return this._s || (this._s = new ReadableStream({ start: function (c) { if (b) c.enqueue(new TextEncoder().encode(b)); c.close(); } })); }
@@ -1183,9 +1196,45 @@
     return o;
   }
 
+  function hash(alg, data) {
+    var name = String(alg && alg.name || alg).toUpperCase();
+    if (name !== "SHA-1" && name !== "SHA-256") throw new Error("not available");
+    var bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    var len = bytes.length, words = new Int32Array(((len + 72) >> 6) << 4), i, t, a, b, c, d, e, f, g, h, x, y;
+    for (i = 0; i < len; i++) words[i >> 2] |= bytes[i] << (24 - (i & 3) * 8);
+    words[len >> 2] |= 128 << (24 - (len & 3) * 8);
+    words[words.length - 2] = len / 536870912; words[words.length - 1] = len << 3;
+    function rot(v, n) { return (v >>> n) | (v << (32 - n)); }
+    var long = name === "SHA-256", H = [], K = [], w = new Int32Array(80);
+    if (long) { // the fractions of the square and cube roots of the first primes
+      for (var p = 2; K.length < 64; p++) { for (f = 2; f * f <= p && p % f; f++); if (f * f > p) { if (H.length < 8) H.push((Math.sqrt(p) * 4294967296) | 0); K.push((Math.cbrt(p) * 4294967296) | 0); } }
+    } else H = [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476, 0xc3d2e1f0 | 0];
+    for (var at = 0; at < words.length; at += 16) {
+      a = H[0]; b = H[1]; c = H[2]; d = H[3]; e = H[4]; f = H[5]; g = H[6]; h = H[7];
+      for (t = 0; t < (long ? 64 : 80); t++) {
+        if (t < 16) w[t] = words[at + t];
+        else if (long) { x = w[t - 15]; y = w[t - 2]; w[t] = w[t - 16] + (rot(x, 7) ^ rot(x, 18) ^ (x >>> 3)) + w[t - 7] + (rot(y, 17) ^ rot(y, 19) ^ (y >>> 10)); }
+        else w[t] = rot(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 31);
+        if (long) {
+          x = h + (rot(e, 6) ^ rot(e, 11) ^ rot(e, 25)) + ((e & f) ^ (~e & g)) + K[t] + w[t] | 0;
+          y = (rot(a, 2) ^ rot(a, 13) ^ rot(a, 22)) + ((a & b) ^ (a & c) ^ (b & c)) | 0;
+          h = g; g = f; f = e; e = d + x | 0; d = c; c = b; b = a; a = x + y | 0;
+        } else {
+          x = t < 20 ? ((b & c) | (~b & d)) + 0x5a827999 : t < 40 ? (b ^ c ^ d) + 0x6ed9eba1 : t < 60 ? ((b & c) | (b & d) | (c & d)) - 0x70e44324 : (b ^ c ^ d) - 0x359d3e2a;
+          y = rot(a, 27) + e + w[t] + x | 0;
+          e = d; d = c; c = rot(b, 2); b = a; a = y;
+        }
+      }
+      [a, b, c, d, e, f, g, h].slice(0, H.length).forEach(function (v, j) { H[j] = H[j] + v | 0; });
+    }
+    var out = new DataView(new ArrayBuffer(H.length * 4));
+    H.forEach(function (v, j) { out.setInt32(j * 4, v); });
+    return out.buffer;
+  }
+
   var W = {
     window: G, self: G, top: G, parent: G, frames: G, globalThis: G, document: document, location: location,
-    navigator: { userAgent: __ua, appVersion: __ua.replace(/^Mozilla\//, ""), appName: "Netscape", product: "Gecko", language: "en-US", languages: ["en-US", "en"], platform: "Linux x86_64", cookieEnabled: true, onLine: true, webdriver: false, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, vendor: "", doNotTrack: "1", plugins: [], mimeTypes: [], pdfViewerEnabled: false, javaEnabled: function () { return false; }, sendBeacon: function () { return true; }, clipboard: { writeText: function () { return Promise.resolve(); } }, serviceWorker: { ready: new Promise(function () {}), controller: null, register: function () { return new Promise(function () {}); }, getRegistration: function () { return Promise.resolve(); }, getRegistrations: function () { return Promise.resolve([]); }, addEventListener: function () {}, removeEventListener: function () {} }, permissions: { query: function () { return Promise.resolve({ state: "prompt", onchange: null, addEventListener: function () {} }); } }, userAgentData: undefined, appCodeName: "Mozilla", productSub: "20030107", vendorSub: "", connection: quiet({ effectiveType: "4g", saveData: false, downlink: 10, rtt: 50 }), userActivation: { hasBeenActive: false, isActive: false }, getGamepads: function () { return []; }, vibrate: function () { return false; }, geolocation: { getCurrentPosition: function (_, no) { if (no) later(function () { no({ code: 1, message: "denied" }); }); }, watchPosition: function () { return 0; }, clearWatch: noop } },
+    navigator: { userAgent: __ua, appVersion: __ua.replace(/^Mozilla\//, ""), appName: "Netscape", product: "Gecko", language: "en-US", languages: ["en-US", "en"], platform: "Linux x86_64", cookieEnabled: true, onLine: true, webdriver: false, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, vendor: "", doNotTrack: "1", plugins: [], mimeTypes: [], pdfViewerEnabled: false, javaEnabled: function () { return false; }, sendBeacon: function () { return true; }, clipboard: { writeText: function () { return Promise.resolve(); } }, serviceWorker: { ready: new Promise(function () {}), controller: null, register: function () { return new Promise(function () {}); }, getRegistration: function () { return Promise.resolve(); }, getRegistrations: function () { return Promise.resolve([]); }, addEventListener: function () {}, removeEventListener: function () {} }, permissions: { query: function () { return Promise.resolve({ state: "prompt", onchange: null, addEventListener: function () {} }); } }, userAgentData: undefined, appCodeName: "Mozilla", productSub: "20030107", vendorSub: "", connection: quiet({ effectiveType: "4g", saveData: false, downlink: 10, rtt: 50 }), userActivation: { hasBeenActive: false, isActive: false }, getGamepads: function () { return []; }, vibrate: function () { return false; }, locks: { request: function (name, a, b) { var f = b || a; return Promise.resolve().then(function () { return f({ name: name, mode: "exclusive" }); }); }, query: function () { return Promise.resolve({ held: [], pending: [] }); } }, geolocation: { getCurrentPosition: function (_, no) { if (no) later(function () { no({ code: 1, message: "denied" }); }); }, watchPosition: function () { return 0; }, clearWatch: noop } },
     screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: quiet({ type: "landscape-primary", angle: 0 }) },
     opener: null, length: 0, status: "", screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
     innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: "", closed: false, isSecureContext: true, origin: "",
@@ -1220,13 +1269,13 @@
     IntersectionObserver: function (cb) { return Obs(cb); }, ResizeObserver: function (cb) { return Obs(null); }, MutationObserver: function () { return { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } }; }, PerformanceObserver: function () { return { observe: noop, disconnect: noop, takeRecords: function () { return []; } }; },
     customElements: customElements,
     performance: { now: function () { return CLOCK; }, mark: function () {}, measure: function () {}, clearMarks: function () {}, clearMeasures: function () {}, getEntries: function () { return []; }, getEntriesByType: function (t) { return t === "navigation" ? [{ type: "navigate", name: __url, entryType: t, startTime: 0, duration: 0, responseStart: 0, responseEnd: 0, domInteractive: 0, domContentLoadedEventEnd: 0, loadEventStart: 0, loadEventEnd: 0, activationStart: 0, transferSize: 0 }] : []; }, getEntriesByName: function () { return []; }, addEventListener: function () {}, timing: { navigationStart: NOW, fetchStart: NOW, responseStart: NOW, responseEnd: NOW, domInteractive: NOW, domContentLoadedEventStart: NOW, domContentLoadedEventEnd: NOW, loadEventStart: NOW, loadEventEnd: NOW }, navigation: { type: 0 }, timeOrigin: NOW, clearResourceTimings: noop, setResourceTimingBufferSize: noop, toJSON: function () { return {}; } },
-    crypto: { getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; }, randomUUID: function () { return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, function (c) { return (c ^ (Math.random() * 16) >> (c / 4)).toString(16); }); }, subtle: { digest: function () { return Promise.reject(new Error("not available")); } } },
+    crypto: { getRandomValues: function (a) { for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; }, randomUUID: function () { return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, function (c) { return (c ^ (Math.random() * 16) >> (c / 4)).toString(16); }); }, subtle: { digest: function (alg, data) { return new Promise(function (ok) { ok(hash(alg, data)); }); } } },
     btoa: b64e, atob: b64d,
     alert: function (m) { dialogs.push("alert: " + m); }, confirm: function (m) { dialogs.push("confirm: " + m); return true; }, prompt: function (m) { dialogs.push("prompt: " + m); return null; },
     open: function (u) { if (u) navTo = __join(loc.href, String(u)); return null; }, close: function () {}, print: function () {}, focus: function () {}, blur: function () {}, stop: function () {},
     scrollTo: function () {}, scrollBy: function () {}, scroll: function () {}, getSelection: function () { return document.getSelection(); },
     postMessage: function (d) { later(function () { var e = new Event("message"); e.data = d; e.source = G; e.origin = location.origin; G.dispatchEvent(e); }); },
-    console: { log: function () {}, info: function () {}, warn: function () {}, error: function () {}, debug: function () {}, trace: function () {}, dir: function () {}, table: function () {}, group: function () {}, groupEnd: function () {}, groupCollapsed: function () {}, time: function () {}, timeEnd: function () {}, assert: function () {}, count: function () {} },
+    console: { log: function () {}, info: function () {}, warn: note, error: note, debug: function () {}, trace: function () {}, dir: function () {}, table: function () {}, group: function () {}, groupEnd: function () {}, groupCollapsed: function () {}, time: function () {}, timeEnd: function () {}, assert: function () {}, count: function () {} },
     Image: function () { return document.createElement("img"); }, Option: function (t, v) { var o = document.createElement("option"); o.textContent = t || ""; if (v !== undefined) o.setAttribute("value", v); return o; },
     XPathEvaluator: function () { this.evaluate = function () { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; } }; }; this.createExpression = function () { return { evaluate: this.evaluate }; }; },
     XPathResult: { ORDERED_NODE_SNAPSHOT_TYPE: 7, FIRST_ORDERED_NODE_TYPE: 9, ANY_TYPE: 0 },
@@ -1236,7 +1285,7 @@
   ("Anchor:a Area Audio Base Body BR Button Canvas Data DataList Details Dialog Div DList:dl Embed FieldSet Form Frame FrameSet Head Heading:h1,h2,h3,h4,h5,h6 HR Html IFrame Image:img Input Label Legend LI Link Map Media:audio,video Menu Meta Meter Mod:ins,del Object OList:ol OptGroup Option Output Paragraph:p Param Picture Pre Progress Quote:q,blockquote Script Select Slot Source Span Style Table TableCaption:caption TableCell:td,th TableCol:col,colgroup TableRow:tr TableSection:tbody,thead,tfoot Template TextArea Time Title Track UList:ul Unknown:? Video").split(" ").forEach(function (entry) {
     var n = entry.split(":")[0], tags = (entry.split(":")[1] || n.toLowerCase()).split(",");
     function C() { return Reflect.construct(Element, [], new.target || C); }
-    C.prototype = Element.prototype;
+    C.prototype = n === "Template" ? (TEMPLATE = Object.create(Element.prototype, { constructor: { value: C, writable: true, configurable: true } })) : Element.prototype;
     Object.defineProperty(C, Symbol.hasInstance, { value: function (x) { return this === C ? !!x && x.nodeType === 1 && tags.indexOf(x.localName) > -1 : Function.prototype[Symbol.hasInstance].call(this, x); } });
     W["HTML" + n + "Element"] = C;
   });
@@ -1324,7 +1373,7 @@
   G.__html = function () { G.__marking = 1; var h = "<!DOCTYPE html>" + ser(document.documentElement); G.__marking = 0; return h; };
   G.__nav = function () { var n = navTo; navTo = null; return n === null || (typeof n === "string" ? !/^https?:/i.test(n) : /^(about|javascript|data|blob):/i.test(n.url)) ? "" : JSON.stringify(n); };
   G.__dialogs = function () { var d = dialogs; dialogs = []; return JSON.stringify(d); };
-  G.__errors = function () { var e = errors; errors = []; return JSON.stringify(e); };
+  G.__errors = function () { var e = errors.concat(notes); errors = []; notes = []; return JSON.stringify(e); };
   G.__err = function (x) { errors.push(String(x)); };
   G.__click = function (id) { var e = __byId(id); if (!e) return 0; e.click(); return 1; };
   G.__set = function (id, v, kind) {

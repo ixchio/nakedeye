@@ -337,10 +337,12 @@ def run_nakedeye(binary, url, args=()):
                 errors.append(l[11:300])
         elif l.startswith(("js: unhandled rejection: ", "js: page model failed", "js: fetch failed: ")):
             errors.append(l[4:300])
+    logged = [str(e)[:220] for e in errors if str(e).startswith("console: ")]  # the page's own warnings
+    errors = [e for e in errors if not str(e).startswith("console: ")]
     if code not in (0,):
         errors.insert(0, f"nakedeye exited with {code}: {err.strip().splitlines()[-1][:200] if err.strip() else ''}")
     frames = [m.groups() for m in (FRAME.search(str(e)) for e in errors) if m]
-    return {"status": int(status.group(1)) if status else 200, "text": text, "raw": out, "log": err, "error": failed.group(1)[:200] if failed else "",
+    return {"status": int(status.group(1)) if status else 200, "logged": logged, "text": text, "raw": out, "log": err, "error": failed.group(1)[:200] if failed else "",
             "errors": [str(e)[:300] for e in errors], "frames": list(dict.fromkeys(frames))[:3], "crashed": code != 0, "seconds": round(time.time() - t0, 1),
             "warnings": len(re.findall(r"\[nakedeye\] ⚠", out))}
 
@@ -483,6 +485,7 @@ def why_not(row, binary, c_status, c_text, n):
     row["requests"] = [l[4:200] for l in n["log"].split("\n") if l.startswith(("js: request ", "js: fetch failed: "))][:8]
     row["notes"] = [l[:200] for l in n["raw"].split("\n") if l.startswith("[nakedeye] ") and "clean:" not in l][:3]
     row["source"] = places(n["frames"])
+    row["logged"] = n["logged"][:3]
 
 
 def places(frames):
@@ -503,7 +506,7 @@ def report(rows, version, out):
         if "without_scripts" in r:
             lines += [f"         | with scripts off: {r['without_scripts']:.0%}", f"         | missed: {plain(r['missed'])}", f"         | read: {plain(r['read'])}"]
             lines += [f"         | at {plain(s)}" for s in r["source"]]
-            lines += [f"         | {plain(s)}" for s in r["requests"] + r["notes"]]
+            lines += [f"         | {plain(s)}" for s in r["requests"] + r["notes"] + r["logged"]]
     errs = collections.Counter()
     where = {}
     for r in rows:
