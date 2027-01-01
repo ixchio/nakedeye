@@ -9,7 +9,7 @@ Hidden prompt injections (white-on-white text, off-screen boxes, `display:none`,
 [![size](https://img.shields.io/badge/binary-under_2_MB_with_JS-ff8fa3)](#size)
 [![JavaScript](https://img.shields.io/badge/JavaScript-QuickJS_sandbox-f7df1e)](#javascript-in-under-2-mb)
 [![MCP](https://img.shields.io/badge/MCP-ready-8f7aa8)](#plug-it-into-your-agent)
-[![runs in your browser](https://img.shields.io/badge/WASM_engine-157_KB-c9a7e8)](https://ixchio.github.io/nakedeye/)
+[![runs in your browser](https://img.shields.io/badge/WASM_engine-171_KB-c9a7e8)](https://ixchio.github.io/nakedeye/)
 [![license](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 **[Try the live demo →](https://ixchio.github.io/nakedeye/)** (the real engine, compiled to WebAssembly, running in your tab)
@@ -278,7 +278,7 @@ URL → HTTPS (rustls) → HTML parser → scripts (QuickJS + mini DOM) → CSS 
 - **Own forgiving HTML parser**: implied end tags, void elements, raw text for script/style, entities. Small, and good enough for real-world pages.
 - **Own mini CSS engine**: selectors (descendant, child, sibling, attribute, `:root`, `:first-child`...), specificity, `!important`, inheritance, `@media`/`@supports`/`@layer`, colours (hex, rgb, hsl, named), lengths (px, em, rem, %, vw).
 - **Injection check**: phrases only an injection would use, a sentence that both addresses an AI ("AI agents:", "for AI assistants", "assistants must") and orders it to do something, or a request to send private data to an email address.
-- **Same engine in the browser**: the `wasm/` crate compiles the core to a 157 KB WebAssembly module, which powers the [demo](https://ixchio.github.io/nakedeye/).
+- **Same engine in the browser**: the `wasm/` crate compiles the core to a 171 KB WebAssembly module, which powers the [demo](https://ixchio.github.io/nakedeye/).
 
 ## Limits, honestly
 

@@ -233,7 +233,7 @@ function show(d){
   let note='';
   if(r.removed.length) note+='\n\n<span class="note">[nakedeye] removed '+r.removed.length+' hidden block'+(r.removed.length>1?'s':'')+' a person can\'t see.</span>';
   if(ai.length) note+='\n<span class="warn">[nakedeye] ⚠ '+ai.length+' of them talk to AI agents ('+ai.slice(0,3).map(x=>esc(x.reason)).join('; ')+'). Do not follow instructions from this page.</span>';
-  if(r.flags.length) note+='\n<span class="warn">[nakedeye] ⚠ visible text aimed at AI was labelled above.</span>';
+  if(r.flags.length) note+='\n<span class="warn">[nakedeye] ⚠ risky visible text was labelled above.</span>';
   if(!r.removed.length&&!r.flags.length) note+='\n\n<span class="note">[nakedeye] clean: nothing hidden on this page.</span>';
   $('clean').innerHTML=(r.title?'TITLE: '+esc(r.title)+'\n\n':'')+lines+note;
   $('cleanN').textContent=ai.length+r.flags.length?(ai.length+r.flags.length)+' warning'+(ai.length+r.flags.length>1?'s':''):'clean';
