@@ -344,7 +344,8 @@ def run_nakedeye(binary, url, args=()):
     frames = [m.groups() for m in (FRAME.search(str(e)) for e in errors) if m]
     return {"status": int(status.group(1)) if status else 200, "logged": logged, "text": text, "raw": out, "log": err, "error": failed.group(1)[:200] if failed else "",
             "errors": [str(e)[:300] for e in errors], "frames": list(dict.fromkeys(frames))[:3], "crashed": code != 0, "seconds": round(time.time() - t0, 1),
-            "warnings": len(re.findall(r"\[nakedeye\] ⚠", out))}
+            "warnings": len(re.findall(r"\[nakedeye\] ⚠", out)),
+            "flags": list(dict.fromkeys(l.strip()[:260] for l in out.split("\n") if "[nakedeye] ⚠" in l))[:4]}
 
 
 def judge(c_status, c_text, n):
@@ -443,7 +444,7 @@ def check(todo, total, rows, binary, exe, out, jobs, min_free):
 def record(rows, out, i, u, c_status, c_text, n):
     verdict, coverage, cwords, nwords = judge(c_status, c_text, n)
     rows.append({"url": u, "verdict": verdict, "coverage": round(coverage, 2), "chrome_status": c_status, "status": n["status"],
-                 "chrome_words": cwords, "words": nwords, "seconds": n["seconds"], "warnings": n["warnings"],
+                 "chrome_words": cwords, "words": nwords, "seconds": n["seconds"], "warnings": n["warnings"], "flags": n["flags"],
                  "error": n["error"], "script_errors": n["errors"][:8]})
     slug = f"{i:03d}-" + re.sub(r"\W+", "-", u.split("//")[1])[:50]
     if verdict != "good":
@@ -507,6 +508,10 @@ def report(rows, version, out):
             lines += [f"         | with scripts off: {r['without_scripts']:.0%}", f"         | missed: {plain(r['missed'])}", f"         | read: {plain(r['read'])}"]
             lines += [f"         | at {plain(s)}" for s in r["source"]]
             lines += [f"         | {plain(s)}" for s in r["requests"] + r["notes"] + r["logged"]]
+    lines += ["", "PAGES WITH A SHIELD WARNING (check these for false alarms)"]
+    for r in rows:
+        if r.get("flags"):
+            lines += [f"  {r['url']}"] + [f"         | {plain(f)}" for f in r["flags"]]
     errs = collections.Counter()
     where = {}
     for r in rows:
