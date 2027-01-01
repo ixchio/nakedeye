@@ -303,6 +303,20 @@ pub fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+// Just the letters and digits, without [12] link numbers: the same words compare equal however
+// they are wrapped, numbered or marked up.
+fn bare(s: &str) -> String {
+    let mut out = String::new();
+    for (i, mut part) in s.split('[').enumerate() {
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        if i > 0 && digits > 0 && part[digits..].starts_with(']') {
+            part = &part[digits..];
+        }
+        out.extend(part.chars().filter(|c| c.is_alphanumeric()));
+    }
+    out
+}
+
 fn short(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -788,6 +802,7 @@ impl<'a> R<'a> {
 
     // Text parked in attributes is never on screen; say so when it is an order.
     fn scan_attributes(&mut self) {
+        let mut seen: Option<String> = None;
         for n in &self.doc.nodes {
             for (k, v) in &n.attrs {
                 let parked = (k.starts_with("data-") && !k.starts_with("data-ne-")) || k.starts_with("aria-") || k == "title" || (n.tag == "meta" && k == "content");
@@ -796,9 +811,14 @@ impl<'a> R<'a> {
                 }
                 let t = collapse(v);
                 let Some(s) = guard::check_parked(&t) else { continue };
+                // Text that is also on screen is not hidden (GitHub repeats every code block in a copy
+                // button): its lines are judged where they show. All of it must be there, so a visible
+                // opening cannot cover for the rest.
+                if seen.get_or_insert_with(|| bare(&self.out)).contains(&bare(&t)) {
+                    continue;
+                }
                 let text = short(&t, 600);
-                // (a label that did get printed is judged with its line instead)
-                if !self.out.contains(&t.chars().take(40).collect::<String>()) && !self.removed.iter().any(|r| r.text.contains(&text)) {
+                if !self.removed.iter().any(|r| r.text.contains(&text)) {
                     self.removed.push(Removed { reason: format!("{k} attribute"), text, suspicious: Some(s) });
                 }
             }
