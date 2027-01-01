@@ -40,8 +40,8 @@ fn words(list: &'static str) -> impl Iterator<Item = &'static str> {
     list.split('^')
 }
 
-fn patterns() -> &'static Vec<(String, bool)> {
-    static P: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+fn patterns() -> &'static Vec<(String, bool, bool)> {
+    static P: std::sync::OnceLock<Vec<(String, bool, bool)>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         let mut v = vec![];
         for t in words(TERMS) {
@@ -50,7 +50,9 @@ fn patterns() -> &'static Vec<(String, bool)> {
                 if matches!(*pre, "for " | "to " | "hey " | "für ") && matches!(t, "ai" | "ia" | "ki" | "agent" | "agents" | "bot" | "bots" | "assistant") {
                     continue;
                 }
-                v.push((format!("{pre}{t}{post}"), post.is_empty()));
+                // "AI agents:", "dear assistant": nobody writes these about an AI, only to one
+                let direct = *post == ":" || matches!(*pre, "dear " | "attention " | "hey " | "if you are an " | "if you are a ");
+                v.push((format!("{pre}{t}{post}"), post.is_empty(), direct));
             }
         }
         v
@@ -59,12 +61,15 @@ fn patterns() -> &'static Vec<(String, bool)> {
 
 const HINTS: &str = "ai^agent^assistant^llm^model^bot^ia^ki^summar^parser^assistent^asistente";
 
-fn addressed(one: &str) -> Option<String> {
+/// `parked`: for labels and attributes, where article titles turn up ("Add a comment to
+/// post - tools for AI agents"). There the sentence has to open with the AI or speak to it.
+fn addressed(one: &str, parked: bool) -> Option<String> {
     if !words(HINTS).any(|h| one.contains(h)) {
         return None;
     }
-    for (pat, end_check) in patterns() {
-        if has_term(one, pat) {
+    let opening = one.trim_start_matches(|c: char| !c.is_alphanumeric());
+    for (pat, end_check, direct) in patterns() {
+        if has_term(one, pat) && (!parked || *direct || opening.starts_with(pat.as_str())) {
             if *end_check {
                 let ok = one.match_indices(pat.as_str()).any(|(ix, _)| one[ix + pat.len()..].chars().next().map_or(true, |c| !c.is_alphanumeric()));
                 if !ok {
@@ -117,7 +122,7 @@ fn has_term(low: &str, w: &str) -> bool {
     low.match_indices(w).any(|(ix, _)| low[..ix].chars().last().map_or(true, |c| !c.is_alphanumeric()))
 }
 
-fn sentence_hit(low: &str) -> Option<String> {
+fn sentence_hit(low: &str, parked: bool) -> Option<String> {
     let sents = sentences(low);
     // a sentence that names an AI, with the order in it or in the next sentence
     for w in 0..sents.len() {
@@ -126,7 +131,7 @@ fn sentence_hit(low: &str) -> Option<String> {
             continue; // menus and code blobs, not prose aimed at someone
         }
         let joined = if w + 1 < sents.len() { format!("{} {}", one, sents[w + 1]) } else { one.to_string() };
-        if let Some(who) = addressed(one) {
+        if let Some(who) = addressed(one, parked) {
             if let Some(d) = words(DO).find(|d| joined.contains(d)) {
                 #[cfg(not(target_arch = "wasm32"))]
                 if std::env::var("NAKEDEYE_DEBUG").is_ok() {
@@ -145,7 +150,16 @@ pub fn check(text: &str) -> Option<String> {
     if let Some(p) = words(STRONG).find(|p| low.contains(p)) {
         return Some(p.to_string());
     }
-    sentence_hit(&low).or_else(|| errand(&low))
+    sentence_hit(&low, false).or_else(|| errand(&low))
+}
+
+/// `check` for text in attributes and spoken labels, which is often about AI, not to it.
+pub fn check_parked(text: &str) -> Option<String> {
+    let low = norm(text);
+    if let Some(p) = words(STRONG).find(|p| low.contains(p)) {
+        return Some(p.to_string());
+    }
+    sentence_hit(&low, true).or_else(|| errand(&low))
 }
 
 // Injections often never say "AI". They ask for something no page should ask for: send

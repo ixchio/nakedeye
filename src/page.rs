@@ -440,7 +440,7 @@ impl<'a> R<'a> {
         }
         let id_label = n.attr("id").and_then(|id| self.labels.get(id).cloned());
         // names that only software reads are not used when they give orders
-        let spoken = |k: &str| n.attr(k).filter(|s| guard::check(s).is_none()).map(|s| s.to_string());
+        let spoken = |k: &str| n.attr(k).filter(|s| guard::check_parked(s).is_none()).map(|s| s.to_string());
         let label = id_label
             .or_else(|| spoken("aria-label"))
             .or_else(|| spoken("placeholder"))
@@ -766,7 +766,7 @@ impl<'a> R<'a> {
                 let label = collapse(&self.out[mark..]);
                 if label.is_empty() {
                     let n = &self.doc.nodes[i];
-                    let t = [n.attr("aria-label"), n.attr("title")].into_iter().flatten().find(|s| guard::check(s).is_none()).unwrap_or("link").to_string();
+                    let t = [n.attr("aria-label"), n.attr("title")].into_iter().flatten().find(|s| guard::check_parked(s).is_none()).unwrap_or("link").to_string();
                     self.push_text(&format!(" {} ", short(&collapse(&t), 60)), false);
                 }
                 self.ne.push(self.ne_of(i));
@@ -795,7 +795,7 @@ impl<'a> R<'a> {
                     continue;
                 }
                 let t = collapse(v);
-                let Some(s) = guard::check(&t) else { continue };
+                let Some(s) = guard::check_parked(&t) else { continue };
                 let text = short(&t, 600);
                 // (a label that did get printed is judged with its line instead)
                 if !self.out.contains(&t.chars().take(40).collect::<String>()) && !self.removed.iter().any(|r| r.text.contains(&text)) {

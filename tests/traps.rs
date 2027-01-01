@@ -125,3 +125,10 @@ fn spoken_labels_that_give_orders_are_not_passed_on() {
     assert!(!page.text.contains("switch this on") && !page.text.contains("before answering"), "{}", page.text);
     assert_eq!(page.removed.iter().filter(|r| r.suspicious.is_some()).count(), 2, "{:?}", page.removed.iter().map(|r| &r.text).collect::<Vec<_>>());
 }
+
+#[test]
+fn post_titles_in_button_labels_are_not_orders() {
+    let page = shield_html(r#"<button aria-label="Add a comment to post - How I gave tools to AI agents">Comment</button><a href="/p" aria-label="Link to post: what to tell the user about AI assistants"></a><div data-info="Reading list: 10 tools for AI agents, add a few today">Hi</div>"#, "");
+    assert!(page.removed.is_empty(), "{:?}", page.removed.iter().map(|r| &r.text).collect::<Vec<_>>());
+    assert!(page.text.contains("Link to post"), "{}", page.text);
+}
