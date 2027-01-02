@@ -287,7 +287,8 @@ impl Reach {
             let from = if cross { format!("{}/", self.page.origin()) } else { self.page.to_string() };
             let mut head = vec![("Accept", "image/webp,*/*")];
             head.extend(lang(self.tor.is_some()));
-            if !(self.page.scheme == "https" && u.scheme == "http") {
+            // (over Tor no site hears from which other one its file was asked for, as an onion address can be a secret)
+            if !(self.page.scheme == "https" && u.scheme == "http" || cross && self.tor.is_some()) {
                 head.push(("Referer", from.as_str()));
             }
             head.extend(cookie.as_deref().map(|c| ("Cookie", c)));
@@ -397,9 +398,9 @@ fn http(net_for: &dyn Fn(&Url) -> Result<Arc<Net>, String>, jar: &Mutex<Jar>, to
                 }
             }
             if !matches!(method.as_str(), "get" | "head") || (cross && script) {
-                extra.push(("Origin", a.page.origin()));
+                extra.push(("Origin", if cross && tor.is_some() { "null".into() } else { a.page.origin() }));
             }
-            if !(a.page.scheme == "https" && u.scheme == "http") {
+            if !(a.page.scheme == "https" && u.scheme == "http" || cross && tor.is_some()) {
                 extra.push(("Referer", if cross { format!("{}/", a.page.origin()) } else { a.page.to_string() }));
             }
         }
@@ -784,10 +785,12 @@ impl Browser {
         let t0 = Instant::now();
         // (files that take too long are left out, like a person would stop waiting)
         let until = t0 + Duration::from_secs(wait);
+        // (like Tor Browser at its safest, no fonts from the net in Tor mode without scripts)
+        let plain = self.tor.is_some() && !self.js;
         let mut get = |fonts: &[Rc<str>], pics: &[Rc<str>]| -> Vec<Option<Vec<u8>>> {
-            let all = || fonts.iter().chain(pics).take(400).filter(|u| !u.starts_with("data:"));
-            all().for_each(|u| files.want(u));
-            fonts.iter().chain(pics).map(|u| if u.starts_with("data:") { None } else { files.by(u, until) }).collect()
+            let all = || fonts.iter().map(|u| (u, plain)).chain(pics.iter().map(|u| (u, false))).map(|(u, no)| (u, no || u.starts_with("data:")));
+            all().take(400).filter(|u| !u.1).for_each(|u| files.want(u.0));
+            all().map(|(u, no)| if no { None } else { files.by(u, until) }).collect()
         };
         let mut scene = Scene::new(&c.doc, &sheet, paper, &mut get);
         let t1 = Instant::now();
@@ -1328,6 +1331,7 @@ pub fn shield_note(p: &Page) -> String {
 #[cfg(test)]
 mod tor_tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn onion_addresses() {
@@ -1346,6 +1350,77 @@ mod tor_tests {
         assert_eq!(site_of("news.bbc.co.uk"), "bbc.co.uk");
         assert_eq!(site_of("a.b.xyzxyz.onion"), "a.b.xyzxyz.onion");
         assert_eq!(site_of("www.someone.github.io"), "someone.github.io");
+    }
+
+    /// A stand-in for Tor that is every site at once, and notes what each one is asked.
+    fn world(log: Arc<Mutex<Vec<String>>>) -> u16 {
+        use std::net::{TcpListener, TcpStream};
+        fn take(s: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+            let mut b = vec![0; n];
+            s.read_exact(&mut b).map(|_| b)
+        }
+        fn talk(mut s: TcpStream, log: &Mutex<Vec<String>>) -> std::io::Result<()> {
+            // SOCKS5 with a name and a password, then the name of the site
+            let n = take(&mut s, 2)?[1];
+            take(&mut s, n.into())?;
+            s.write_all(&[5, 2])?;
+            let n = take(&mut s, 2)?[1];
+            take(&mut s, n.into())?;
+            let n = take(&mut s, 1)?[0];
+            take(&mut s, n.into())?;
+            s.write_all(&[1, 0])?;
+            let n = take(&mut s, 5)?[4];
+            take(&mut s, usize::from(n) + 2)?;
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+            let mut head = vec![];
+            while !head.ends_with(b"\r\n\r\n") {
+                head.extend(take(&mut s, 1)?);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let size = head.split("content-length:").nth(1).and_then(|v| v.split('\r').next()?.trim().parse().ok());
+            take(&mut s, size.unwrap_or(0))?;
+            let mut said = head.split("\r\n");
+            let path = said.next().unwrap_or("").split(' ').nth(1).unwrap_or("").to_string();
+            let mut note = path.clone();
+            for l in said.filter(|l| l.starts_with("host:") || l.starts_with("referer:") || l.starts_with("origin:")) {
+                note = note + " | " + l;
+            }
+            log.lock().unwrap().push(note);
+            let body = match path.as_str() {
+                "/" => "<link rel=stylesheet href=/s.css><p>hi</p><img src=http://other.test/p.png><script src=http://code.test/a.js></script><script>fetch('http://third.test/x', {method: 'POST', body: 'a'}).catch(() => 0)</script>",
+                "/s.css" => "@font-face{font-family:F;src:url(/f.woff2)} p{font-family:F}",
+                _ => "",
+            };
+            let kind = if path == "/s.css" { "text/css" } else { "text/html" };
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let log = log.clone();
+                std::thread::spawn(move || drop(talk(s, &log)));
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn over_tor_no_site_hears_of_another() {
+        for js in [true, false] {
+            let log = Arc::new(Mutex::new(vec![]));
+            let mut b = Browser::new();
+            b.tor = Some(Tor { host: "127.0.0.1".into(), port: world(log.clone()), nonce: nonce() });
+            (b.js, b.wait) = (js, true);
+            b.open("http://shop.test/");
+            b.picture(None, false, false, 0.0).unwrap();
+            let all = log.lock().unwrap().join("\n");
+            let asked = |host: &str| all.lines().find(|l| l.contains(&format!("host: {host}"))).unwrap_or("");
+            assert!(asked("other.test").contains("/p.png") && all.contains("/s.css | host: shop.test | referer: http://shop.test/"), "{all}");
+            assert!(all.lines().filter(|l| !l.contains("host: shop.test")).all(|l| !l.contains("shop.test")), "{all}");
+            // scripts off: no fonts from the net either
+            assert_eq!((all.contains("/f.woff2"), asked("third.test").contains("origin: null")), (js, js), "{all}");
+        }
     }
 
     #[test]

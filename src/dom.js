@@ -2119,7 +2119,7 @@ get type() {
 
   var W = {
     window: G, self: G, top: G, parent: G, frames: G, globalThis: G, document: document, location: location,
-    navigator: { userAgent: __ua, appVersion: __ua.replace(/^Mozilla\//, ""), appName: "Netscape", product: "Gecko", language: "en-US", languages: ["en-US", "en"], platform: "Linux x86_64", cookieEnabled: true, onLine: true, webdriver: false, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, vendor: "", doNotTrack: "1", plugins: [], mimeTypes: [], pdfViewerEnabled: false, javaEnabled: function () { return false; }, sendBeacon: function () { return true; }, clipboard: { writeText: function () { return Promise.resolve(); } }, serviceWorker: { ready: new Promise(function () {}), controller: null, register: function () { return new Promise(function () {}); }, getRegistration: function () { return Promise.resolve(); }, getRegistrations: function () { return Promise.resolve([]); }, addEventListener: function () {}, removeEventListener: function () {} }, permissions: { query: function () { return Promise.resolve({ state: "prompt", onchange: null, addEventListener: function () {} }); } }, userAgentData: undefined, appCodeName: "Mozilla", productSub: "20030107", vendorSub: "", connection: quiet({ effectiveType: "4g", saveData: false, downlink: 10, rtt: 50 }), userActivation: { hasBeenActive: false, isActive: false }, getGamepads: function () { return []; }, vibrate: function () { return false; }, locks: { request: function (name, a, b) { var f = b || a; return Promise.resolve().then(function () { return f({ name: name, mode: "exclusive" }); }); }, query: function () { return Promise.resolve({ held: [], pending: [] }); } }, geolocation: { getCurrentPosition: function (_, no) { if (no) later(function () { no({ code: 1, message: "denied" }); }); }, watchPosition: function () { return 0; }, clearWatch: noop } },
+    navigator: { userAgent: __ua, appVersion: __ua.replace(/^Mozilla\//, ""), appName: "Netscape", product: "Gecko", language: "en-US", languages: ["en-US", "en"], platform: /Windows/.test(__ua) ? "Win32" : "Linux x86_64", cookieEnabled: true, onLine: true, webdriver: false, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, vendor: "", doNotTrack: "1", plugins: [], mimeTypes: [], pdfViewerEnabled: false, javaEnabled: function () { return false; }, sendBeacon: function () { return true; }, clipboard: { writeText: function () { return Promise.resolve(); } }, serviceWorker: { ready: new Promise(function () {}), controller: null, register: function () { return new Promise(function () {}); }, getRegistration: function () { return Promise.resolve(); }, getRegistrations: function () { return Promise.resolve([]); }, addEventListener: function () {}, removeEventListener: function () {} }, permissions: { query: function () { return Promise.resolve({ state: "prompt", onchange: null, addEventListener: function () {} }); } }, userAgentData: undefined, appCodeName: "Mozilla", productSub: "20030107", vendorSub: "", connection: quiet({ effectiveType: "4g", saveData: false, downlink: 10, rtt: 50 }), userActivation: { hasBeenActive: false, isActive: false }, getGamepads: function () { return []; }, vibrate: function () { return false; }, locks: { request: function (name, a, b) { var f = b || a; return Promise.resolve().then(function () { return f({ name: name, mode: "exclusive" }); }); }, query: function () { return Promise.resolve({ held: [], pending: [] }); } }, geolocation: { getCurrentPosition: function (_, no) { if (no) later(function () { no({ code: 1, message: "denied" }); }); }, watchPosition: function () { return 0; }, clearWatch: noop } },
     screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: quiet({ type: "landscape-primary", angle: 0 }) },
     opener: null, length: 0, status: "", screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
     innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, closed: false, isSecureContext: true, origin: "",
@@ -2207,8 +2207,20 @@ get type() {
   handlers(G); handlers(Document.prototype);
   "onhashchange onmessage onpagehide onpageshow onpopstate onstorage onunload".split(" ").forEach(function (k) { G[k] = null; });
   G.Date = (function (D) {
-    function Date() { var now = NOW + CLOCK; return new.target ? Reflect.construct(D, arguments.length ? arguments : [now], new.target) : new D(now).toString(); }
-    Date.prototype = D.prototype; D.prototype.constructor = Date; Date.now = function () { return NOW + CLOCK; }; Date.parse = D.parse; Date.UTC = D.UTC;
+    var P = D.prototype, tor = /Firefox/.test(__ua), off = P.getTimezoneOffset;
+    function Date(a) {
+      var now = NOW + CLOCK, n = arguments.length;
+      return new.target ? Reflect.construct(D, !n ? [now] : !tor ? arguments : [n > 1 ? D.UTC.apply(D, arguments) : typeof a === "string" ? Date.parse(a) : a], new.target) : new D(now).toString();
+    }
+    Date.prototype = P; P.constructor = Date; Date.now = function () { return NOW + CLOCK; }; Date.parse = D.parse; Date.UTC = D.UTC;
+    if (tor) {
+      // Over Tor no page learns your time zone: it is UTC for everyone, as in Tor Browser.
+      Date.parse = function (s) { var t = D.parse(s); return t - (/(z|gmt|utc|[-+]\d\d:?\d\d|\d-\d\d-\d\d|\))\s*$/i.test(s) ? 0 : off.call(new D(t)) * 6e4); };
+      "FullYear Month Date Day Hours Minutes Seconds Milliseconds".split(" ").forEach(function (k) { P["get" + k] = P["getUTC" + k]; if (k !== "Day") P["set" + k] = P["setUTC" + k]; });
+      P.getTimezoneOffset = function () { return isNaN(this) ? NaN : 0; };
+      P.toString = function () { return isNaN(this) ? "Invalid Date" : this.toUTCString().replace(/,? (\d+) (\w+) (\d+) (\S+) GMT/, " $2 $1 $3 $4 GMT+0000 (Coordinated Universal Time)"); };
+      P.toDateString = function () { return this.toString().slice(0, 15); }; P.toTimeString = function () { return this.toString().slice(16); };
+    }
     return Date;
   })(Date);
 

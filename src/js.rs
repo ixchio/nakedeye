@@ -994,6 +994,10 @@ mod tests {
     }
 
     fn run(html: &str) -> (Session, Outcome) {
+        run_as(html, "test")
+    }
+
+    fn run_as(html: &str, agent: &'static str) -> (Session, Outcome) {
         let doc = nakedeye::parse::parse(html);
         let fetch: Fetch = Arc::new(|_m: &str, u: &str, _b: Option<String>, _h: &str| {
             if u.ends_with("/data.json") {
@@ -1014,7 +1018,16 @@ mod tests {
             }
             None => jar.borrow().clone(),
         });
-        Session::start(&doc, "http://shop.test/p", "test", fetch, store, cookie, 3, Default::default()).expect("js starts")
+        Session::start(&doc, "http://shop.test/p", agent, fetch, store, cookie, 3, Default::default()).expect("js starts")
+    }
+
+    /// Over Tor (the browser there says it is Firefox) a page can't tell where in the world you are.
+    #[test]
+    fn over_tor_the_clock_says_utc() {
+        let page = "<script>var d = new Date(2027, 0, 15, 10, 30), P = Date.prototype; document.title = [P.getHours === P.getUTCHours, d.getTime() === Date.UTC(2027, 0, 15, 10, 30), d.getTimezoneOffset(), new Date('2027-06-01T12:00').toISOString(), Date.parse('2027-06-01T12:00+02:00') === Date.UTC(2027, 5, 1, 10), Intl.DateTimeFormat().resolvedOptions().timeZone, String(d)].join()</script>";
+        let (s, _) = run_as(page, "Mozilla/5.0 (Windows NT 10.0; rv:140.0) Gecko/20100101 Firefox/140.0");
+        let got = s.ctx.with(|ctx| ctx.eval::<String, _>("document.title").unwrap());
+        assert_eq!(got, "true,true,0,2027-06-01T12:00:00.000Z,true,UTC,Fri Jan 15 2027 10:30:00 GMT+0000 (Coordinated Universal Time)");
     }
 
     #[test]
