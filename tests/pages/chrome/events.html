@@ -1,0 +1,13 @@
+<!doctype html><title>t</title><body><div id=a><p id=b><button id=c><span id=d>x</span></button></p></div><div id=host></div><script>
+var out = [], w = (n, v) => out.push(n + '=' + v), $ = (i) => document.getElementById(i), log = [], add = (n, o, c, f) => n.addEventListener(o, (e) => { log.push((n.id || (n === document ? 'doc' : n === window ? 'win' : n.localName || 'root')) + (c === true ? '^' : '') + e.eventPhase); f && f(e); }, c), take = () => log.splice(0).join();
+for (var n of [window, document, $('a'), $('b'), $('c')]) { add(n, 'go', false); add(n, 'go', true); } $('c').dispatchEvent(new Event('go', {bubbles: true})); w('way', take()); $('c').dispatchEvent(new Event('go')); w('no bubbles', take());
+add($('b'), 'halt', true, (e) => e.stopPropagation()); add($('c'), 'halt', false); add($('b'), 'halt', true); $('c').dispatchEvent(new Event('halt', {bubbles: true})); w('stopped', take());
+add($('c'), 'now', false, (e) => e.stopImmediatePropagation()); add($('c'), 'now', false); $('c').dispatchEvent(new Event('now')); w('at once', take());
+$('c').addEventListener('one', () => log.push('once'), {once: true}); $('c').dispatchEvent(new Event('one')); $('c').dispatchEvent(new Event('one')); w('once', take());
+var r = $('host').attachShadow({mode: 'open'}); r.innerHTML = '<section><i id=in>y</i></section>'; r.addEventListener('deep', (e) => log.push('root:' + e.target.id)); $('host').addEventListener('deep', (e) => log.push('host:' + e.target.id + e.eventPhase)); document.addEventListener('deep', (e) => log.push('doc:' + e.target.id + e.composedPath().length));
+r.getElementById('in').dispatchEvent(new Event('deep', {bubbles: true, composed: true})); w('out of the shadow', take()); r.getElementById('in').dispatchEvent(new Event('deep', {bubbles: true})); w('stays in', take());
+var e = new Event('x', {cancelable: true}); $('c').addEventListener('x', (e) => e.preventDefault()); w('cancelled', $('c').dispatchEvent(e) + '' + e.defaultPrevented + (e.currentTarget === null) + e.eventPhase + (e.target === $('c')));
+$('c').onclick = () => log.push('on'); $('c').addEventListener('click', () => log.push('added')); $('d').click(); $('c').click(); w('click', take()); var o = {handleEvent(e) { log.push('object ' + (this === o)); }}; $('c').addEventListener('obj', o); $('c').dispatchEvent(new Event('obj')); w('object', take());
+var c = new AbortController(); $('c').addEventListener('sig', () => log.push('sig'), {signal: c.signal}); c.abort(); $('c').dispatchEvent(new Event('sig')); w('signal', take() || 'none');
+document.title = out.join(';');
+</script>

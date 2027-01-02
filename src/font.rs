@@ -1227,3 +1227,31 @@ impl Cff {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_web_fonts_draw_like_open_ones() {
+        // the built-in fonts as web fonts, and as they are in the program
+        let packed: [&[u8]; 5] = [include_bytes!("fonts/sans.woff2"), include_bytes!("fonts/sans-bold.woff2"), include_bytes!("fonts/serif.woff2"), include_bytes!("fonts/serif-bold.woff2"), include_bytes!("fonts/mono.woff2")];
+        for (k, p) in packed.iter().enumerate() {
+            let (a, b) = (Font::load(p).unwrap(), Font::load(crate::goods::font(k)).unwrap());
+            for c in (' '..='~').chain("\u{e9}\u{df}\u{2013}\u{201c}\u{2026}\u{20ac}".chars()) {
+                let (g, h) = (a.glyph(c), b.glyph(c));
+                assert_eq!((g, a.advance(g)), (h, b.advance(h)), "{k} {c}");
+                assert_eq!(format!("{:?}", a.outline(g)), format!("{:?}", b.outline(h)), "{k} {c}");
+                assert!(c == ' ' || g > 0 && !a.outline(g).is_empty(), "{k} {c}");
+            }
+            // (a font cut short or broken is refused, or drawn as far as it goes)
+            for n in (0..p.len()).step_by(97) {
+                let mut odd = p.to_vec();
+                odd[n] ^= 0x55;
+                for f in [Font::load(&p[..n]), Font::load(&odd)].into_iter().flatten() {
+                    ('a'..='z').for_each(|c| drop(f.outline(f.glyph(c))));
+                }
+            }
+        }
+    }
+}

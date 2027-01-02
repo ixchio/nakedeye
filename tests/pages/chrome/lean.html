@@ -1,0 +1,11 @@
+<!doctype html><title>t</title><body><p id=p>text<!--c--></p><div id=d style="width:300px;height:40px">d</div><script>(function () {
+var out = [], w = (n, v) => out.push(n + '=' + v), $ = (i) => document.getElementById(i), get = (o, k) => { while (o) { var d = Object.getOwnPropertyDescriptor(o, k); if (d) return d.get ? (x) => d.get.call(x) : d.value; o = Object.getPrototypeOf(o); } };
+var P = Element.prototype, name = get(P, 'nodeName'), text = get(P, 'textContent'), kids = get(P, 'childNodes'), up = get(P, 'parentNode'), next = get(P, 'nextSibling'), type = get(P, 'nodeType'), attrs = get(P, 'attributes');
+w('cleaners', name($('p')) + text($('p')) + kids($('p')).length + name(up($('p'))) + name(next($('p'))) + type($('p')) + attrs($('d')).length + typeof get(P, 'remove') + typeof get(P, 'cloneNode'));
+var html = Object.getOwnPropertyDescriptor(P, 'innerHTML'), x = document.createElement('div'); html.set.call(x, '<b>1</b>'); w('own way', html.get.call(x) + x.firstChild.localName); var was = P.getAttribute; P.getAttribute = function (n) { return 'mine ' + was.call(this, n); }; w('patched', $('d').getAttribute('id')); P.getAttribute = was;
+w('size', $('d').offsetWidth + 'x' + $('d').offsetHeight + ' ' + $('d').getBoundingClientRect().width + ' ' + (document.documentElement.clientWidth > 1000) + (document.body.offsetWidth > 1000) + (innerWidth > 1000));
+new MutationObserver((l) => { w('seen', l.map((m) => m.type + (m.target.data || '') + m.oldValue).join('+')); document.title = out.join(';'); }).observe($('p'), {characterData: true, subtree: true, characterDataOldValue: true}); $('p').firstChild.data = 'new'; $('p').firstChild.nodeValue = 'newer'; $('p').firstChild.appendData('!');
+(async () => { async function* g() { yield 1; yield 2; } w('async', await Array.fromAsync(g()) + '|' + await Array.fromAsync([Promise.resolve(3), 4], (x) => x * 2) + '|' + await Array.fromAsync({length: 2, 0: 'a', 1: Promise.resolve('b')})); document.title = out.join(';'); })();
+var n = 0, t0 = Date.now(), tick = () => { if (++n < 50) setTimeout(tick, 0); else { w('clock', Date.now() - t0 > 150 && Date.now() - t0 < 2000); document.title = out.join(';'); } }; tick();
+document.title = out.join(';'); })();
+</script>

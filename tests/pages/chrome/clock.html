@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><title>t</title><body><div id=far style="height:30px"></div><p class="w-[10px] a,b 😀" data-q="say &quot;hi&quot;"></p><dialog id=d>closed</dialog><div popover id=p>pop</div><details id=x><summary>more</summary>inside</details><button id=b popovertarget=p>b</button><script>
+(function () { var out = [], w = (n, v) => out.push(n + '=' + v), $ = (i) => document.getElementById(i), log = [];
+var n = 0, t0 = performance.now(); (function again() { if (++n < 30) setTimeout(again, 0); else { w('patient', performance.now() - t0 > 80); next(); } })();
+setTimeout(() => log.push('b'), 5); setTimeout(() => log.push('a'), 1); setTimeout(() => log.push('c'), 10); Promise.resolve().then(() => log.push('micro')); queueMicrotask(() => log.push('micro2')); requestAnimationFrame((t) => log.push('frame' + (typeof t)));
+var c = new MessageChannel(); c.port1.onmessage = (e) => log.push('port ' + e.data); c.port2.postMessage(1);
+var i = 0, v = setInterval(() => { if (++i === 3) clearInterval(v); }, 2), dead = setTimeout(() => log.push('dead'), 3); clearTimeout(dead);
+function next() { setTimeout(() => { w('order', log.filter(x => x !== 'framenumber').join()); w('framed', log.includes('framenumber')); w('ticks', i); rest(); }, 40); }
+function rest() {
+  $('d').show(); w('dialog', $('d').open + '' + $('d').hasAttribute('open')); $('d').close('v'); w('closed', $('d').open + $('d').returnValue);
+  w('popover', $('p').matches(':popover-open')); $('p').showPopover(); w('shown', $('p').matches(':popover-open')); $('p').hidePopover(); $('b').click(); w('by button', $('p').matches(':popover-open')); $('p').hidePopover();
+  w('details', $('x').open); $('x').open = true; w('opened', $('x').getAttribute('open') === '');
+  w('from', Array.fromAsync.name + Array.fromAsync.length); w('url', new URL('../a?b=1#c', 'https://e.org/x/y/z').href + new URLSearchParams('a=1&a=2&b=%20').getAll('a').length);
+  w('num', (1234567.891).toLocaleString('en-US') + ' ' + new Intl.NumberFormat('en-US', { style: 'currency', currency: 'EUR' }).format(5)); w('date', new Date(0).toLocaleDateString('en-US', { timeZone: 'UTC', dateStyle: 'medium' }));
+  w('b64', btoa('hi') + atob('aGk=')); w('structured', structuredClone(new Map([[1, { a: [2] }]])).get(1).a[0]); w('css', CSS.supports('display', 'grid') + CSS.escape('1a')); w('css2', [CSS.supports('selector(:has(a))'), CSS.supports('(display: grid) and (color: red)'), CSS.supports('not (display: grid)'), CSS.supports('-moz-appearance', 'none'), CSS.supports('-ms-ime-align', 'auto')].join() + CSS.escape('-1') + CSS.escape('-') + CSS.escape('a:b c') + CSS.escape('é') + CSS.escape('--x'));
+  $('far').id = '1:x a'; w('found', document.querySelector('#' + CSS.escape('1:x a')) !== null); $('d').showModal(); w('modal', $('d').matches(':modal') + '' + $('x').matches(':open') + $('d').matches(':open')); $('d').close(); w('unmodal', $('d').matches(':modal')); $('d').show(); w('plain', $('d').matches(':modal') + '' + $('d').matches(':open')); $('d').close();
+  w('escapes', ['#\\31 \\:x\\ a', ':not(#\\31 \\:x\\ a, script, dialog, details, summary, body, html, head, title, meta, div, button)', '[id="\\31 :x a"]', '[id="1\\:x a"]', '[data-q="say \\"hi\\""]', '[data-q=\'say "hi"\']', '[data-q*=\\"hi]', '.w-\\[10px\\]', '.a\\,b', '.a\\,b, #b', '.\\1F600'].map((q) => { try { return document.querySelectorAll(q).length } catch (e) { return e.name } }).join());
+  w('match', matchMedia('(min-width: 600px)').matches + '' + matchMedia('(max-width: 600px)').matches);
+  document.title = out.join(';'); }
+})();
+</script>

@@ -1341,4 +1341,33 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(8));
         assert!(o.html().contains("after"), "later scripts still run");
     }
+
+    #[test]
+    fn a_page_out_of_time_is_read_to_its_end() {
+        let rows = "<p>a <b>row</b></p>".repeat(20_000);
+        let (_, o) = run(&format!("{rows}<script>setTimeout(() => {{ while (true) {{}} }}, 10)</script><p>the end</p>"));
+        assert_eq!(o.html().matches("row").count(), 20_000);
+        assert!(o.html().contains("the end"));
+    }
+
+    /// Pages that write down what they see: real Chrome wrote the same.
+    #[test]
+    fn pages_see_what_they_see_in_chrome() {
+        let pages = [
+            ("names", include_str!("../tests/pages/chrome/names.html")),
+            ("events", include_str!("../tests/pages/chrome/events.html")),
+            ("shadow", include_str!("../tests/pages/chrome/shadow.html")),
+            ("lean", include_str!("../tests/pages/chrome/lean.html")),
+            ("left", include_str!("../tests/pages/chrome/left.html")),
+            ("clock", include_str!("../tests/pages/chrome/clock.html")),
+        ];
+        let chrome = include_str!("../tests/pages/chrome/expected.txt").replace("\r\n", "\n");
+        for (name, html) in pages {
+            let want: Vec<&str> = chrome.split_once(&format!("# {name}\n")).unwrap().1.lines().take_while(|l| !l.is_empty()).collect();
+            let (s, _) = run(html);
+            let got = s.ctx.with(|ctx| ctx.eval::<String, _>("document.title").unwrap());
+            let got: Vec<&str> = got.split(';').map(str::trim).collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
 }

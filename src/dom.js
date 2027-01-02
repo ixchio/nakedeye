@@ -523,7 +523,7 @@
     get contentDocument() { return this.localName === "iframe" ? this._doc || (this._doc = newDocument()) : null; }
     get contentWindow() { if (this.localName !== "iframe") return null; var d = this.contentDocument; return this._win || (this._win = { document: d, location: d.location, navigator: G.navigator, parent: G, top: G, postMessage: noop, addEventListener: noop, removeEventListener: noop }); }
     getContext(t) { return this.localName === "canvas" && t === "2d" ? this._ctx || (this._ctx = canvas2d(this)) : null; } canPlayType() { return ""; } play() { return Promise.resolve(); } pause() {} load() {}
-    showModal() { var f = "button,input,select,textarea,a[href],[tabindex]"; this.setAttribute("open", ""); f = this.querySelector("[autofocus]") || this.querySelector(f); if (f) f.focus(); } show() { this.setAttribute("open", ""); }
+    showModal() { var f = "button,input,select,textarea,a[href],[tabindex]"; this.setAttribute("open", ""); this._modal = true; f = this.querySelector("[autofocus]") || this.querySelector(f); if (f) f.focus(); } show() { this.setAttribute("open", ""); this._modal = false; }
     close(v) { var x = this; if (raw(x, "open") === null) return; if (v !== undefined) x.returnValue = v; x.removeAttribute("open"); later(function () { send(x, "close"); }); }
     showPopover() { popped(this, true); } hidePopover() { popped(this, false); }
     togglePopover(f) { popped(this, typeof f === "boolean" ? f : !this._pop); return !!this._pop; }
@@ -949,7 +949,11 @@ get type() {
   function compile(sel) {
     var f = cache.get(sel), h = [];
     if (f) return f;
-    var text = String(sel).trim(), groups = splitTop(text, ",").map(function (g) { return parseComplex(g.trim(), sel); });
+    // (an escaped number becomes the letter it stands for, and only what has a meaning keeps its backslash)
+    var text = String(sel).replace(/\\([0-9a-f]{1,6})\s?/gi, function (_, n) {
+      n = parseInt(n, 16); n = String.fromCodePoint(n && n < 0x110000 ? n : 0xfffd);
+      return (/[\w\x80-\uffff-]/.test(n) ? "" : "\\") + n;
+    }).trim(), groups = splitTop(text, ",").map(function (g) { return parseComplex(g.trim(), sel); });
     function test(g) { return g.length > 1 ? function (e) { return matchComplex(g, e, g.length - 1); } : g[0].m; }
     var tests = groups.map(test);
     f = tests.length > 1 ? function (e) { for (var i = 0; i < tests.length; i++) if (tests[i](e)) return true; return false; } : function (e) { return tests[0](e); };
@@ -963,6 +967,7 @@ get type() {
     var out = [], depth = 0, q = null, cur = "";
     for (var i = 0; i < s.length; i++) {
       var c = s[i];
+      if (c === "\\") { cur += c + (s[++i] || ""); continue; }
       if (q) { if (c === q) q = null; cur += c; continue; }
       if (c === '"' || c === "'") q = c;
       else if (c === "(" || c === "[") depth++;
@@ -979,6 +984,7 @@ get type() {
     function push() { if (buf.trim()) { parts.push({ c: comb, m: compound(buf.trim(), sel) }); comb = " "; } buf = ""; }
     for (var i = 0; i < s.length; i++) {
       var c = s[i];
+      if (c === "\\") { buf += c + (s[++i] || ""); continue; }
       if (q) { buf += c; if (c === q) q = null; continue; }
       if (c === '"' || c === "'") { q = c; buf += c; continue; }
       if (c === "(" || c === "[") depth++;
@@ -992,7 +998,7 @@ get type() {
     return parts;
   }
   function compound(s, sel) {
-    var tests = [], t, h, id, a, more = 0, re = /^(\*|[\w-]+)|#((?:[\w-]|[^\x00-\x7f]|\\.)+)|\.((?:[\w-]|[^\x00-\x7f]|\\.)+)|\[\s*((?:[\w:-]|[^\x00-\x7f]|\\.)+)\s*(?:([~|^$*]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s"']+))\s*(i|s)?)?\s*\]|:(:?[\w-]+)(\(?)/yi, m;
+    var tests = [], t, h, id, a, more = 0, re = /^(\*|[\w-]+)|#((?:[\w-]|[^\x00-\x7f]|\\.)+)|\.((?:[\w-]|[^\x00-\x7f]|\\.)+)|\[\s*((?:[\w:-]|[^\x00-\x7f]|\\.)+)\s*(?:([~|^$*]?=)\s*(?:"((?:[^"\\]|\\[^])*)"|'((?:[^'\\]|\\[^])*)'|((?:[^\]\s"'\\]|\\.)+))\s*(i|s)?)?\s*\]|:(:?[\w-]+)(\(?)/yi, m;
     var i = 0;
     while (i < s.length) {
       re.lastIndex = i; m = re.exec(s);
@@ -1001,7 +1007,7 @@ get type() {
       if (m[1]) { if (m[1] !== "*") tests.push(named(t = m[1].toLowerCase())); }
       else if (m[2]) { if (id) more++; tests.push(idTest(id = plain(m[2]))); }
       else if (m[3]) { m = table(plain(m[3])); if (h) more++; else h = m; tests.push(classTest(m)); }
-      else if (m[4]) { if (a || m[5]) more++; tests.push(attrTest(a = plain(m[4]).toLowerCase(), m[5], m[6] ?? m[7] ?? m[8], m[9] && m[9].toLowerCase() === "i")); }
+      else if (m[4]) { if (a || m[5]) more++; tests.push(attrTest(a = plain(m[4]).toLowerCase(), m[5], plain(m[6] ?? m[7] ?? m[8] ?? ""), m[9] && m[9].toLowerCase() === "i")); }
       else {
         var arg, from = i, depth = 1, q = 0;
         if (m[11]) { for (; depth && i < s.length; i++) { var c = s[i]; if (c === "\\") i++; else if (q) { if (c === q) q = 0; } else if (c === '"' || c === "'") q = c; else if (c === "(") depth++; else if (c === ")") depth--; } if (depth) bad(sel); arg = s.slice(from, i - 1); }
@@ -1012,7 +1018,7 @@ get type() {
     f.t = t; f.h = h; f.n = id; f.a = a; f.more = more;
     return f;
   }
-  function plain(s) { return s.replace(/\\([0-9a-f]{1,6}) ?/gi, function (_, h) { return String.fromCodePoint(parseInt(h, 16)); }).replace(/\\(.)/g, "$1"); }
+  function plain(s) { return s.replace(/\\([^])/g, "$1"); }
   function idTest(id) { return function (e) { return e._n === id; }; }
   function classTest(h) { return function (e) { var k = e._k; return k !== undefined && !!(k < h.t.length ? h : fresh(h)).t[k]; }; }
   function attrTest(k, op, v, ci) {
@@ -1044,7 +1050,7 @@ get type() {
   // (in order, because an element asks about its neighbors one after the other)
   function place(e) { var k = elems(e.parentNode), i = k._at || 0; if (k[i] !== e && k[++i] !== e) i = k.indexOf(e); return k._at = i; }
   // what is never true here, and what is not for elements: everything else is a mistake, which libraries count on hearing about
-  var NEVER = /^:|^(hover|focus|focus-within|focus-visible|active|visited|target|target-within|autofill|-webkit-autofill|placeholder-shown|default|indeterminate|invalid|user-invalid|valid|user-valid|in-range|out-of-range|read-only|read-write|fullscreen|modal|popover-open|current|past|future|playing|paused|seeking|stalled|muted|lang|dir|host|host-context|before|after|first-line|first-letter|state|picture-in-picture)$/;
+  var NEVER = /^:|^(hover|focus|focus-within|focus-visible|active|visited|target|target-within|autofill|-webkit-autofill|placeholder-shown|default|indeterminate|invalid|user-invalid|valid|user-valid|in-range|out-of-range|read-only|read-write|fullscreen|current|past|future|playing|paused|seeking|stalled|muted|lang|dir|host|host-context|before|after|first-line|first-letter|state|picture-in-picture)$/;
   function pseudo(p, arg, sel) {
     switch (p) {
       case "not": { var f = compile(arg); return function (e) { return !f(e); }; }
@@ -1060,6 +1066,9 @@ get type() {
       case "nth-of-type": return function (e) { var s = e.parentNode ? elems(e.parentNode).filter(function (x) { return x.localName === e.localName; }) : [e]; return nth(arg, s.indexOf(e) + 1); };
       case "checked": return function (e) { return !!(e.checked || e.selected); };
       case "disabled": return function (e) { return !!e.disabled; };
+      case "popover-open": return function (e) { return !!e._pop; };
+      case "open": return function (e) { return !!e._pop || is(e, " details dialog ") && e.hasAttribute("open"); };
+      case "modal": return function (e) { return !!e._modal && e.hasAttribute("open"); };
       case "enabled": return function (e) { return !e.disabled; };
       case "empty": return function (e) { return !e.childNodes.length; };
       case "root": return function (e) { return e === document.documentElement; };
@@ -1617,14 +1626,14 @@ get type() {
   [Number, BigInt].forEach(function (C) { hide(C.prototype, "toLocaleString", function (l, o) { return joinParts(numParts(this.valueOf(), numOpts(o), lang(l))); }); });
   hide(String.prototype, "localeCompare", function (b, l, o) { return collate(this, b, o); });
   // (small builds leave out the engine's own, see scripts/tune.py)
-  if (!Array.fromAsync) hide(Array, "fromAsync", async function (from, f, self) {
+  if (!Array.fromAsync) hide(Array, "fromAsync", ({ async fromAsync(from, f = undefined, self) {
     var out = new (typeof this === "function" ? this : Array)(), k = 0;
     async function add(x) { out[k] = f ? await f.call(self, x, k) : x; k++; }
     if (from[Symbol.asyncIterator] || from[Symbol.iterator]) for await (var x of from) await add(x);
     else while (k < from.length) await add(await from[k]);
     out.length = k;
     return out;
-  });
+  } }).fromAsync);
 
   // ---------------- things pages expect to exist, even if they can do nothing here ----------------
   function later(f) { addTimer(f, 0, [], false); }
@@ -2033,7 +2042,16 @@ get type() {
     XPathEvaluator: function () { this.evaluate = function () { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; } }; }; this.createExpression = function () { return { evaluate: this.evaluate }; }; },
     XPathResult: { ORDERED_NODE_SNAPSHOT_TYPE: 7, FIRST_ORDERED_NODE_TYPE: 9, ANY_TYPE: 0 },
     NodeFilter: { SHOW_ALL: -1, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
-    CSS: { supports: function () { return false; }, escape: function (s) { return String(s).replace(/([^\w-])/g, "\\$1"); } },
+    CSS: {
+      // (what the style reader makes something of, and what is no other browser's own)
+      supports: function (a, b) { return !/-(ms|moz|apple|o)-|touch-callout|overflow-scrolling|anchor|view-transition|-(timeline|range)/.test(a + b) !== /^\s*not\b/.test(a); },
+      escape: function (s) {
+        return String(s).replace(/^-?\d|^-$|[^\w\x80-\uffff-]/g, function (c) {
+          var l = c[c.length - 1], n = l.charCodeAt(0);
+          return n ? (c.length > 1 ? "-" : "") + "\\" + (/\d/.test(l) || n < 32 || n === 127 ? n.toString(16) + " " : l) : "\ufffd";
+        });
+      },
+    },
   };
   Object.assign(W, KINDS);
   W.Image.prototype = FACES.img; W.Audio.prototype = FACES.audio; W.Option.prototype = FACES.option;

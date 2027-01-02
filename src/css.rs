@@ -512,6 +512,7 @@ fn selector(s: &str) -> Option<Selector> {
                     ("empty", _) => Test::Empty,
                     ("checked", _) => Test::Checked,
                     ("disabled", _) => Test::Disabled,
+                    ("open" | "popover-open" | "modal", _) => Test::Is(selectors(if name == "modal" { "dialog[open]" } else { "[open],[data-ne-open]" })),
                     ("enabled", _) => Test::Not(vec![Selector { parts: vec![(Compound { tests: vec![Test::Disabled], ..Default::default() }, None)], spec: 0, pseudo }]),
                     ("required", _) => Test::Required,
                     ("placeholder-shown", _) => Test::Blank,
@@ -682,7 +683,8 @@ impl Sheet {
             let (word, rest) = low.split_at(cut);
             let inside = match word {
                 "media" => media_applies(rest),
-                "supports" => cond(rest, &|_| true),
+                // (everything but what other browsers have for themselves)
+                "supports" => cond(rest, &|c| !["-ms-", "-moz-", "-apple-", "touch-callout", "overflow-scrolling"].iter().any(|o| c.contains(o))),
                 "container" => cond(&rest[rest.find(['(', 'n']).unwrap_or(0)..], &|f| !f.starts_with("--") && feature(f)),
                 "scope" | "-moz-document" | "document" => word == "scope",
                 "layer" => {

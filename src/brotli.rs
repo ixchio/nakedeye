@@ -306,12 +306,13 @@ fn word(len: usize, id: usize, words: &[u8], out: &mut Vec<u8>, gaps: &mut Vec<(
     let bits = *WORDS.get(len.checked_sub(4)?)?;
     let which = id & ((1 << bits) - 1);
     let (kinds, mut rest) = words.split_at_checked(WORDS[1..].iter().map(|b| 1 << b).sum())?;
+    let mut known = true;
     let mut w = loop {
         let [l, a, b, c, d, own @ ..] = rest else {
             let kind = kinds[WORDS[1..len - 4].iter().map(|b| 1 << b).sum::<usize>() + which];
             let mut w = vec![b'a'; len];
             (w[len - 2], w[len - 1]) = (b"\0\x01 a\x80\xc2\xf0\xff"[kind as usize >> 3], b"\0\x01 a\x80\xc2\xf0\xff"[kind as usize & 7]);
-            gaps.push((out.len(), out.len() + len));
+            known = false;
             break w;
         };
         let (l, first, n) = (*l as usize, (*a as usize) << 8 | *b as usize, (*c as usize) << 8 | *d as usize);
@@ -344,7 +345,11 @@ fn word(len: usize, id: usize, words: &[u8], out: &mut Vec<u8>, gaps: &mut Vec<(
         }
         _ => {}
     }
-    out.extend(affix(change[0]).iter().chain(&w).chain(affix(change[2])));
+    out.extend(affix(change[0]));
+    if !known {
+        gaps.push((out.len(), out.len() + w.len()));
+    }
+    out.extend(w.iter().chain(affix(change[2])));
     Some(())
 }
 
@@ -482,6 +487,37 @@ fn read(b: &mut Bits, most: usize, words: &[u8], out: &mut Vec<u8>, gaps: &mut V
         }
         if last {
             return Some(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_we_lack_leaves_a_gap_of_its_size() {
+        let text: &[u8] = b"The international government of the United States, including political organizations and professional services. The world is time and life. International government again: including professional";
+        // (packed by Google's own brotli, which takes most of these words from its list)
+        #[rustfmt::skip]
+        let packed = [
+            0x1b, 0xc1, 0x00, 0xe0, 0xa5, 0x41, 0x5c, 0x74, 0x92, 0x40, 0x4b, 0x0e, 0xd8, 0x6b, 0x4b, 0xb9, 0x8b, 0x5e, 0xe0, 0xc1,
+            0x39, 0xd6, 0x82, 0x65, 0x1c, 0x9f, 0xc4, 0xe0, 0xfe, 0xb6, 0x6a, 0x06, 0x6c, 0x7d, 0x46, 0xa9, 0xe5, 0x1f, 0x83, 0x44,
+            0xd2, 0xb3, 0x36, 0xd6, 0x63, 0xe3, 0x55, 0x39, 0x14, 0xfd, 0x25, 0xc3, 0x7d, 0xd1, 0x8d, 0x06, 0x5b, 0x00,
+        ];
+        let (out, gaps) = unpack(&packed, 1 << 16, crate::goods::font(5)).unwrap();
+        assert_eq!(out.len(), text.len());
+        let lost = |i: usize| gaps.iter().any(|g| (g.0..g.1).contains(&i));
+        for (i, (got, want)) in out.iter().zip(text).enumerate() {
+            assert!(got == want || lost(i), "letter {i} is wrong: {}", String::from_utf8_lossy(&out));
+        }
+        assert!(!gaps.is_empty() && String::from_utf8_lossy(&out).contains(" is time and life. "), "{gaps:?}");
+        // what is cut off or broken is no reason to fall over
+        for n in 0..packed.len() {
+            unpack(&packed[..n], 1 << 16, crate::goods::font(5));
+            let mut odd = packed;
+            odd[n] ^= 0x55;
+            unpack(&odd, 1 << 16, crate::goods::font(5));
         }
     }
 }
