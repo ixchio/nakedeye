@@ -1,6 +1,6 @@
 name: site check
 
-# Temporary, on this branch only: which functions take the time.
+# Temporary, on this branch only: which page functions take the time.
 on:
   push:
     branches: [real-sites]
@@ -22,11 +22,10 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: build with names
+      - name: build with the profiler
         run: |
-          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools linux-tools-common linux-tools-$(uname -r)) > /dev/null
-          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf --version
+          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools) > /dev/null
           rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
+          sed -i 's/^# its internal self-checks.*/python3 scripts\/prof_patch.py target\/tuned/' scripts/build-small.sh
           CARGO_PROFILE_RELEASE_STRIP=none scripts/build-small.sh x86_64-unknown-linux-musl || ls -la target/x86_64-unknown-linux-musl/release/nakedeye
-      - run: python3 scripts/bench_prof.py target/x86_64-unknown-linux-musl/release/nakedeye ${{ matrix.share }} 3
+      - run: python3 scripts/bench_jsprof.py target/x86_64-unknown-linux-musl/release/nakedeye src/dom.js ${{ matrix.share }} 3
