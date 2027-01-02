@@ -1609,6 +1609,15 @@ get type() {
   });
   [Number, BigInt].forEach(function (C) { hide(C.prototype, "toLocaleString", function (l, o) { return joinParts(numParts(this.valueOf(), numOpts(o), lang(l))); }); });
   hide(String.prototype, "localeCompare", function (b, l, o) { return collate(this, b, o); });
+  // (small builds leave out the engine's own, see scripts/tune.py)
+  if (!Array.fromAsync) hide(Array, "fromAsync", async function (from, f, self) {
+    var out = new (typeof this === "function" ? this : Array)(), k = 0;
+    async function add(x) { out[k] = f ? await f.call(self, x, k) : x; k++; }
+    if (from[Symbol.asyncIterator] || from[Symbol.iterator]) for await (var x of from) await add(x);
+    else while (k < from.length) await add(await from[k]);
+    out.length = k;
+    return out;
+  });
 
   // ---------------- things pages expect to exist, even if they can do nothing here ----------------
   function later(f) { addTimer(f, 0, [], false); }

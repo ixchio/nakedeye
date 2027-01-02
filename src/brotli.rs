@@ -1,5 +1,7 @@
 // Unpacks brotli (RFC 7932), which web fonts are packed with.
-use crate::squeeze;
+
+/// How many words brotli's list has of each length from 4 on, as a power of two.
+const WORDS: [u8; 21] = [10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5];
 
 /// What can go around a word of the word list, and the ways to do that: (before, how, after).
 const AFFIXES: &[u8] = b"| | the |s | of | and |, | in | to |e |\x22|.|\x22>|\x0a|]| for | a | that |. | with |'| from | by |. The | on | as | is |ing |\x0a\x09|:|ed |(| at |ly |=\x22|.com/| of the |. This |,| not |er |al |='|ful |ive |less |est |ize |\xc2\xa0|ous ";
@@ -296,11 +298,29 @@ fn context(mode: usize, a: u8, b: u8) -> usize {
     }
 }
 
-/// A word from the list (brotli counts them by length), changed in one of 121 ways.
-fn word(len: usize, id: usize, words: &[u8], out: &mut Vec<u8>) -> Option<()> {
-    let bits = *squeeze::WORDS.get(len.checked_sub(4)?)?;
-    let from = squeeze::WORDS[..len - 4].iter().enumerate().map(|(k, b)| (k + 4) << b).sum::<usize>() + (id & ((1 << bits) - 1)) * len;
-    let mut w = words.get(from..from + len)?.to_vec();
+/// A word from brotli's list, which counts them by length, changed in one of 121 ways. The whole list would take
+/// 43 KB, more than any other thing in here, and fonts need few of its words: `words` has those, in groups (length,
+/// first number, how many, words), behind a byte for each word of five letters or more: of which kind its last two
+/// letters are. That is enough to read on behind a word we lack, and `gaps` says where it is. See src/fonts/words.py.
+fn word(len: usize, id: usize, words: &[u8], out: &mut Vec<u8>, gaps: &mut Vec<(usize, usize)>) -> Option<()> {
+    let bits = *WORDS.get(len.checked_sub(4)?)?;
+    let which = id & ((1 << bits) - 1);
+    let (kinds, mut rest) = words.split_at_checked(WORDS[1..].iter().map(|b| 1 << b).sum())?;
+    let mut w = loop {
+        let [l, a, b, c, d, own @ ..] = rest else {
+            let kind = kinds[WORDS[1..len - 4].iter().map(|b| 1 << b).sum::<usize>() + which];
+            let mut w = vec![b'a'; len];
+            (w[len - 2], w[len - 1]) = (b"\0\x01 a\x80\xc2\xf0\xff"[kind as usize >> 3], b"\0\x01 a\x80\xc2\xf0\xff"[kind as usize & 7]);
+            gaps.push((out.len(), out.len() + len));
+            break w;
+        };
+        let (l, first, n) = (*l as usize, (*a as usize) << 8 | *b as usize, (*c as usize) << 8 | *d as usize);
+        let (own, next) = own.split_at_checked(n * l)?;
+        if l == len && (first..first + n).contains(&which) {
+            break own.chunks(l).nth(which - first)?.to_vec();
+        }
+        rest = next;
+    };
     let change = CHANGES.chunks(3).nth(id >> bits)?;
     let affix = |k: u8| AFFIXES.split(|c| *c == b'|').nth(k as usize).unwrap_or(b"");
     let how = change[1] as usize;
@@ -328,8 +348,19 @@ fn word(len: usize, id: usize, words: &[u8], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<Vec<u8>> {
-    let mut b = Bits { b: src, at: 0 };
+/// What is packed in `src`, and where in it letters are missing (from a word we lack, or copied from there).
+pub fn unpack(src: &[u8], most: usize, words: &[u8]) -> Option<(Vec<u8>, Vec<(usize, usize)>)> {
+    let (mut b, mut out, mut gaps) = (Bits { b: src, at: 0 }, vec![], vec![]);
+    let done = read(&mut b, most, words, &mut out, &mut gaps);
+    // (behind a gap it may take a wrong turn, and then it ends somewhere else: what comes before the gap is right)
+    if let Some(&(first, _)) = gaps.first().filter(|_| done.is_none() || b.at.div_ceil(8) != src.len()) {
+        out.truncate(first);
+        return Some((out, vec![]));
+    }
+    done.map(|_| (out, gaps))
+}
+
+fn read(b: &mut Bits, most: usize, words: &[u8], out: &mut Vec<u8>, gaps: &mut Vec<(usize, usize)>) -> Option<()> {
     let window = if b.get(1) == 0 {
         16
     } else {
@@ -342,15 +373,14 @@ pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<V
         }
     };
     let window = (1usize << window) - 16;
-    let mut out: Vec<u8> = vec![];
     let mut ring = [16usize, 15, 11, 4]; // the last distances, the oldest first
     loop {
-        if b.at / 8 > src.len() {
+        if b.at / 8 > b.b.len() {
             return None;
         }
         let last = b.get(1) == 1;
         if last && b.get(1) == 1 {
-            return Some(out);
+            return Some(());
         }
         let nibbles = b.get(2) + 4;
         if nibbles == 7 {
@@ -367,11 +397,11 @@ pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<V
         if !last && b.get(1) == 1 {
             let from = b.at.div_ceil(8);
             let n = end - out.len();
-            out.extend_from_slice(src.get(from..from + n)?);
+            out.extend_from_slice(b.b.get(from..from + n)?);
             b.at = (from + n) * 8;
             continue;
         }
-        let (mut lit, mut com, mut dis) = (Turns::new(&mut b)?, Turns::new(&mut b)?, Turns::new(&mut b)?);
+        let (mut lit, mut com, mut dis) = (Turns::new(b)?, Turns::new(b)?, Turns::new(b)?);
         let post = b.get(2);
         let direct = b.get(4) << post;
         let modes: Vec<usize> = (0..lit.types).map(|_| b.get(2)).collect();
@@ -381,7 +411,7 @@ pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<V
         let coms: Vec<Code> = (0..com.types).map(|_| b.code(704)).collect::<Option<_>>()?;
         let diss: Vec<Code> = (0..m).map(|_| b.code(16 + direct + (48 << post))).collect::<Option<_>>()?;
         while out.len() < end {
-            com.tick(&mut b)?;
+            com.tick(b)?;
             let c = b.read(coms.get(com.now)?)?;
             let (i, k) = [(0, 0), (0, 8), (0, 0), (0, 8), (8, 0), (8, 8), (0, 16), (16, 0), (8, 16), (16, 8), (16, 16)][(c >> 6).min(10)];
             let (i, k) = (i + (c >> 3 & 7), k + (c & 7));
@@ -391,7 +421,7 @@ pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<V
             let put = base(&ins, i) + b.get(ins[i]);
             let copy = 2 + base(&cop, k) + b.get(cop[k]);
             for _ in 0..put {
-                lit.tick(&mut b)?;
+                lit.tick(b)?;
                 let n = out.len();
                 let (p, q) = (if n > 0 { out[n - 1] } else { 0 }, if n > 1 { out[n - 2] } else { 0 });
                 let t = *lit_map.get(64 * lit.now + context(*modes.get(lit.now)?, p, q))?;
@@ -405,7 +435,7 @@ pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<V
             }
             let mut d = 0;
             if c >= 128 {
-                dis.tick(&mut b)?;
+                dis.tick(b)?;
                 let t = *dis_map.get(4 * dis.now + (copy - 2).min(3))?;
                 d = b.read(diss.get(t as usize)?)?;
             }
@@ -430,19 +460,28 @@ pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<V
             }
             let reach = window.min(out.len());
             if dist > reach {
-                word(copy, dist - reach - 1, words(), &mut out)?;
+                word(copy, dist - reach - 1, words, out, gaps)?;
                 continue;
             }
             if d != 0 {
                 ring.rotate_left(1);
                 ring[3] = dist;
             }
+            let from = out.len() - dist;
+            let mut k = gaps.partition_point(|g| g.1 <= from);
+            while let Some(&(a, z)) = gaps.get(k).filter(|g| g.0 < from + copy) {
+                gaps.push((a.max(from) + dist, z.min(from + copy) + dist));
+                k += 1;
+            }
+            if gaps.len() > 1 << 20 {
+                return None;
+            }
             for _ in 0..copy.min(end - out.len()) {
                 out.push(out[out.len() - dist]);
             }
         }
         if last {
-            return Some(out);
+            return Some(());
         }
     }
 }

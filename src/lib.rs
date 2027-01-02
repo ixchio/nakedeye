@@ -13,7 +13,6 @@ pub mod parse;
 pub mod pdf;
 pub mod raster;
 pub mod shot;
-mod squeeze;
 pub mod style;
 pub mod svg;
 pub mod text;

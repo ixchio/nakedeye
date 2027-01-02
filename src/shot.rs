@@ -52,10 +52,6 @@ impl Scene<'_> {
         tree.fonts.plain = plain;
         let (fonts, pics) = (tree.letters_from(), tree.pictures());
         let mut album = Album::default();
-        if !fonts.is_empty() {
-            // (most fonts need it, and it takes as long as they take to arrive)
-            std::thread::spawn(crate::font::words);
-        }
         let mut files = get(&fonts, &pics).into_iter();
         for u in &fonts {
             files.next().flatten().iter().for_each(|d| tree.fonts.got(u, d));
