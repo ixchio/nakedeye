@@ -20,6 +20,9 @@ const SHEET: (f32, f32) = (595.28, 841.89);
 const TOP: f32 = 30.0;
 const LOW: f32 = 44.0;
 const MOST: usize = 500;
+/// And how many pixels all together of what goes in as a picture of itself: 25 sheets full of it, or 100 of
+/// what has no edges.
+const PHOTOS: i64 = 150_000_000;
 
 /// Where a link leads: how far down this page, or to another.
 #[derive(Clone, PartialEq)]
@@ -42,6 +45,8 @@ struct Pdf<'a, 'b> {
     pics: Vec<(Rc<str>, usize, usize)>,
     drawn: Vec<usize>,
     clear: [bool; 256],
+    left: i64, // how many pixels may still go in
+    ready: Ready,
 }
 
 /// A number with no more digits than it takes, and a space.
@@ -230,12 +235,16 @@ impl Pdf<'_, '_> {
         let p = self.p;
         let brush = Brush { list: &p.list, tree: p.tree, album: p.album, film: 0 };
         let w = (area[2] - area[0]) as usize;
+        self.left -= w as i64 * (area[3] - area[1]) as i64 / if soft { 4 } else { 1 };
+        if self.left < 0 {
+            return;
+        }
         // (what has no edges is as good with fewer pixels)
         if let (Some(Op::Shape { ink, .. }), true) = (p.list.items.get(from).map(|i| &i.op), soft) {
             let c = brush.flood(area.map(|v| v / 2), ink, &then(&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0], &p.list.turns[p.list.items[from].turn]));
             return self.place(area, w / 2, &c.px, out);
         }
-        let c = brush.part(from, end, area, [0; 4], &mut Ready::default());
+        let c = brush.part(from, end, area, [0; 4], self.ready.again());
         if soft { self.place(area, w / 2, &half(&c.px, w), out) } else { self.place(area, w, &c.px, out) }
     }
 
@@ -680,7 +689,7 @@ impl Painter<'_> {
             clips.push(meet(raster::reach(&c.path, &self.list.turns[c.turn], ALL), clips.get(c.up).copied().unwrap_or(ALL)));
         }
         let (paper, wide) = (self.paper, (view_w() * FINE) as i32);
-        let mut f = Pdf { p: self, out: b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec(), at: vec![0; 4], fonts: vec![], pics: vec![], drawn: vec![], clear: [false; 256] };
+        let mut f = Pdf { p: self, out: b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec(), at: vec![0; 4], fonts: vec![], pics: vec![], drawn: vec![], clear: [false; 256], left: PHOTOS, ready: Ready::within(20) };
         let m = f.p.list.turns[0];
         let ids: Vec<usize> = (0..count).map(|_| f.id()).collect();
         let place = |y: f32| {

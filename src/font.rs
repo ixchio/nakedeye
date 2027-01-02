@@ -62,7 +62,8 @@ pub struct Font {
     /// how far to go along each axis (weight and so on), from -1 to 1
     pub coords: Vec<f32>,
     widths: RefCell<HashMap<usize, f32>>,
-    left: Cell<u32>, // parts that may still be looked at, for fonts made of parts of parts
+    left: Cell<usize>, // how much may still be done for one glyph, which can be made of parts made of parts
+    all: Cell<usize>,  // and for all of them
 }
 
 const TAGS: &[u8] = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill";
@@ -89,7 +90,7 @@ impl Font {
             colorful: false,
             coords: vec![],
             widths: RefCell::default(),
-            left: Cell::new(0),
+            left: Cell::new(0), all: Cell::new(200_000_000),
         }
     }
 
@@ -434,6 +435,9 @@ impl Font {
         let mut at = u16_(d, 2);
         let count = u16_(d, 0);
         let n = points.len();
+        if !self.afford((count & 0xfff) * (n + axes)) {
+            return;
+        }
         let shared = if count & 0x8000 != 0 { numbers(d, &mut at, n) } else { None };
         let was: Vec<(f32, f32, bool)> = points.to_vec();
         let mut h = 4;
@@ -508,7 +512,12 @@ impl Font {
         if n < 0.0 {
             return Raw { parts: parts(d, &mut 10).0, ..Raw::default() };
         }
-        let mut r = Raw { ends: (0..n as usize).map(|k| u16_(d, 10 + 2 * k)).collect(), ..Raw::default() };
+        let mut top = 0;
+        let ends = (0..n as usize).map(|k| {
+            top = top.max(u16_(d, 10 + 2 * k));
+            top
+        }).collect();
+        let mut r = Raw { ends, ..Raw::default() };
         let count = r.ends.last().map_or(0, |e| e + 1);
         let mut p = 10 + 2 * r.ends.len();
         p += 2 + u16_(d, p);
@@ -560,10 +569,23 @@ impl Font {
         w
     }
 
+    /// Whether there is room for so much more. (A broken font can ask for more than any computer has.)
+    fn afford(&self, n: usize) -> bool {
+        let n = n.min(self.left.get());
+        self.left.set(self.left.get() - n);
+        self.all.set(self.all.get().saturating_sub(n));
+        self.left.get() > 0
+    }
+
     /// Hands out the contours of a glyph; returns how much its advance changed along the axes.
     fn contours(&self, g: usize, depth: u32, out: &mut dyn FnMut(&[(f32, f32, bool)], &[usize])) -> f32 {
-        self.left.set(if depth == 0 { 500 } else { self.left.get().saturating_sub(1) });
+        if depth == 0 {
+            self.left.set(self.all.get().min(1_600_000));
+        }
         let mut r = self.raw(g);
+        if !self.afford(16 * (r.points.len() + 1)) {
+            return 0.0;
+        }
         let phantom = [(0.0, 0.0, true), (self.stored(g), 0.0, true), (0.0, 0.0, true), (0.0, 0.0, true)];
         if r.parts.is_empty() {
             let n = r.points.len();
@@ -588,7 +610,6 @@ impl Font {
         at[n + 1].0 - at[n].0 - self.stored(g)
     }
 
-    /// The outline of a glyph for a font size of 1.
     /// The picture of a glyph, as Google's and Apple's emoji have them: a PNG file.
     pub fn picture(&self, g: usize) -> Option<&[u8]> {
         let (list, data) = (self.table(b"CBLC"), self.table(b"CBDT"));
@@ -619,13 +640,14 @@ impl Font {
         let (t, colors) = (self.table(b"COLR"), self.table(b"CPAL"));
         let base = u32_(t, 4);
         let Some(e) = (0..u16_(t, 2)).map(|k| base + 6 * k).find(|e| u16_(t, *e) == g) else { return vec![] };
-        (0..u16_(t, e + 4)).map(|k| {
+        (0..u16_(t, e + 4).min(1000)).map(|k| {
             let l = u32_(t, 8) + 4 * (u16_(t, e + 2) + k);
             let at = u32_(colors, 8) + 4 * (u16_(colors, 12) + u16_(t, l + 2));
             (u16_(t, l), colors.get(at..at + 4).filter(|_| u16_(t, l + 2) < 0xffff).map(|c| [c[2], c[1], c[0], c[3]]))
         }).collect()
     }
 
+    /// The outline of a glyph for a font size of 1.
     pub fn outline(&self, g: usize) -> Vec<Seg> {
         let k = 1.0 / self.upem;
         if let Some(c) = &self.cff {
@@ -1225,5 +1247,33 @@ impl Cff {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_web_fonts_draw_like_open_ones() {
+        // the built-in fonts as web fonts, and as they are in the program
+        let packed: [&[u8]; 5] = [include_bytes!("fonts/sans.woff2"), include_bytes!("fonts/sans-bold.woff2"), include_bytes!("fonts/serif.woff2"), include_bytes!("fonts/serif-bold.woff2"), include_bytes!("fonts/mono.woff2")];
+        for (k, p) in packed.iter().enumerate() {
+            let (a, b) = (Font::load(p).unwrap(), Font::load(crate::goods::font(k)).unwrap());
+            for c in (' '..='~').chain("\u{e9}\u{df}\u{2013}\u{201c}\u{2026}\u{20ac}".chars()) {
+                let (g, h) = (a.glyph(c), b.glyph(c));
+                assert_eq!((g, a.advance(g)), (h, b.advance(h)), "{k} {c}");
+                assert_eq!(format!("{:?}", a.outline(g)), format!("{:?}", b.outline(h)), "{k} {c}");
+                assert!(c == ' ' || g > 0 && !a.outline(g).is_empty(), "{k} {c}");
+            }
+            // (a font cut short or broken is refused, or drawn as far as it goes)
+            for n in (0..p.len()).step_by(97) {
+                let mut odd = p.to_vec();
+                odd[n] ^= 0x55;
+                for f in [Font::load(&p[..n]), Font::load(&odd)].into_iter().flatten() {
+                    ('a'..='z').for_each(|c| drop(f.outline(f.glyph(c))));
+                }
+            }
+        }
     }
 }

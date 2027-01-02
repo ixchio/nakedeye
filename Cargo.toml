@@ -11,9 +11,9 @@ categories = ["command-line-utilities", "web-programming"]
 exclude = ["docs/", "assets/", ".github/"]
 
 [dependencies]
+miniz_oxide = "0.9"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-miniz_oxide = "0.9"
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
 
 # Windows uses its own TLS (schannel), which keeps the .exe under 2 MB; everything else uses rustls + ring
@@ -31,7 +31,6 @@ native-tls = { version = "0.2", default-features = false, features = ["alpn"] }
 
 [build-dependencies]
 brotli = { version = "9.1.6", default-features = false, features = ["std"] }
-miniz_oxide = "0.9"
 webpki-roots = "1"
 
 [dev-dependencies]

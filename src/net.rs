@@ -392,7 +392,7 @@ impl Link {
                         while !self.line()?.is_empty() {}
                         break;
                     }
-                    if body.len() + n > cap {
+                    if n > cap - body.len() {
                         self.take(cap - body.len(), &mut body)?;
                         keep = false;
                         break;

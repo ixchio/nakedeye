@@ -994,6 +994,10 @@ mod tests {
     }
 
     fn run(html: &str) -> (Session, Outcome) {
+        run_as(html, "test")
+    }
+
+    fn run_as(html: &str, agent: &'static str) -> (Session, Outcome) {
         let doc = nakedeye::parse::parse(html);
         let fetch: Fetch = Arc::new(|_m: &str, u: &str, _b: Option<String>, _h: &str| {
             if u.ends_with("/data.json") {
@@ -1014,7 +1018,16 @@ mod tests {
             }
             None => jar.borrow().clone(),
         });
-        Session::start(&doc, "http://shop.test/p", "test", fetch, store, cookie, 3, Default::default()).expect("js starts")
+        Session::start(&doc, "http://shop.test/p", agent, fetch, store, cookie, 3, Default::default()).expect("js starts")
+    }
+
+    /// Over Tor (the browser there says it is Firefox) a page can't tell where in the world you are.
+    #[test]
+    fn over_tor_the_clock_says_utc() {
+        let page = "<script>var d = new Date(2027, 0, 15, 10, 30), P = Date.prototype; document.title = [P.getHours === P.getUTCHours, d.getTime() === Date.UTC(2027, 0, 15, 10, 30), d.getTimezoneOffset(), new Date('2027-06-01T12:00').toISOString(), Date.parse('2027-06-01T12:00+02:00') === Date.UTC(2027, 5, 1, 10), Intl.DateTimeFormat().resolvedOptions().timeZone, String(d)].join()</script>";
+        let (s, _) = run_as(page, "Mozilla/5.0 (Windows NT 10.0; rv:140.0) Gecko/20100101 Firefox/140.0");
+        let got = s.ctx.with(|ctx| ctx.eval::<String, _>("document.title").unwrap());
+        assert_eq!(got, "true,true,0,2027-06-01T12:00:00.000Z,true,UTC,Fri Jan 15 2027 10:30:00 GMT+0000 (Coordinated Universal Time)");
     }
 
     #[test]
@@ -1340,5 +1353,35 @@ mod tests {
         let (_, o) = run(r#"<p>ok</p><script>while(true){}</script><script>document.body.insertAdjacentHTML('beforeend','<p>after</p>')</script>"#);
         assert!(t.elapsed() < Duration::from_secs(8));
         assert!(o.html().contains("after"), "later scripts still run");
+    }
+
+    #[test]
+    fn a_page_out_of_time_is_read_to_its_end() {
+        let rows = "<p>a <b>row</b></p>".repeat(20_000);
+        let (_, o) = run(&format!("{rows}<script>setTimeout(() => {{ while (true) {{}} }}, 10)</script><p>the end</p>"));
+        assert_eq!(o.html().matches("row").count(), 20_000);
+        assert!(o.html().contains("the end"));
+    }
+
+    /// Pages that write down what they see: real Chrome wrote the same.
+    #[test]
+    fn pages_see_what_they_see_in_chrome() {
+        let pages = [
+            ("names", include_str!("../tests/pages/chrome/names.html")),
+            ("events", include_str!("../tests/pages/chrome/events.html")),
+            ("shadow", include_str!("../tests/pages/chrome/shadow.html")),
+            ("lean", include_str!("../tests/pages/chrome/lean.html")),
+            ("left", include_str!("../tests/pages/chrome/left.html")),
+            ("clock", include_str!("../tests/pages/chrome/clock.html")),
+            ("tree", include_str!("../tests/pages/chrome/tree.html")),
+        ];
+        let chrome = include_str!("../tests/pages/chrome/expected.txt").replace("\r\n", "\n");
+        for (name, html) in pages {
+            let want: Vec<&str> = chrome.split_once(&format!("# {name}\n")).unwrap().1.lines().take_while(|l| !l.is_empty()).collect();
+            let (s, _) = run(html);
+            let got = s.ctx.with(|ctx| ctx.eval::<String, _>("document.title").unwrap());
+            let got: Vec<&str> = got.split(';').map(str::trim).collect();
+            assert_eq!(got, want, "{name}");
+        }
     }
 }

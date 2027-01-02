@@ -378,8 +378,9 @@ impl Words {
                     self.fit();
                 }
             }
-            if out.len() < 500 {
-                out.push(w);
+            out.push(w);
+            if out.len() > 500 {
+                return None;
             }
         }
         Some(out)

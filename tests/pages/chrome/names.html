@@ -1,0 +1,9 @@
+<!doctype html><title>t</title><body><form name=login id=f1><input name=user value=ann><input name=pass id=pw><select name=kind><option>a<option>b</select><input type=image name=pic></form><form id=f2><input name=user value=bob></form><img name=logo src=x.png><div id=menu>m</div><div id="two words">t</div><a name=anchor>a</a><div id=history>h</div><input name=alone><script>
+var out = [], w = (n, v) => out.push(n + '=' + v), t = (x) => x && x.localName ? x.localName + (x.id ? '#' + x.id : '') : String(x);
+w('ids', t(window.menu) + t(menu) + t(window['two words']) + ('menu' in window) + typeof nothing + typeof window.nothing); w('forms', t(window.login) + t(document.login) + t(document.forms.login) + t(document.forms.f2) + document.forms.length + t(document.forms[1]));
+w('fields', document.login.user.value + document.forms.f2.user.value + t(document.login.elements.pass) + t(login.pw) + t(login[1]) + login.length + t(document.login.elements.namedItem('kind')) + login.elements.length);
+w('pictures', t(document.logo) + t(document.images.logo) + t(window.logo) + t(document.images[0])); w('not', t(window.anchor) + t(window.alone) + (window.history === history && typeof history.pushState));
+var menu2 = window.menu; menu2.id = 'renamed'; w('moved', t(window.menu) + t(window.renamed)); menu2.remove(); w('gone', t(window.renamed)); window.f2 = 5; w('own', window.f2); w('keys', Object.keys(window).includes('f1') + '' + hasOwnProperty.call(window, 'f1'));
+login.user.name = 'who'; w('tag', t(document.getElementsByTagName('div').namedItem('two words')));
+document.title = out.join(';');
+</script>

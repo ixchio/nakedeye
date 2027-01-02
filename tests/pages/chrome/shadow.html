@@ -1,0 +1,11 @@
+<!doctype html><title>t</title><body><x-card><b slot=head>T</b>one<i>two</i></x-card><template id=tp><x-item>k</x-item></template><script>
+var out = [], w = (n, v) => out.push(n + '=' + v), log = [];
+class Card extends HTMLElement { constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<h2><slot name=head>none</slot></h2><slot></slot><slot name=foot>foot</slot>'; log.push('made'); } connectedCallback() { log.push('in'); } disconnectedCallback() { log.push('out'); } static get observedAttributes() { return ['size']; } attributeChangedCallback(n, a, b) { log.push(n + ':' + a + '>' + b); } }
+customElements.define('x-card', Card); var c = document.querySelector('x-card'), s = c.shadowRoot.querySelectorAll('slot'); w('upgraded', log.splice(0).join() + (c instanceof Card));
+w('slots', s[0].assignedNodes().length + s[0].assignedElements()[0].localName + s[1].assignedNodes().map((n) => n.textContent).join('+') + s[2].assignedNodes().length + s[2].assignedNodes({flatten: true})[0].textContent + c.querySelector('i').assignedSlot.name.length);
+c.setAttribute('size', 1); c.setAttribute('size', 2); c.removeAttribute('size'); w('told', log.splice(0).join()); var d = c.cloneNode(true); w('clone', log.splice(0).join() + d.childNodes.length + (d instanceof Card)); document.body.append(d); d.remove(); w('moved', log.splice(0).join());
+class Item extends HTMLElement { connectedCallback() { log.push('item ' + this.textContent); } } customElements.define('x-item', Item); var f = document.importNode(document.getElementById('tp').content, true); w('from a template', (f.firstChild instanceof Item) + log.splice(0).join()); document.body.append(f); w('put in', log.splice(0).join());
+var q = document.getElementById('tp').content.cloneNode(true); w('not yet', (q.firstChild instanceof Item) + ''); document.body.append(q); w('then', log.splice(0).join() + (document.body.lastChild instanceof Item)); w('new', new Item().localName + document.createElement('x-item').constructor.name);
+s[1].addEventListener('slotchange', () => { log.push('slot changed ' + s[1].assignedNodes().length); w('later', log.splice(0).join()); document.title = out.join(';'); }); c.append('three');
+document.title = out.join(';');
+</script>
