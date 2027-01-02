@@ -2,7 +2,11 @@
 use crate::weburl::Url;
 use std::{collections::HashMap, rc::Rc, sync::OnceLock};
 
-pub const VIEW_W: f32 = 1280.0;
+/// How wide the window is, in pixels: a page that goes on paper gets a narrower one.
+pub static WIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1280);
+pub fn view_w() -> f32 {
+    WIDE.load(std::sync::atomic::Ordering::Relaxed) as f32
+}
 pub const VIEW_H: f32 = 800.0;
 
 /// What reading a page looks at,
@@ -260,9 +264,9 @@ fn quantity(v: &str) -> Option<f32> {
 
 fn feature(f: &str) -> bool {
     let size = |k: &str| match k.trim() {
-        "width" | "device-width" | "inline-size" => Some(VIEW_W),
+        "width" | "device-width" | "inline-size" => Some(view_w()),
         "height" | "device-height" | "block-size" => Some(VIEW_H),
-        "aspect-ratio" | "device-aspect-ratio" => Some(VIEW_W / VIEW_H),
+        "aspect-ratio" | "device-aspect-ratio" => Some(view_w() / VIEW_H),
         "resolution" | "device-pixel-ratio" | "-webkit-device-pixel-ratio" => Some(1.0),
         "color" => Some(8.0),
         _ => None,
@@ -1035,7 +1039,7 @@ impl Calc<'_> {
             self.i += 1;
         }
         let u = self.u;
-        let (w, h) = (VIEW_W / 100.0, VIEW_H / 100.0);
+        let (w, h) = (view_w() / 100.0, VIEW_H / 100.0);
         let unit = self.s[from..self.i].to_ascii_lowercase();
         let unit = unit.as_str();
         Some(Val::Len(Len::Fix(

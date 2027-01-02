@@ -1,6 +1,6 @@
 // What nakedeye draws on a page: the numbers of links and fields, and the X-ray, which shows what
 // is hidden in the page where it is hidden.
-use crate::css::{Color, VIEW_W};
+use crate::css::{Color, view_w};
 use crate::layout::{Bx, NONE, Run, What};
 use crate::guard;
 use crate::page::{Kind, Removed};
@@ -87,7 +87,7 @@ impl Painter<'_> {
     }
 
     /// Letters of our own, to write later; how wide they are.
-    fn words(&mut self, s: &Rc<Style>, text: &str) -> (usize, f32) {
+    pub fn words(&mut self, s: &Rc<Style>, text: &str) -> (usize, f32) {
         let glyphs = self.tree.fonts.shape(s, text);
         let w = glyphs.iter().map(|g| g.adv).sum();
         self.tree.runs.push(Run { style: s.clone(), node: NONE, up: NONE, glyphs });
@@ -120,7 +120,7 @@ impl Painter<'_> {
     }
 
     /// The first box of each element.
-    fn first(&self) -> Vec<usize> {
+    pub fn first(&self) -> Vec<usize> {
         let mut all = vec![NONE; self.doc.nodes.len()];
         for (b, q) in self.tree.all.iter().enumerate().rev() {
             if let Some(f) = all.get_mut(q.node) {
@@ -184,7 +184,7 @@ impl Painter<'_> {
             let cost = |p: &At| {
                 let t = [p.0, p.1, w, h];
                 let over = tags.iter().filter(|o| hit(o, &t)).count() * 8 + text.iter().filter(|o| hit(o, &t)).count() * 3 + all.iter().filter(|o| hit(&o.1, &t) && !(o.1[2] > rw && o.1[3] > rh && hit(&o.1, &r))).count() * 2;
-                over + if p.0 < 0.0 || p.1 < 0.0 || p.0 + w > VIEW_W { 50 } else { 0 }
+                over + if p.0 < 0.0 || p.1 < 0.0 || p.0 + w > view_w() { 50 } else { 0 }
             };
             let p = *places.iter().min_by_key(|p| cost(p)).unwrap_or(&places[0]);
             tags.push([p.0, p.1, w, h]);
@@ -199,7 +199,7 @@ impl Painter<'_> {
 
 impl Painter<'_> {
     /// Where a place on the page ends up, in pixels of the page.
-    fn moved(&self, r: Rect, turn: usize) -> Rect {
+    pub fn moved(&self, r: Rect, turn: usize) -> Rect {
         self.flat(raster::reach(&round(r, 0.0), &self.list.turns[turn], FAR))
     }
 
@@ -234,7 +234,7 @@ impl Painter<'_> {
     }
 
     fn tagged(&mut self, word: (usize, f32), at: At, c: u32) {
-        let r = [at.0.min(VIEW_W - word.1 - 16.0).max(2.0), at.1, word.1 + 12.0, 16.0];
+        let r = [at.0.min(view_w() - word.1 - 16.0).max(2.0), at.1, word.1 + 12.0, 16.0];
         self.list.flat(round(r, 2.0), ink(c, 1.0), HERE);
         self.write(word, (r[0] + 6.0, r[1] + 12.0), Color::hex(0xffffff), 0.0);
     }
@@ -304,7 +304,7 @@ impl Painter<'_> {
         let mut best = (f32::MAX, 0, [0.0; 4]);
         for (k, &(w, h)) in sizes.iter().enumerate() {
             let near: Vec<&Rect> = text.iter().filter(|t| t[1] < from.1 + 260.0 + h && t[1] + t[3] > from.1 - h - 260.0).collect();
-            let (cols, rows) = (((VIEW_W - w - 26.0 - left) / 24.0).max(0.0) as usize + 1, ((h + 400.0) / 14.0) as usize);
+            let (cols, rows) = (((view_w() - w - 26.0 - left) / 24.0).max(0.0) as usize + 1, ((h + 400.0) / 14.0) as usize);
             for i in 0..cols * rows {
                 let p = [left + 14.0 + (i % cols) as f32 * 24.0, (from.1 - h - 190.0 + (i / cols) as f32 * 14.0).max(6.0), w, h];
                 let gap = |at: f32, a: f32, b: f32| (a - at).max(at - b).max(0.0);
@@ -352,7 +352,7 @@ impl Painter<'_> {
                 let Some(k) = of.get(self.tree.runs[run].node).and_then(|k| k.checked_sub(1)) else { continue };
                 let (at, size) = ((x + f.x, y + f.y), self.tree.runs[run].style.size);
                 let r = self.moved([at.0, at.1 - size * 0.8, f.w, size], turn);
-                if r[3] >= 8.0 && r[0] > -4.0 && r[0] + r[2] < VIEW_W + 4.0 && r[1] > -4.0 && r[1] < self.tree.height {
+                if r[3] >= 8.0 && r[0] > -4.0 && r[0] + r[2] < view_w() + 4.0 && r[1] > -4.0 && r[1] < self.tree.height {
                     spots[k] = join(spots[k], r);
                     lines[k].push((Op::Text { run, from, to, wider, at, color: ink(TRAP, 1.0), blur: 0.0 }, f.w, turn));
                 }
@@ -366,7 +366,7 @@ impl Painter<'_> {
         for (k, r) in removed.iter().enumerate().filter(|(_, r)| r.suspicious.is_none()) {
             // nothing to worry about: a mark is enough
             let (spot, from) = (spots[k], self.place(r.at, &first));
-            let spot = if spot[2] > 0.0 { spot } else { [from.0.clamp(2.0, VIEW_W - 8.0), from.1.max(2.0), 5.0, 5.0] };
+            let spot = if spot[2] > 0.0 { spot } else { [from.0.clamp(2.0, view_w() - 8.0), from.1.max(2.0), 5.0, 5.0] };
             self.ring(spot, 1.0, 2.0, ink(QUIET, 0.5));
         }
         for (k, r) in removed.iter().enumerate().filter(|(_, r)| r.suspicious.is_some()) {
@@ -397,9 +397,9 @@ impl Painter<'_> {
                     from = (s[0], s[1] + s[3]);
                 }
             }
-            let off = from.0 < -20.0 || from.0 > VIEW_W || from.1 < -20.0;
-            let name = if off { format!("{name}, {} px", (-from.0).max(from.0 - VIEW_W).max(-from.1) as i32) } else { name };
-            let (ax, ay) = (from.0.clamp(6.0, VIEW_W - 6.0), from.1.clamp(6.0, self.tree.height.max(6.0)));
+            let off = from.0 < -20.0 || from.0 > view_w() || from.1 < -20.0;
+            let name = if off { format!("{name}, {} px", (-from.0).max(from.0 - view_w()).max(-from.1) as i32) } else { name };
+            let (ax, ay) = (from.0.clamp(6.0, view_w() - 6.0), from.1.clamp(6.0, self.tree.height.max(6.0)));
             let looks: Vec<Vec<String>> = [49, 27].iter().map(|n| wrap(&r.text, *n)).collect();
             let sizes: Vec<At> = looks.iter().zip([400.0, 240.0]).map(|(l, w)| (w, l.len() as f32 * 17.0 + 34.0)).collect();
             let (look, p) = self.room(&sizes, (ax, ay), left, &text, &notes);
@@ -450,8 +450,8 @@ impl Painter<'_> {
         let bad = removed.iter().filter(|r| r.suspicious.is_some()).count() + plain;
         let (big, small) = (Rc::new(Style { letter: 1.5, ..(*style("sans", 22.0, 700.0)).clone() }), style("mono", 12.5, 400.0));
         let y = -HEAD;
-        self.list.flat(round([0.0, y, VIEW_W, HEAD], 0.0), ink(0x0a1626, 1.0), HERE);
-        self.list.flat(round([0.0, -1.0, VIEW_W, 1.0], 0.0), ink(BONE, 0.5), HERE);
+        self.list.flat(round([0.0, y, view_w(), HEAD], 0.0), ink(0x0a1626, 1.0), HERE);
+        self.list.flat(round([0.0, -1.0, view_w(), 1.0], 0.0), ink(BONE, 0.5), HERE);
         // an eye
         use crate::font::Seg::*;
         let eye = |by: f32| vec![Move(22.0 + by, y + 36.0), Quad(46.0, y + 10.0 + by, 70.0 - by, y + 36.0), Quad(46.0, y + 62.0 - by, 22.0 + by, y + 36.0), Close];
@@ -467,9 +467,9 @@ impl Painter<'_> {
         self.write(url, (89.0, y + 54.0), ink(BONE, 0.75), 0.0);
         let found = if bad == 0 { "NO TRAPS".into() } else { format!("{bad} TRAP{}", if bad == 1 { "" } else { "S" }) };
         let found = self.words(&big, &found);
-        self.write(found, (VIEW_W - 24.0 - found.1, y + 33.0), ink(if bad > 0 { TRAP } else { BONE }, 1.0), 2.5);
+        self.write(found, (view_w() - 24.0 - found.1, y + 33.0), ink(if bad > 0 { TRAP } else { BONE }, 1.0), 2.5);
         let plain = if plain > 0 { format!(", {plain} in plain sight") } else { String::new() };
         let more = self.words(&small, &format!("{} hidden piece{}{plain} · {when}", removed.len(), if removed.len() == 1 { "" } else { "s" }));
-        self.write(more, (VIEW_W - 24.0 - more.1, y + 54.0), ink(BONE, 0.75), 0.0);
+        self.write(more, (view_w() - 24.0 - more.1, y + 54.0), ink(BONE, 0.75), 0.0);
     }
 }

@@ -717,6 +717,19 @@ pub fn size(d: &[u8]) -> [Option<f32>; 3] {
     }
 }
 
+/// How many numbers each pixel of a JPEG picture has: 1 for gray, 3 for colors.
+pub fn parts(d: &[u8]) -> usize {
+    let mut at = 2;
+    while at + 9 < d.len() && d[at] == 255 {
+        match d[at + 1] {
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return d[at + 9] as usize,
+            0xff => at += 1,
+            _ => at += 2 + be(d, at + 2, 2).max(2),
+        }
+    }
+    0
+}
+
 /// The same for a drawing, from what its first tag says.
 pub fn drawn(attr: &dyn Fn(&str) -> Option<String>) -> [Option<f32>; 3] {
     let side = |k: &str| attr(k).filter(|v| !v.contains('%')).and_then(|v| crate::css::px(v.trim(), 16.0)).filter(|v| *v > 0.0);

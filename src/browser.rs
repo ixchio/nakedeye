@@ -3,6 +3,9 @@ use nakedeye::css::Sheet;
 use nakedeye::json::Json;
 use crate::net::{Files, Net, Via, private_ip};
 use nakedeye::page::{self, Kind, Page, Source};
+use nakedeye::css::WIDE;
+use nakedeye::pdf;
+use std::sync::atomic::Ordering::Relaxed;
 use nakedeye::shot::{Scene, View};
 use nakedeye::weburl::{form_encode, Jar, Url};
 use std::cell::RefCell;
@@ -660,13 +663,15 @@ impl Browser {
         self.view()
     }
 
-    /// A picture of the page (a PNG file), and what to say about it.
-    pub fn picture(&mut self, part: Option<usize>, marks: bool, xray: bool, bare: f32) -> Result<(Vec<u8>, String), String> {
+    /// Lays the page out for a picture or for paper, with the files that takes.
+    fn scene<T>(&mut self, paper: bool, then: impl FnOnce(&mut Scene, &Loaded) -> T) -> Result<T, String> {
         let wait = if self.tor.is_some() { 30 } else { 8 };
         let c = self.cur.as_ref().ok_or("ERROR: no page open")?;
         let reach = self.reach(&c.url, c.at_home).ok_or("ERROR: this page can not be drawn")?;
         let c = self.cur.as_mut().ok_or("ERROR: no page open")?;
-        let files = c.files.get_or_insert_with(|| Files::new(Arc::new(move |x: &str| reach.file(x))));
+        let mut files = c.files.take().unwrap_or_else(|| Files::new(Arc::new(move |x: &str| reach.file(x))));
+        let c = &*c;
+        WIDE.store(if paper { pdf::WIDE } else { 1280 }, Relaxed);
         let sheet = sheet_of(&c.styles, base_of(&c.doc, &c.url), true);
         let t0 = Instant::now();
         // (files that take too long are left out, like a person would stop waiting)
@@ -676,19 +681,41 @@ impl Browser {
             all().for_each(|u| files.want(u));
             fonts.iter().chain(pics).map(|u| if u.starts_with("data:") { None } else { files.by(u, until) }).collect()
         };
-        let mut scene = Scene::new(&c.doc, &sheet, &mut get);
+        let mut scene = Scene::new(&c.doc, &sheet, paper, &mut get);
         let t1 = Instant::now();
-        let (url, when) = (c.url.to_string(), now());
-        let shot = scene.png(&c.page, &View { part, marks, xray: xray.then_some((&*url, &*when)), bare });
+        let out = then(&mut scene, c);
+        WIDE.store(1280, Relaxed);
         if debug() {
-            eprintln!("picture: files and layout {} ms, painting {} ms, {} bytes", (t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64, shot.png.len());
+            eprintln!("picture: files and layout {} ms, painting {} ms", (t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64);
         }
+        if let Some(c) = self.cur.as_mut() {
+            c.files = Some(files);
+        }
+        Ok(out)
+    }
+
+    /// A picture of the page (a PNG file), and what to say about it.
+    pub fn picture(&mut self, part: Option<usize>, marks: bool, xray: bool, bare: f32) -> Result<(Vec<u8>, String), String> {
+        let shot = self.scene(false, |s, c| {
+            let (url, when) = (c.url.to_string(), now());
+            s.png(&c.page, &View { part, marks, xray: xray.then_some((&*url, &*when)), bare })
+        })?;
         let more = match part {
-            Some(n) => format!(", part {} of {}", n.clamp(1, shot.all as usize), shot.all),
+            Some(n) => format!(", part {} of {}", n.clamp(1, shot.all as usize), shot.all as usize),
             None if shot.all < 1.0 => format!(", the first {}% of the page", (shot.all * 100.0) as i32),
             None => String::new(),
         };
         Ok((shot.png, format!("{}x{} pixels{more}", shot.w, shot.h)))
+    }
+
+    /// The page as a PDF file, and what to say about it.
+    pub fn pdf(&mut self) -> Result<(Vec<u8>, String), String> {
+        let (file, n) = self.scene(true, |s, c| {
+            let base = base_of(&c.doc, &c.url);
+            s.pdf(&c.page, &c.url.to_string(), &now(), &|h| base.join(h).map(|u| u.to_string()))
+        })?;
+        let size = file.len() / 1000;
+        Ok((file, format!("{n} page{}, {size} KB", if n == 1 { "" } else { "s" })))
     }
 
     /// The page's style sheets, each fetched once, with what they import.

@@ -1,5 +1,5 @@
 // What a page looks like: every shape and letter in the order it is painted, and then the pixels.
-use crate::css::{self, Color, Len, Sheet, VIEW_W};
+use crate::css::{self, Color, Len, Sheet, view_w};
 use crate::font::Seg;
 use crate::image::Album;
 use crate::layout::{Kind, NONE, Pic, Tree, What, numeral};
@@ -78,7 +78,7 @@ pub struct List {
     open: Vec<usize>,
 }
 
-const ALL: Area = [-1_000_000, -1_000_000, 1_000_000, 1_000_000];
+pub const ALL: Area = [-1_000_000, -1_000_000, 1_000_000, 1_000_000];
 
 impl List {
     pub fn new(k: f32) -> List {
@@ -328,7 +328,7 @@ impl<'a> Painter<'a> {
         let html = self.tree.all[0].kids.iter().copied().find(|&b| self.tree.boxy(b));
         let body = html.and_then(|h| self.tree.all[h].kids.iter().copied().find(|&b| self.tree.all[b].node != NONE && self.doc.nodes[self.tree.all[b].node].tag == "body"));
         let plain = |b: &usize| self.tree.all[*b].style.bg.a == 0.0 && self.tree.all[*b].style.layers.is_empty();
-        let whole = [0.0, 0.0, VIEW_W, self.tree.height];
+        let whole = [0.0, 0.0, view_w(), self.tree.height];
         if let Some(b) = html.filter(|b| !plain(b)).or(body.filter(|b| !plain(b))) {
             let s = self.tree.all[b].style.clone();
             self.paper = css::over(&s.bg, &self.paper);
@@ -643,19 +643,29 @@ impl<'a> Painter<'a> {
             p
         };
         let same = (0..4).all(|k| w[k] == 0.0 || (edges[k].kind == K::Solid && color(k) == color(one)));
+        let sharp = c.iter().all(|c| c.0 == 0.0);
+        let [x, y, z, d] = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         if same {
-            if let ([k], true) = (&on[..], c.iter().all(|c| c.0 == 0.0)) {
-                let [x, y, z, d] = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-                let t = w[*k];
-                let side = [[x, y, r[2], t], [z - t, y, t, r[3]], [x, d - t, r[2], t], [x, y, t, r[3]]][*k];
-                return self.list.flat(boxed(side, &SHARP), color(one), see);
+            // (in a PDF file, a side without a width would show as a hairline if it was part of the ring)
+            let (top, low) = (y + w[0], (r[3] - w[0] - w[2]).max(0.0));
+            if on.len() < 4 && sharp {
+                for k in on {
+                    let side = [[x, y, r[2], w[0]], [z - w[1], top, w[1], low], [x, d - w[2], r[2], w[2]], [x, top, w[3], low]][k];
+                    self.list.flat(boxed(side, &SHARP), color(one), see);
+                }
+                return;
+            }
+            if on.len() < 4 {
+                let none = w.map(|w| (w == 0.0) as u8 as f32);
+                let mut path = boxed(grow(r, [1.0; 4]), &SHARP);
+                rounded(grow(grow(r, minus(w)), none), &inner(c, w), &mut path);
+                let cut = (self.list.clip(see.0, see.1, boxed(r, c)), see.1);
+                return self.list.push(Op::Shape { path, odd: true, ink: Ink::Flat(color(one)) }, cut);
             }
             return self.list.push(Op::Shape { path: ring(0.0, 1.0), odd: true, ink: Ink::Flat(color(one)) }, see);
         }
-        let [x, y, z, d] = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         let outer = [(x, y), (z, y), (z, d), (x, d)];
         let deep = [(x + w[3], y + w[0]), (z - w[1], y + w[0]), (z - w[1], d - w[2]), (x + w[3], d - w[2])];
-        let sharp = c.iter().all(|c| c.0 == 0.0);
         for k in on {
             let j = (k + 1) % 4;
             let (a, b, e, f) = (outer[k], outer[j], deep[j], deep[k]);
@@ -1302,6 +1312,13 @@ impl Brush<'_> {
             }
         }
         all.swap_remove(0).0
+    }
+
+    /// What a shape is filled with, without its edge.
+    pub fn flood(&self, area: Area, ink: &Ink, m: &Turn) -> Canvas {
+        let mut cv = Canvas::new(area, [0; 4]);
+        self.fill(&mut cv, area, None, &Hole { area, mask: None }, ink, m, false);
+        cv
     }
 
     fn fill(&self, cv: &mut Canvas, area: Area, mask: Option<&Mask>, hole: &Hole, ink: &Ink, m: &Turn, film: bool) {

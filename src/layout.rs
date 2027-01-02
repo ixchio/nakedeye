@@ -1,6 +1,6 @@
 // Where everything on a page goes: boxes, lines, columns and tables.
 // Places are relative to the border box of the nearest box around that is not inline.
-use crate::css::{self, Len, Pseudo, Rule, Sheet, VIEW_H, VIEW_W};
+use crate::css::{self, Len, Pseudo, Rule, Sheet, VIEW_H, view_w};
 use crate::page::Doc;
 use crate::style::{self, Edge, K, Style, Values, blockish, is_elem};
 use crate::text::{self, Fonts, Glyph};
@@ -711,10 +711,10 @@ fn source(doc: &Doc, i: usize) -> Option<String> {
         let u = css::Units { em: 16.0, rem: 16.0, line: 20.0, zero: 9.0 };
         let slot = css::split(sizes, b',').into_iter().find_map(|one| {
             let w = css::words(one);
-            let l = css::len(w.last()?, &u)?.at(Some(VIEW_W))?;
+            let l = css::len(w.last()?, &u)?.at(Some(view_w()))?;
             let cond = one[..one.rfind(w.last()?)?].trim();
             (cond.is_empty() || css::media_applies(cond)).then_some(l)
-        }).unwrap_or(VIEW_W);
+        }).unwrap_or(view_w());
         let mut best: Option<(f32, &str)> = None;
         for one in set.split(", ").flat_map(|p| p.split(",\n")) {
             let mut w = one.split_whitespace();
@@ -3073,13 +3073,13 @@ impl Tree {
 
     /// Gives every box its place on a page of the usual width.
     pub fn layout(&mut self) {
-        self.lay(0, Ask { cw: VIEW_W, ch: Some(VIEW_H), w: Some(VIEW_W), h: Some(VIEW_H), fit: false });
+        self.lay(0, Ask { cw: view_w(), ch: Some(VIEW_H), w: Some(view_w()), h: Some(VIEW_H), fit: false });
         let mut stack = vec![(0usize, 0.0f32, 0.0f32, false)];
         let mut height = 0.0f32;
         while let Some((b, x, y, cut)) = stack.pop() {
             let s = self.of(b);
             if s.position == K::Relative && self.boxy(b) {
-                let (cw, ch) = self.all.get(self.base(b)).map_or((VIEW_W, VIEW_H), |p| (p.w, p.h));
+                let (cw, ch) = self.all.get(self.base(b)).map_or((view_w(), VIEW_H), |p| (p.w, p.h));
                 let at = |k: usize, l: f32| s.inset[k].at(Some(l));
                 self.all[b].x += at(3, cw).or(at(1, cw).map(|r| -r)).unwrap_or(0.0);
                 self.all[b].y += at(0, ch).or(at(2, ch).map(|r| -r)).unwrap_or(0.0);
@@ -3126,7 +3126,7 @@ impl Tree {
     fn absolute(&mut self, b: usize, s: &Rc<Style>) {
         let p = self.holder(b);
         let (bx, by, bw, bh) = if p == NONE {
-            (0.0, 0.0, VIEW_W, VIEW_H)
+            (0.0, 0.0, view_w(), VIEW_H)
         } else {
             let (x, y) = self.at(p);
             let q = &self.all[p];

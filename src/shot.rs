@@ -1,8 +1,9 @@
 // Pictures of a page.
-use crate::css::{Sheet, VIEW_H, VIEW_W};
+use crate::css::{Sheet, VIEW_H, view_w};
 use crate::image::Album;
 use crate::layout::{self, NONE, Tree};
 use crate::pack::Png;
+use crate::pdf;
 use crate::page::{Doc, Page};
 use crate::paint::{Brush, Filter, Painter, Ready, px};
 use crate::css::{Color, Len};
@@ -46,8 +47,9 @@ pub struct Shot {
 
 impl Scene<'_> {
     /// `get` brings the files a page needs (fonts first, then pictures), in the order asked.
-    pub fn new<'a>(doc: &'a Doc, sheet: &'a Sheet, get: &mut dyn FnMut(&[Rc<str>], &[Rc<str>]) -> Vec<Option<Vec<u8>>>) -> Scene<'a> {
+    pub fn new<'a>(doc: &'a Doc, sheet: &'a Sheet, plain: bool, get: &mut dyn FnMut(&[Rc<str>], &[Rc<str>]) -> Vec<Option<Vec<u8>>>) -> Scene<'a> {
         let mut tree = layout::build(doc, sheet);
+        tree.fonts.plain = plain;
         let (fonts, pics) = (tree.letters_from(), tree.pictures());
         let mut album = Album::default();
         let mut files = get(&fonts, &pics).into_iter();
@@ -85,13 +87,22 @@ impl Scene<'_> {
             if more > 0.0 && s.position == K::Fixed && self.tree.holder(b) == NONE {
                 let low = s.inset[0] == Len::Auto && s.inset[2] != Len::Auto;
                 let q = &mut self.tree.all[b];
-                if q.w >= VIEW_W - 1.0 && q.h >= VIEW_H - 1.0 {
+                if q.w >= view_w() - 1.0 && q.h >= VIEW_H - 1.0 {
                     q.h += more;
                 } else if low {
                     q.y += more;
                 }
             }
         }
+    }
+
+    /// The page on paper, and on how many sheets. Only what can be seen is in it.
+    pub fn pdf(&mut self, page: &Page, url: &str, when: &str, link: &dyn Fn(&str) -> Option<String>) -> (Vec<u8>, usize) {
+        self.settle();
+        self.blind(page);
+        let mut p = Painter::new(&mut self.tree, self.doc, self.sheet, &self.album, pdf::FINE);
+        p.page();
+        p.pdf(&page.title, url, when, link)
     }
 
     pub fn png(&mut self, page: &Page, v: &View) -> Shot {
@@ -109,7 +120,7 @@ impl Scene<'_> {
             film = p.list.items.len();
             p.list.end(vec![Filter::Shine(2.0)], false, (0, 0));
             let aimed = p.aimed(&page.removed);
-            low = p.xray(&page.removed, &aimed, told, v.bare * VIEW_W);
+            low = p.xray(&page.removed, &aimed, told, v.bare * view_w());
             p.head(url, when, &page.removed, aimed.len());
         } else {
             p.page();
@@ -122,7 +133,7 @@ impl Scene<'_> {
             }
         }
         let (list, white) = (p.list, px(p.paper));
-        let (w, all) = ((VIEW_W * k) as usize, ((self.tree.height.max(low)) * k + head).ceil().max(1.0));
+        let (w, all) = ((view_w() * k) as usize, ((self.tree.height.max(low)) * k + head).ceil().max(1.0));
         let (mut from, mut h, mut share) = (0, all.min(TALL as f32), all.min(TALL as f32) / all);
         if let Some(n) = v.part {
             share = (all / PART).ceil();
@@ -145,7 +156,8 @@ impl Scene<'_> {
                         *p = old[i / w * edge + x];
                     }
                     let d = (x as f32 - edge as f32).abs() / k;
-                    let light = if d < 1.0 { 255.0 } else { 190.0 * (-d / 7.0).exp() + 70.0 * (-d / 40.0).exp() };
+                    let fades = |v: f32| (1.0 - v).max(0.0).powi(3);
+                    let light = if d < 1.0 { 255.0 } else { 180.0 * fades(d / 24.0) + 80.0 * fades(d / 120.0) };
                     for (c, by) in p.iter_mut().zip([0.62, 0.85, 1.0]) {
                         *c = if x < edge { *c as f32 + (255.0 - *c as f32) * light * by / 255.0 } else { (*c as f32 + light * by).min(255.0) } as u8;
                     }

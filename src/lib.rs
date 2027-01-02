@@ -9,6 +9,7 @@ pub mod pack;
 pub mod page;
 pub mod paint;
 pub mod parse;
+pub mod pdf;
 pub mod raster;
 pub mod shot;
 mod squeeze;
