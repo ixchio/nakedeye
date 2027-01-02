@@ -2,12 +2,12 @@
 // the resulting HTML back to the normal shield. Scripts get no files, no network except
 // through nakedeye's own HTTP (same cookies, same Tor circuit), and a hard time budget.
 use crate::browser::{Got, debug};
-use crate::net::{Files as Downloads, Gate};
+use crate::net::{Files as Downloads, Gate, Load};
 use crate::nodes;
 use nakedeye::goods;
 use nakedeye::json::{Json, Quoted};
 use nakedeye::page::{Doc, Node, SHADOW};
-use nakedeye::weburl::Url;
+use nakedeye::weburl::{Url, clean_hash};
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declared, Module};
@@ -15,13 +15,17 @@ use rquickjs::{Array, Atom, Coerced, Context, Ctx, FromJs, Function, Object, Run
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Fetches a URL for a script: (method, url, body, headers and credentials mode as JSON)
 pub type Fetch = Arc<dyn Fn(&str, &str, Option<String>, &str) -> Result<Got, String> + Send + Sync>;
 /// The page's files, downloading in the background
-pub type FileBox = Rc<RefCell<Downloads>>;
+type FileBox = Rc<RefCell<Downloads>>;
+
+/// The number of a page's first node; the others follow in the order they came in.
+pub const NODE: u32 = 1000;
 
 // what one page (or one click on it) may download
 const MAX_FILES: usize = 1000;
@@ -64,6 +68,7 @@ struct Web {
     /// seconds without any answer after which the page is read as it is
     patience: u64,
     deadline: Rc<Cell<Instant>>,
+    desk: Arc<Desk>,
     started: Cell<Instant>,
     files: Cell<usize>,
     bytes: Cell<usize>,
@@ -81,7 +86,7 @@ impl Web {
     }
 
     fn spent(&self) -> bool {
-        self.files.get() >= MAX_FILES || self.bytes.get() >= MAX_BYTES || self.started.get().elapsed() >= MAX_TIME
+        self.desk.left() || self.files.get() >= MAX_FILES || self.bytes.get() >= MAX_BYTES || self.started.get().elapsed() >= MAX_TIME
     }
 
     /// Starts downloading what is not here yet. Nothing waits for it until it is taken.
@@ -238,6 +243,98 @@ pub enum Nav {
     Submit { url: String, method: String, pairs: Vec<(String, String)> },
 }
 
+/// What a page is asked to do once its scripts have run.
+pub enum Act {
+    Click(u32),
+    Set(u32, String, bool),
+    Submit(u32, Option<u32>),
+}
+
+/// Where a page's scripts, in a thread of their own, and whoever reads the page leave things for each other.
+#[derive(Default)]
+pub struct Desk {
+    /// what to do next, and what came of the last thing (None in it: the page was not up to it)
+    on: Mutex<(Option<Act>, Option<Option<Outcome>>)>,
+    bell: Condvar,
+    /// nobody reads this page any more
+    left: AtomicBool,
+}
+
+impl Desk {
+    fn left(&self) -> bool {
+        self.left.load(Relaxed)
+    }
+
+    fn tell(&self, out: Option<Outcome>) {
+        self.on.lock().unwrap().1 = Some(out);
+        self.bell.notify_all();
+    }
+
+    fn next(&self) -> Option<Act> {
+        let mut on = self.on.lock().unwrap();
+        while on.0.is_none() && !self.left() {
+            on = self.bell.wait(on).unwrap();
+        }
+        on.0.take()
+    }
+}
+
+/// A page's scripts at work. They can go on while the page is being read.
+pub struct Live(Arc<Desk>);
+
+impl Live {
+    pub fn start(html: String, url: String, ua: &'static str, fetch: Fetch, load: Load, gate: Arc<Gate>, cookie: Box<dyn Fn(Option<String>) -> String + Send>, patience: u64) -> Live {
+        let desk = Arc::new(Desk::default());
+        let d = desk.clone();
+        let work = move || {
+            let mut files = Downloads::new(load);
+            files.gate = gate;
+            let doc = nakedeye::parse::parse(&html);
+            let Some((page, out)) = Session::start(&doc, &url, ua, fetch, Rc::new(RefCell::new(files)), cookie, patience, d.clone()) else { return d.tell(None) };
+            d.tell(Some(out));
+            while let Some(act) = d.next() {
+                d.tell(match act {
+                    Act::Click(id) => page.click(id),
+                    Act::Set(id, v, check) => page.set(id, &v, check),
+                    Act::Submit(form, by) => page.submit(form, by),
+                });
+            }
+        };
+        // (scripts nest deep: a page of elements in elements takes more than the usual 2 MB)
+        if std::thread::Builder::new().stack_size(8 << 20).spawn(work).is_err() {
+            desk.tell(None);
+        }
+        Live(desk)
+    }
+
+    /// What came of the scripts, or of the last thing they were asked. None: they are still at it.
+    pub fn result(&self, until: Option<Instant>) -> Option<Option<Outcome>> {
+        let mut on = self.0.on.lock().unwrap();
+        while on.1.is_none() {
+            let left = until.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return None;
+            }
+            on = self.0.bell.wait_timeout(on, left).unwrap().0;
+        }
+        on.1.take()
+    }
+
+    pub fn act(&self, act: Act) -> Option<Outcome> {
+        self.0.on.lock().unwrap().0 = Some(act);
+        self.0.bell.notify_all();
+        self.result(None)?
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _on = self.0.on.lock();
+        self.0.left.store(true, Relaxed);
+        self.0.bell.notify_all();
+    }
+}
+
 pub fn has_scripts(doc: &Doc) -> bool {
     doc.nodes.iter().any(|n| {
         n.tag == "script" && {
@@ -251,12 +348,12 @@ pub fn has_scripts(doc: &Doc) -> bool {
 /// (Nothing for what is no address.)
 fn parts(u: &str) -> String {
     let (base, hash) = u.split_at(u.find('#').unwrap_or(u.len()));
-    let hash = if hash == "#" { "" } else { hash };
+    let hash = if hash == "#" { String::new() } else { clean_hash(hash) };
     let Some(p) = Url::parse(base) else {
         // about:blank, data:, mailto: and the like
         return match base.split_once(':') {
             Some((s, rest)) if s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && !matches!(s, "http" | "https" | "ws" | "wss" | "ftp") => {
-                [s, ":\n\n\n", &rest.replace('\n', ""), "\n\n", hash, "\nnull"].concat()
+                [s, ":\n\n\n", &rest.replace('\n', ""), "\n\n", &hash, "\nnull"].concat()
             }
             _ => String::new(),
         };
@@ -266,7 +363,7 @@ fn parts(u: &str) -> String {
         _ => (&p.host[..], ""),
     };
     let query = p.query.as_deref().unwrap_or("");
-    [&p.scheme[..], ":\n", host, "\n", port, "\n", &p.path, "\n", if query.is_empty() { "" } else { "?" }, query, "\n", hash, "\n", &p.scheme, "://", &p.host].concat()
+    [&p.scheme[..], ":\n", host, "\n", port, "\n", &p.path, "\n", if query.is_empty() { "" } else { "?" }, query, "\n", &hash, "\n", &p.scheme, "://", &p.host].concat()
 }
 
 pub fn join(base: &str, rel: &str) -> String {
@@ -673,7 +770,7 @@ impl Session {
 
     /// Loads a page: builds the page model, runs its scripts in order, fires load events and
     /// lets timers play out for a few seconds of page time.
-    pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, store: FileBox, cookie: Rc<dyn Fn(Option<String>) -> String>, patience: u64) -> Option<(Session, Outcome)> {
+    pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, store: FileBox, cookie: Box<dyn Fn(Option<String>) -> String>, patience: u64, desk: Arc<Desk>) -> Option<(Session, Outcome)> {
         let begun = Instant::now();
         let rt = Runtime::new().ok()?;
         let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(4)));
@@ -692,6 +789,7 @@ impl Session {
             door: mpsc::channel(),
             patience,
             deadline: deadline.clone(),
+            desk: desk.clone(),
             started: Cell::new(Instant::now()),
             files: Cell::new(0),
             bytes: Cell::new(0),
@@ -702,7 +800,7 @@ impl Session {
         rt.set_loader(Points(web.clone()), Files(web.clone()));
         rt.set_max_stack_size(1 << 20);
         let d2 = deadline.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > d2.get())));
+        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > d2.get() || desk.left())));
         if debug() {
             rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, _p, reason, handled| {
                 if !handled {
@@ -748,13 +846,12 @@ impl Session {
             g.set("__forget", Function::new(ctx.clone(), move |id: u32| {
                 w.open.borrow_mut().remove(&id);
             })?)?;
-            let ck = cookie.clone();
-            g.set("__cookie", Function::new(ctx.clone(), move |v: Option<Txt>| ck(v.map(|v| v.0)))?)?;
+            g.set("__cookie", Function::new(ctx.clone(), move |v: Option<Txt>| cookie(v.map(|v| v.0)))?)?;
             nodes::install(&ctx);
             ctx.eval_with_options::<(), _>(goods::text(goods::DOM), opts(true))?;
             let top = Array::new(ctx.clone())?;
             // (the page model made a few nodes of its own before)
-            let ids = nodes::grow(&ctx, doc, false, false, &g.get("__kit")?, 1000, &top);
+            let ids = nodes::grow(&ctx, doc, false, false, &g.get("__kit")?, NODE as i32, &top);
             g.get::<_, Function>("__load")?.call::<_, ()>((top, ids))?;
             Ok(())
         });
@@ -908,14 +1005,14 @@ mod tests {
         });
         let store = Rc::new(RefCell::new(Downloads::new(Arc::new(files))));
         let jar = Rc::new(RefCell::new(String::new()));
-        let cookie: Rc<dyn Fn(Option<String>) -> String> = Rc::new(move |v: Option<String>| match v {
+        let cookie = Box::new(move |v: Option<String>| match v {
             Some(v) => {
                 *jar.borrow_mut() = v;
                 String::new()
             }
             None => jar.borrow().clone(),
         });
-        Session::start(&doc, "http://shop.test/p", "test", fetch, store, cookie, 3).expect("js starts")
+        Session::start(&doc, "http://shop.test/p", "test", fetch, store, cookie, 3, Default::default()).expect("js starts")
     }
 
     #[test]
@@ -950,7 +1047,7 @@ mod tests {
         </script>"#);
         for want in [
             "child=1", "not=4", "has=a||a", "or=2,3,b", "attr=333", "nth=1,2,4|2", "sib=23|4", "class=10truefalse", "never=null", "defined=1", "live=3i3i", "moved=p,section,i", "ring=HierarchyRequestErrortrue", "renamed=a", "bare=0", "list=ntrue", "fragment=0US",
-            "url=https://site.com:8080/x/p?a=1%202&b=x#h|site.com:8080|1 2|https://site.com:8080", "url2=https://site.com:8080/x/p?a=1%202&b=y%20z#new", "url3=https://site.com:8080/x/p?c=3#new3", "odd=me@x.orgmailto:me@x.orgfalsenull", "b64=aOlsbG8=|true|YWI=YWJjabc",
+            "url=https://site.com:8080/x/p?a=1%202&b=x#h|site.com:8080|1 2|https://site.com:8080", "url2=https://site.com:8080/x/p?a=1+2&b=y+z#new", "url3=https://site.com:8080/x/p?c=3#new3", "odd=me@x.orgmailto:me@x.orgfalsenull", "b64=aOlsbG8=|true|YWI=YWJjabc",
         ] {
             assert!(o.html().replace("&amp;", "&").contains(&format!("{want};")) || o.html().contains(&format!("{want}</title>")), "{want}: {}", o.html());
         }

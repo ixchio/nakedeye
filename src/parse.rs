@@ -456,7 +456,7 @@ pub fn finish(mut nodes: Vec<Node>) -> Doc {
         }
         nodes[n].children = kids;
     }
-    Doc { nodes, smuggled: vec![], scripted: false }
+    Doc { nodes, smuggled: vec![], scripted: false, live: false, known: vec![] }
 }
 
 /// A new node under `parent`.

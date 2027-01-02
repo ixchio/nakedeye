@@ -13,7 +13,7 @@
   var injected = [], byInjected = {}, registry = {}, defined = {}, upgrading = null, creating = null;
   var VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
   var UNSEEN = { script: 1, style: 1, link: 1, meta: 1, iframe: 1, img: 1, noscript: 1, template: 1 };
-  var RAW = /^(script|style|textarea|title|xmp|noscript)$/;
+  var RAW = /^(script|style|xmp|noscript|iframe|noembed|noframes)$/;
 
   function esc(s, attr) {
     s = String(s).replace(/&/g, "&amp;");
@@ -422,7 +422,12 @@
       }));
     }
     get innerHTML() { return (this.localName === "template" ? this.content : this).childNodes.map(ser).join(""); }
-    set innerHTML(h) { var into = this.localName === "template" ? this.content : this; clear(into); puts(into, build(h, within(this)), null); }
+    set innerHTML(h) {
+      var into = this.localName === "template" ? this.content : this;
+      if (RAW.test(this.localName)) { this.textContent = h; return; }
+      if (this.localName === "textarea" || this.localName === "title") h = String(h).replace(/</g, "&lt;");
+      clear(into); puts(into, build(h, within(this)), null);
+    }
     get outerHTML() { return ser(this); }
     set outerHTML(h) { var p = this.parentNode; if (!p) return; puts(p, build(h, within(p)), this); take(p, this); }
     get innerText() { return this.textContent; }
@@ -503,7 +508,7 @@ get type() {
   "protocol host hostname port pathname search hash origin".split(" ").forEach(function (k) {
     Object.defineProperty(Element.prototype, k, { configurable: true,
       get: function () { var h = raw(this, "href"); if (h === null) return k === "protocol" ? ":" : ""; var p = urlOf(__join(loc.href, h)); return p ? p[k] : ""; },
-      set: function (v) { Object.defineProperty(this, k, { value: v, writable: true, configurable: true, enumerable: true }); },
+      set: function (v) { var h = raw(this, "href"), p = h !== null && urlOf(__join(loc.href, h)); if (p) this.setAttribute("href", altered(p, k, v)); else hide(this, k, v); },
     });
   });
 
@@ -1477,9 +1482,6 @@ get type() {
     get href() { return loc.href; }, set href(v) { visit(__join(loc.href, String(v))); },
     assign: function (v) { visit(__join(loc.href, String(v))); }, replace: function (v) { visit(__join(loc.href, String(v))); },
     reload: function () {}, toString: function () { return loc.href; },
-    get protocol() { return parts().protocol; }, get host() { return parts().host; }, get hostname() { return parts().hostname; },
-    get port() { return parts().port; }, get pathname() { return parts().pathname; }, get search() { return parts().search; },
-    get hash() { return parts().hash; }, set hash(v) { visit(loc.href.split("#")[0] + "#" + String(v).replace(/^#/, "")); },
     get origin() { return parts().origin; },
   };
   // (what is stored sits on the thing itself, as pages also read localStorage.name)
@@ -1622,17 +1624,17 @@ get type() {
   }
   class URLSearchParams {
     constructor(s) {
-      this._p = [];
+      hide(this, "_p", []); hide(this, "_new", false);
       var self = this;
       if (s && typeof s === "object") { (s[Symbol.iterator] ? Array.from(s) : Object.keys(s).map(function (k) { return [k, s[k]]; })).forEach(function (p) { self._p.push([String(p[0]), String(p[1])]); }); return; }
       String(s || "").replace(/^\?/, "").split("&").forEach(function (kv) { if (!kv) return; var i = kv.indexOf("="), d = function (x) { try { return decodeURIComponent(x.replace(/\+/g, " ")); } catch (e) { return x; } }; self._p.push(i < 0 ? [d(kv), ""] : [d(kv.slice(0, i)), d(kv.slice(i + 1))]); });
     }
-    get(k) { var p = this._p.filter(function (x) { return x[0] === k; })[0]; return p ? p[1] : null; }
-    getAll(k) { return this._p.filter(function (x) { return x[0] === k; }).map(function (x) { return x[1]; }); }
-    has(k) { return this.get(k) !== null; }
+    get(k) { k = String(k); var p = this._p.find(function (x) { return x[0] === k; }); return p ? p[1] : null; }
+    getAll(k) { k = String(k); return this._p.filter(function (x) { return x[0] === k; }).map(function (x) { return x[1]; }); }
+    has(k, v) { var l = this.getAll(k); return v === undefined ? l.length > 0 : l.indexOf(String(v)) >= 0; }
     set(k, v) { k = String(k); v = String(v); for (var i = 0, p = this._p; i < p.length && p[i][0] !== k; i++); this._new = true; if (i === p.length) p.push([k, v]); else { p[i][1] = v; this._p = p.filter(function (x, j) { return j <= i || x[0] !== k; }); } }
     append(k, v) { this._new = true; this._p.push([String(k), String(v)]); }
-    delete(k) { this._new = true; this._p = this._p.filter(function (x) { return x[0] !== k; }); }
+    delete(k, v) { k = String(k); this._new = true; this._p = this._p.filter(function (x) { return x[0] !== k || v !== undefined && x[1] !== String(v); }); }
     forEach(f) { this._p.forEach(function (p) { f(p[1], p[0]); }); }
     sort() { this._new = true; this._p.sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; }); }
     get size() { return this._p.length; }
@@ -1640,10 +1642,12 @@ get type() {
     keys() { return this._p.map(function (p) { return p[0]; })[Symbol.iterator](); }
     values() { return this._p.map(function (p) { return p[1]; })[Symbol.iterator](); }
     [Symbol.iterator]() { return this.entries(); }
-    toString() { return this._p.map(function (p) { return encodeURIComponent(p[0]) + "=" + encodeURIComponent(p[1]); }).join("&"); }
+    toString() { return this._p.map(function (p) { return p.map(formed).join("="); }).join("&"); }
   }
+  // (a form's way of writing things into an address)
+  function formed(s) { return encodeURIComponent(s.toWellFormed()).replace(/%20|[!'()~]/g, function (c) { return c === "%20" ? "+" : "%" + c.charCodeAt(0).toString(16).toUpperCase(); }); }
   class FormData {
-    constructor(f) { this._p = f && f.elements ? formPairs(f, null) : []; }
+    constructor(f) { hide(this, "_p", f && f.elements ? formPairs(f, null) : []); }
     append(k, v) { this._p.push([k, String(v)]); }
     set(k, v) { this.delete(k); this.append(k, v); }
     get(k) { var p = this._p.filter(function (x) { return x[0] === k; })[0]; return p ? p[1] : null; }
@@ -1672,27 +1676,45 @@ get type() {
     if (m[2]) return __b64(m[3], 1);
     try { return decodeURIComponent(m[3]); } catch (e) { return m[3]; }
   }
+  // An address with one of its parts changed.
+  function altered(p, k, v) {
+    p = Object.assign({}, p); v = String(v);
+    if (k === "protocol") p[k] = v.split(":")[0] + ":";
+    else if (k === "pathname") p[k] = v.replace(/^\/?/, "/").replace(/[?#]/g, encodeURIComponent);
+    else if (k === "hash") p[k] = v && v.replace(/^#?/, "#");
+    else if (k === "search") p[k] = v && v.replace(/^\??/, "?").replace(/#/g, "%23");
+    else {
+      v = v.split(/[\/?#]/)[0].split(":");
+      if (k === "port") v = [p.hostname, v[0]]; else if (k === "hostname" || !v[1]) v[1] = p.port;
+      p.host = v[0] + (v[1] && ":" + v[1]);
+    }
+    return p.protocol + (p.origin === "null" ? "" : "//" + p.host) + p.pathname + p.search + p.hash;
+  }
   class URL {
     constructor(u, base) {
       var p = urlOf(base !== undefined ? __join(String(base), String(u)) : String(u));
       if (!p) throw new TypeError("Invalid URL: " + u);
-      this.username = this.password = "";
-      this.protocol = p.protocol; this.hostname = p.hostname; this.port = p.port; this.pathname = p.pathname; this.hash = p.hash; this._s = p.search; this._q = null;
-      if (p.origin === "null") this._o = true;
+      hide(this, "_u", p); hide(this, "_q", null);
     }
-    get host() { return this.port ? this.hostname + ":" + this.port : this.hostname; }
-    set host(v) { v = String(v).split(":"); this.hostname = v[0]; if (v[1]) this.port = v[1]; }
-    get origin() { return this._o ? "null" : this.protocol + "//" + this.host; }
-    get searchParams() { return this._q || (this._q = new URLSearchParams(this._s)); }
-    get search() { var q = this._q; if (q && q._new) { q = q.toString(); return q && "?" + q; } return this._s; }
-    set search(v) { v = String(v).replace(/^\?/, ""); this._s = v && "?" + v; if (this._q) { this._q._p = new URLSearchParams(v)._p; this._q._new = false; } }
-    get href() { return this.protocol + (this._o ? "" : "//" + this.host) + this.pathname + this.search + (this.hash && this.hash.replace(/^#?/, "#")); }
-    set href(v) { Object.assign(this, new URL(v)); }
+    get origin() { return this._u.origin; }
+    get searchParams() { return this._q || (this._q = new URLSearchParams(this._u.search)); }
+    get href() { return altered(this._u, "search", this.search); }
+    set href(v) { this._u = new URL(v)._u; if (this._q) { this._q._p = new URLSearchParams(this._u.search)._p; this._q._new = false; } }
+    get username() { return ""; } set username(v) {} get password() { return ""; } set password(v) {}
     toString() { return this.href; } toJSON() { return this.href; }
     static canParse(u, base) { try { return !!new URL(u, base); } catch (e) { return false; } }
     static parse(u, base) { try { return new URL(u, base); } catch (e) { return null; } }
     static createObjectURL(b) { var u = "blob:nakedeye/" + ++blobCount; blobs[u] = b && b._t || ""; return u; } static revokeObjectURL() {}
   }
+  Object.getOwnPropertyNames(URL.prototype).slice(1).forEach(function (k) { Object.defineProperty(URL.prototype, k, { enumerable: true }); });
+  "protocol host hostname port pathname search hash".split(" ").forEach(function (k) {
+    Object.defineProperty(URL.prototype, k, { configurable: true, enumerable: true,
+      get: function () { var q = this._q; if (k !== "search" || !q || !q._new) return this._u[k]; q = q.toString(); return q && "?" + q; },
+      set: function (v) { var u = altered(this._u, k, v); if (urlOf(u)) this.href = k === "search" ? u : altered(urlOf(u), "search", this.search); },
+    });
+    Object.defineProperty(location, k, { enumerable: true, get: function () { return parts()[k]; },
+      set: function (v) { visit(k === "hash" ? loc.href.split("#")[0] + "#" + String(v).replace(/^#/, "") : altered(parts(), k, v)); } });
+  });
   // everything counts as in sight: an observer hears so once of each element, of several at a time
   function observer(entry) {
     function Observer(cb) { this._cb = cb; this._of = []; this._new = []; }

@@ -140,7 +140,7 @@ static const uint8_t *js_skip(JSParseState *s, const uint8_t *p, int *pbits, Nam
                 int d = *p++;
                 if (d == c)
                     break;
-                if (d == '\\') {
+                if (d == '\\' && p < s->buf_end) {
                     if (*p++ == '\r' && *p == '\n')
                         p++;
                 } else if (d == '$' && c == '`' && *p == '{') {
@@ -150,7 +150,7 @@ static const uint8_t *js_skip(JSParseState *s, const uint8_t *p, int *pbits, Nam
                         goto fail;
                     open[level++] = p - 2;
                     break;
-                } else if (d == '\n' ? c != '`' : !d && p > s->buf_end) {
+                } else if (d == '\n' ? c != '`' : p > s->buf_end) {
                     goto fail;
                 }
             }
@@ -381,10 +381,12 @@ static JSValue js_read_now(JSContext *ctx, JSFunctionBytecode *b)
     s->allow_html_comments = !b->in_module;
     s->buf_ptr = (const uint8_t *)b->source;
     s->eol = s->buf_ptr - b->col_num;
+    s->line_start = s->eol + 1;
     for (i = b->asleep; --i > 0; )
         if (*s->buf_ptr++ == '\n') {
             s->line_num++;
             s->eol = s->buf_ptr - 1;
+            s->line_start = s->buf_ptr;
         }
     s->mark = s->buf_ptr;
     fd = js_new_function_def(ctx, NULL, true, false, filename, b->line_num, b->col_num);

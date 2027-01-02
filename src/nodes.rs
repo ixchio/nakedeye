@@ -23,6 +23,7 @@ struct Maker<'a> {
     names: [JSAtom; NAMES.len()],
     kit: [JSValue; 11],
     id: i32,
+    base: i32,
     piece: bool,
     doc: &'a Doc,
     classes: HashMap<&'a str, i32>,
@@ -53,17 +54,25 @@ impl<'a> Maker<'a> {
     fn call(&self, which: usize, args: &mut [JSValue]) -> JSValue {
         unsafe { JS_Call(self.c, self.kit[which], JS_UNDEFINED, args.len() as c_int, args.as_mut_ptr()) }
     }
-    fn node(&mut self, kind: i32, like: JSValue, parent: JSValue, place: usize) -> JSValue {
+    /// i: which node of the document it is, if any. A page's nodes are numbered by that, so that what was
+    /// read before its scripts ran is found again after.
+    fn node(&mut self, i: Option<usize>, kind: i32, like: JSValue, parent: JSValue, place: usize) -> JSValue {
         let o = unsafe { JS_NewObjectProto(self.c, like) };
-        self.id += 1;
+        let id = match i {
+            Some(i) if !self.piece => self.base + i as i32,
+            _ => {
+                self.id += 1;
+                self.id
+            }
+        };
         self.put(o, 1, Self::int(kind));
         self.put(o, 6, unsafe { JS_DupValue(self.c, parent) });
-        self.put(o, 7, Self::int(self.id));
+        self.put(o, 7, Self::int(id));
         self.put(o, 8, Self::int(place as i32));
         o
     }
-    fn letters(&mut self, kind: i32, s: &str, parent: JSValue, place: usize) -> JSValue {
-        let o = self.node(kind, self.kit[if kind == 3 { 1 } else { 2 }], parent, place);
+    fn letters(&mut self, i: Option<usize>, kind: i32, s: &str, parent: JSValue, place: usize) -> JSValue {
+        let o = self.node(i, kind, self.kit[if kind == 3 { 1 } else { 2 }], parent, place);
         self.put(o, 0, unsafe { JS_DupValue(self.c, self.kit[5]) });
         self.put(o, 9, self.text(s));
         o
@@ -76,19 +85,19 @@ impl<'a> Maker<'a> {
         let doc = self.doc;
         let n = &doc.nodes[i];
         if n.tag.is_empty() || n.tag == "#comment" {
-            return self.letters(if n.tag.is_empty() { 3 } else { 8 }, &n.text, parent, place);
+            return self.letters(Some(i), if n.tag.is_empty() { 3 } else { 8 }, &n.text, parent, place);
         }
         let template = n.tag == "template";
         let shadow = self.shadow(i);
         let drawn = drawn || n.tag == "svg";
         let e = if shadow {
-            self.node(11, self.kit[3], parent, place)
+            self.node(Some(i), 11, self.kit[3], parent, place)
         } else {
             let (like, tags) = if drawn { (9, 10) } else { (0, 4) };
             let a = atom(self.c, &n.tag);
             let p = V(self.c, unsafe { JS_GetProperty(self.c, self.kit[tags], a) });
             unsafe { JS_FreeAtom(self.c, a) };
-            self.node(1, if p.some() { p.1 } else { self.kit[like] }, parent, place)
+            self.node(Some(i), 1, if p.some() { p.1 } else { self.kit[like] }, parent, place)
         };
         self.put(e, 2, self.name(&n.tag));
         let pairs: Vec<JSValue> = n.attrs.iter().map(|(k, v)| self.list(&[self.name(k), self.text(v)])).collect();
@@ -116,12 +125,12 @@ impl<'a> Maker<'a> {
             self.put(e, 11, JS_TRUE);
         }
         // what is in a template lives in .content, outside the page, as in a browser
-        let host = if template && !shadow { self.node(11, self.kit[3], JS_NULL, 0) } else { e };
+        let host = if template && !shadow { self.node(None, 11, self.kit[3], JS_NULL, 0) } else { e };
         let mut kids = Vec::new();
         if depth < 400 {
             // raw text elements keep their text as one child
             if matches!(n.tag.as_str(), "script" | "style" | "textarea" | "title") && !n.text.is_empty() && n.children.is_empty() {
-                kids.push(self.letters(3, &n.text, host, 0));
+                kids.push(self.letters(None, 3, &n.text, host, 0));
             }
             for &k in &n.children {
                 let v = self.make(k, host, kids.len(), depth + 1, drawn && n.tag != "foreignobject");
@@ -152,7 +161,7 @@ pub fn grow(ctx: &Ctx, doc: &Doc, piece: bool, drawn: bool, kit: &Array, ids: i3
     let c = ctx.as_raw().as_ptr();
     let kit: [V; 11] = std::array::from_fn(|i| V(c, unsafe { JS_GetPropertyUint32(c, kit.as_raw(), i as u32) }));
     let names = NAMES.map(|n| atom(c, n));
-    let mut m = Maker { c, names, kit: std::array::from_fn(|i| kit[i].1), id: ids, piece, doc, classes: HashMap::new() };
+    let mut m = Maker { c, names, kit: std::array::from_fn(|i| kit[i].1), id: ids + if piece { 0 } else { doc.nodes.len() as i32 }, base: ids, piece, doc, classes: HashMap::new() };
     let mut n = 0;
     for &i in doc.nodes.first().map_or(&[][..], |root| &root.children) {
         if piece || !doc.nodes[i].tag.is_empty() || !doc.nodes[i].text.trim().is_empty() {
