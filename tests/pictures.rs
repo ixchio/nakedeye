@@ -48,3 +48,16 @@ fn what_follows_all_still_counts() {
     assert!(red(&plain) > 2000);
     assert_eq!(red(&plain), red(&unset));
 }
+
+#[test]
+fn the_line_of_a_note_crosses_no_words() {
+    let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'/%3E";
+    for top in 0..12 {
+        let rows = format!("<p style='margin:0 0 12px;font:20px/20px sans-serif'>{}</p>", "mmm ".repeat(80)).repeat(6);
+        let b = picture(&format!("<body style='margin:0'><img src=\"{svg}\" alt='{NOTE}' style='float:left'><div style='margin-left:220px;padding-top:{top}px'>{rows}</div>"), true);
+        // (the line is where the margin is not white, and has one color from the picture to the margin)
+        let at = |x: usize, y: usize| b.px[y * b.w + x];
+        let y = (144..b.h).find(|y| at(2580, *y)[1] < 250).unwrap();
+        assert!((430..2560).all(|x| at(x, y) == at(2580, y)), "{top}");
+    }
+}

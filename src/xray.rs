@@ -313,12 +313,13 @@ impl Painter<'_> {
                 }
             }
         }
-        // what each note is about: a place on the page, how it is hidden, and (if it can't be read there) its text
-        let mut notes: Vec<(At, String, &str)> = vec![];
+        // what each note is about: a place on the page and how far up and down its line may move, how it
+        // is hidden, and (if it can't be read there) its text
+        let mut notes: Vec<(At, At, String, &str)> = vec![];
         let plain = self.aimed(&of);
         for (r, letters) in &plain {
             letters.iter().for_each(|p| self.trace(p, TRAP, true));
-            notes.push(((r[0] + r[2] + 10.0, r[1] + 12.0), "In plain sight".into(), ""));
+            notes.push(((r[0] + r[2] + 10.0, r[1] + 12.0), (0.0, r[3] - 20.0), "In plain sight".into(), ""));
         }
         for (r, (spot, letters)) in removed.iter().zip(&found) {
             let bad = r.suspicious.is_some();
@@ -331,22 +332,47 @@ impl Painter<'_> {
                 c.make_ascii_uppercase();
             }
             if spot[2] > 0.0 {
-                notes.push(((spot[0] + spot[2] + 10.0, spot[1] + 10.0), how, ""));
+                notes.push(((spot[0] + spot[2] + 10.0, spot[1] + 10.0), (0.0, spot[3] - 16.0), how, ""));
                 continue;
             }
             // (what is about a picture or a field points to its side)
-            let mut from = self.place(r.at, &first);
-            if let Some(&b) = first.get(r.at).filter(|b| **b != NONE && !r.whole) {
-                from = self.shows(b).map_or(from, |s| (s[0] + s[2], s[1] + (s[3] / 2.0).min(200.0)));
+            let (mut from, mut room) = (self.place(r.at, &first), (14.0, 14.0));
+            if let Some(s) = first.get(r.at).filter(|b| **b != NONE && !r.whole).and_then(|b| self.shows(*b)) {
+                let half = (s[3] / 2.0).min(200.0);
+                (from, room) = ((s[0] + s[2], s[1] + half), (half - 8.0, half - 8.0));
             }
-            notes.push((from, how, &r.text));
+            notes.push((from, room, how, &r.text));
         }
         let hidden = removed.iter().filter(|r| r.suspicious.is_some()).count();
         self.head(url, when, hidden, plain.len(), removed.len() - hidden, if notes.is_empty() { 0.0 } else { SIDE });
         notes.iter_mut().for_each(|n| n.0 = (n.0.0.clamp(6.0, view_w()), n.0.1.clamp(8.0, self.tree.height.max(8.0))));
         notes.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
+        notes.truncate(NOTES);
+        // a line goes where it crosses the least of the page
+        let mut things = vec![];
+        if !notes.is_empty() {
+            things = self.texts();
+            things.extend(self.list.items.iter().filter(|i| matches!(i.op, Op::Shape { .. })).map(|i| self.flat(i.area)));
+        }
+        for (from, (up, down), ..) in &mut notes {
+            let (y, up, down) = (from.1, up.clamp(0.0, from.1), down.clamp(0.0, 200.0));
+            let all = [from.0 + 4.0, y - up - 4.0, view_w(), up + down + 8.0];
+            let near: Vec<&Rect> = things.iter().filter(|t| hit(t, &all)).collect();
+            let over = |y: f32| near.iter().filter(|t| t[1] < y + 4.0 && t[1] + t[3] > y - 4.0).count();
+            let (mut best, mut by) = (over(y), 2.0);
+            while best > 0 && by <= up.max(down) {
+                for (to, most) in [(y - by, up), (y + by, down)] {
+                    let n = over(to);
+                    if by <= most && n < best {
+                        (best, from.1) = (n, to);
+                    }
+                }
+                by += 2.0;
+            }
+        }
+        notes.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
         let (x, mut low) = (view_w() + 28.0, 0.0f32);
-        for (from, how, text) in notes.iter().take(NOTES) {
+        for (from, _, how, text) in &notes {
             // from its place to the side of the page, then down to where there is room for it
             let y = from.1.max(low);
             self.list.flat(round([from.0 - 3.5, from.1 - 3.5, 7.0, 7.0], 3.5), ink(TRAP, 1.0), HERE);

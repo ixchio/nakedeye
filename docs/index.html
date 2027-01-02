@@ -22,17 +22,18 @@ body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.5 Inter,syst
 a{color:inherit;text-decoration-color:var(--pale);text-underline-offset:.2em}
 a:hover{text-decoration-color:currentColor}
 :focus-visible{outline:2px solid var(--red);outline-offset:4px;border-radius:4px}
-header{display:flex;justify-content:space-between;align-items:center;padding-block:20px}
+header{display:flex;justify-content:space-between;align-items:center;padding-block:clamp(8px,2.1vh,20px)}
 header b{font-weight:600;font-size:19px;letter-spacing:-.035em}
 header a{display:inline-block;padding:10px 0;text-decoration:none;color:var(--dim)}
 header a:hover{color:var(--ink)}
 h1,h2,.num b{font-weight:600;letter-spacing:-.045em;line-height:1.02;margin:0;text-wrap:balance}
-h1{font-size:clamp(43px,5.75vw,80px);padding-top:clamp(32px,4.6vw,60px)}
-.sub{font-size:clamp(19px,2.1vw,24px);line-height:1.4;letter-spacing:-.018em;color:var(--dim);max-width:31em;margin:clamp(16px,1.9vw,24px) 0 0;text-wrap:pretty}
+/* sizes also follow the height of the window, so that the red sentence is on the first screen of a small laptop */
+h1{font-size:clamp(43px,min(5.75vw,9.8vh),80px);padding-top:clamp(20px,min(4.6vw,5vh),60px)}
+.sub{font-size:clamp(19px,min(2.1vw,3.2vh),24px);line-height:1.4;letter-spacing:-.018em;color:var(--dim);max-width:31em;margin:clamp(14px,min(1.9vw,2.3vh),24px) 0 0;text-wrap:pretty}
 
 /* the three views are the captions themselves */
-.views{display:flex;flex-wrap:wrap;gap:0 clamp(20px,3vw,40px);margin:clamp(44px,5.2vw,68px) 0 clamp(12px,1.6vw,20px)}
-.views button{all:unset;cursor:pointer;font:500 clamp(24px,2.5vw,29px)/1.2 Inter,system-ui,sans-serif;letter-spacing:-.03em;color:var(--pale);padding:8px 0;transition:color .35s}
+.views{display:flex;flex-wrap:wrap;gap:0 clamp(20px,3vw,40px);margin:clamp(24px,min(5.2vw,5.8vh),68px) 0 clamp(8px,min(1.6vw,1.9vh),20px)}
+.views button{all:unset;cursor:pointer;font:500 clamp(23px,min(2.5vw,3.9vh),29px)/1.2 Inter,system-ui,sans-serif;letter-spacing:-.03em;color:var(--pale);padding:8px 0;transition:color .35s}
 .views button:hover{color:var(--dim)}
 .views button[aria-selected=true]{color:var(--ink)}
 .views button:focus-visible{outline:2px solid var(--red);outline-offset:4px;border-radius:4px}
@@ -91,7 +92,7 @@ footer a:hover{color:var(--ink)}
 <main>
 <div class="in">
   <h1>Your AI reads what you can’t see.</h1>
-  <p class="sub">Websites can hide orders for AI in text that no person ever sees. nakedeye is a 2 MB browser for AI agents that leaves them out.</p>
+  <p class="sub">Websites can hide orders for AI in text that no person ever sees. nakedeye is a 2&nbsp;MB browser for AI agents that leaves them out.</p>
 
   <div class="views" role="tablist" aria-label="Three views of the same page">
     <button role="tab" id="t0" aria-controls="sheet" aria-selected="true">What you see.</button>
