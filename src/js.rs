@@ -3,6 +3,7 @@
 // through nakedeye's own HTTP (same cookies, same Tor circuit), and a hard time budget.
 use crate::browser::{Got, debug};
 use crate::net::{Files as Downloads, Gate};
+use nakedeye::goods;
 use nakedeye::json::{Json, Quoted};
 use nakedeye::page::{Doc, Node};
 use nakedeye::weburl::Url;
@@ -16,11 +17,6 @@ use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const DOM_JS_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dom.js.z"));
-
-fn dom_js() -> Vec<u8> {
-    miniz_oxide::inflate::decompress_to_vec_zlib(DOM_JS_Z).unwrap_or_default()
-}
 /// Fetches a URL for a script: (method, url, body, headers and credentials mode as JSON)
 pub type Fetch = Arc<dyn Fn(&str, &str, Option<String>, &str) -> Result<Got, String> + Send + Sync>;
 /// The page's files, downloading in the background
@@ -217,7 +213,7 @@ fn import_maps(doc: &Doc, page: &str) -> Vec<(String, Vec<(String, String)>)> {
 }
 
 fn tracker(url: &str) -> bool {
-    SKIP.iter().any(|t| url.contains(t))
+    goods::text(goods::TRACKERS).split('^').any(|t| url.contains(t))
 }
 
 pub struct Session {
@@ -240,16 +236,6 @@ pub enum Nav {
     Get(String),
     Submit { url: String, method: String, pairs: Vec<(String, String)> },
 }
-
-// Trackers and ad networks: skipped, they never draw page content.
-const SKIP: &[&str] = &[
-    "googletagmanager.", "google-analytics.", "doubleclick.", "googlesyndication.", "facebook.net", "connect.facebook", "hotjar.",
-    "segment.com", "segment.io", "clarity.ms", "scorecardresearch.", "quantserve.", "adsystem.", "adservice.", "criteo.", "taboola.",
-    "outbrain.", "newrelic.", "nr-data.", "sentry.io", "browser.sentry-cdn", "intercom.", "hs-scripts.", "hs-analytics.", "mixpanel.",
-    "amplitude.com", "optimizely.", "cookielaw.org", "onetrust.", "cookiebot.", "recaptcha", "hcaptcha.", "turnstile", "plausible.io",
-    "matomo", "fullstory.", "heap.io", "heapanalytics.", "tiktok.com/i18n/pixel", "snap.licdn", "ads-twitter.", "bat.bing.",
-    "posthog.", "datadoghq", "media.net/",
-];
 
 pub fn has_scripts(doc: &Doc) -> bool {
     doc.nodes.iter().any(|n| {
@@ -811,7 +797,7 @@ impl Session {
             })?)?;
             let ck = cookie.clone();
             g.set("__cookie", Function::new(ctx.clone(), move |v: Option<Txt>| ck(v.map(|v| v.0)))?)?;
-            ctx.eval_with_options::<(), _>(dom_js(), opts(true))?;
+            ctx.eval_with_options::<(), _>(goods::text(goods::DOM), opts(true))?;
             let load: Function = g.get("__load")?;
             load.call::<_, ()>((doc_json(doc, false),))?;
             Ok(())

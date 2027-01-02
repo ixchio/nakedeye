@@ -286,7 +286,7 @@ fn context(mode: usize, a: u8, b: u8) -> usize {
             };
             let y = match b {
                 b'a'..=b'z' => 3,
-                b'0'..=b'9' | b'A'..=b'Z' | 192..=255 => 2,
+                b'0'..=b'9' | b'A'..=b'Z' | 224..=255 => 2,
                 33..=126 => 1,
                 _ => 0,
             };
@@ -328,7 +328,7 @@ fn word(len: usize, id: usize, words: &[u8], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-pub fn unpack(src: &[u8], most: usize, words: &[u8]) -> Option<Vec<u8>> {
+pub fn unpack(src: &[u8], most: usize, words: fn() -> &'static [u8]) -> Option<Vec<u8>> {
     let mut b = Bits { b: src, at: 0 };
     let window = if b.get(1) == 0 {
         16
@@ -430,7 +430,7 @@ pub fn unpack(src: &[u8], most: usize, words: &[u8]) -> Option<Vec<u8>> {
             }
             let reach = window.min(out.len());
             if dist > reach {
-                word(copy, dist - reach - 1, words, &mut out)?;
+                word(copy, dist - reach - 1, words(), &mut out)?;
                 continue;
             }
             if d != 0 {

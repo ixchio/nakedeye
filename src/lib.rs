@@ -1,6 +1,7 @@
 mod brotli;
 pub mod css;
 pub mod font;
+pub mod goods;
 pub mod guard;
 pub mod image;
 pub mod json;

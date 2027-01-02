@@ -1,5 +1,5 @@
 // CSS: reading style sheets and working out values. What applies to which element is in style.rs.
-use crate::weburl::Url;
+use crate::{goods::*, weburl::Url};
 use std::{collections::HashMap, rc::Rc, sync::OnceLock};
 
 /// How wide the window is, in pixels: a page that goes on paper gets a narrower one.
@@ -8,11 +8,6 @@ pub fn view_w() -> f32 {
     WIDE.load(std::sync::atomic::Ordering::Relaxed) as f32
 }
 pub const VIEW_H: f32 = 800.0;
-
-/// What reading a page looks at,
-const READ: &str = "display visibility opacity font-size font color background background-color background-image position left top right bottom text-indent clip clip-path width height max-height max-width overflow transform content-visibility margin-left margin-top -webkit-text-fill-color filter z-index line-height background-clip -webkit-background-clip animation animation-name animation-fill-mode";
-/// and what a picture of it needs on top.
-const DRAW: &str = "animation-iteration-count margin margin-right margin-bottom margin-inline margin-inline-start margin-inline-end margin-block margin-block-start margin-block-end padding padding-left padding-top padding-right padding-bottom padding-inline padding-inline-start padding-inline-end padding-block padding-block-start padding-block-end inset inset-inline inset-inline-start inset-inline-end inset-block inset-block-start inset-block-end border border-top border-right border-bottom border-left border-inline border-inline-start border-inline-end border-block border-block-start border-block-end border-width border-style border-color border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-inline-width border-block-width border-inline-start-width border-inline-end-width border-block-start-width border-block-end-width border-inline-color border-block-color border-inline-start-color border-inline-end-color border-block-start-color border-block-end-color border-inline-style border-block-style border-radius border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius border-start-start-radius border-start-end-radius border-end-end-radius border-end-start-radius border-collapse border-spacing min-width min-height inline-size block-size max-inline-size max-block-size min-inline-size min-block-size box-sizing float clear flex flex-direction flex-wrap flex-flow flex-grow flex-shrink flex-basis justify-content justify-items justify-self align-items align-self align-content place-items place-content place-self order gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid grid-template grid-template-columns grid-template-rows grid-template-areas grid-auto-flow grid-auto-rows grid-auto-columns grid-area grid-row grid-column grid-row-start grid-row-end grid-column-start grid-column-end font-family font-weight font-style letter-spacing word-spacing text-align text-transform text-decoration text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness text-underline-offset white-space white-space-collapse text-wrap text-wrap-mode word-break overflow-wrap word-wrap vertical-align list-style list-style-type list-style-position list-style-image overflow-x overflow-y object-fit object-position aspect-ratio box-shadow background-size background-position background-position-x background-position-y background-repeat background-origin content text-overflow -webkit-line-clamp line-clamp translate scale rotate transform-origin fill stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray vector-effect fill-rule clip-rule fill-opacity stroke-opacity stop-color stop-opacity text-anchor mask mask-image mask-size mask-position mask-repeat -webkit-mask -webkit-mask-image -webkit-mask-size -webkit-mask-position -webkit-mask-repeat columns column-count column-width all outline outline-color outline-style outline-width outline-offset table-layout text-shadow font-variation-settings font-stretch direction caption-side text-wrap-style appearance -webkit-appearance -moz-appearance font-variant-ligatures font-feature-settings tab-size -moz-tab-size counter-reset counter-set counter-increment";
 
 #[derive(Clone, Debug)]
 pub struct Decl {
@@ -120,7 +115,7 @@ pub struct Sheet {
 
 pub fn known(p: &str) -> Option<(&'static str, bool)> {
     static ALL: OnceLock<HashMap<&'static str, bool>> = OnceLock::new();
-    let all = ALL.get_or_init(|| READ.split(' ').map(|p| (p, true)).chain(DRAW.split(' ').map(|p| (p, false))).collect());
+    let all = ALL.get_or_init(|| text(READ).split(' ').map(|p| (p, true)).chain(text(DRAW).split(' ').map(|p| (p, false))).collect());
     all.get_key_value(p).map(|(k, v)| (*k, *v))
 }
 
@@ -1218,7 +1213,6 @@ impl Color {
     }
 }
 
-const NAMES: &str = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32";
 
 fn hsl(h: f32, s: f32, l: f32) -> [f32; 3] {
     let f = |n: f32| {
@@ -1286,7 +1280,7 @@ pub fn color(v: &str, now: Color) -> Option<Color> {
             "buttonface" => Some(Color::hex(0xefefef)),
             "graytext" | "buttonborder" => Some(Color::hex(0x767676)),
             "highlight" => Some(Color::hex(0x3367d1)),
-            n => NAMES.split(' ').zip(NAMES.split(' ').skip(1)).step_by(2).find(|(k, _)| *k == n).and_then(|(_, h)| u32::from_str_radix(h, 16).ok()).map(Color::hex),
+            n => text(COLORS).split(' ').zip(text(COLORS).split(' ').skip(1)).step_by(2).find(|(k, _)| *k == n).and_then(|(_, h)| u32::from_str_radix(h, 16).ok()).map(Color::hex),
         };
     };
     let inner = rest.strip_suffix(')').unwrap_or(rest);

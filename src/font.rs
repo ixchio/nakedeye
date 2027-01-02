@@ -125,7 +125,7 @@ impl Font {
     pub fn load(d: &[u8]) -> Option<Font> {
         let mut f = Font::new();
         match d.get(..4)? {
-            b"wOF2" => f.woff2(d)?,
+            b"wOF2" | b"wOF0" => f.woff2(d)?,
             b"wOFF" => {
                 let mut data = vec![];
                 for k in 0..u16_(d, 12) {
@@ -267,8 +267,8 @@ impl Font {
             list.push((tag, sum, sum + len, shaped));
             sum += len;
         }
-        let packed = d.get(at..at + u32_(d, 20))?;
-        let data = brotli::unpack(packed, 64 << 20, words())?;
+        // (our own fonts are unpacked already)
+        let data = if d[3] == b'2' { brotli::unpack(d.get(at..at + u32_(d, 20))?, 64 << 20, words)? } else { d.get(at..)?.to_vec() };
         for (tag, a, b, shaped) in list {
             if data.len() < b {
                 return None;

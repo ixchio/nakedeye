@@ -217,7 +217,7 @@ struct Build<'a> {
 pub fn build(doc: &Doc, sheet: &Sheet) -> Tree {
     let mut ua = Sheet::default();
     ua.full = true;
-    ua.add_css(include_str!("ua.css"));
+    ua.add_css(crate::goods::text(crate::goods::UA));
     let t = Tree { all: vec![], runs: vec![], fonts: Fonts::new(&sheet.faces), hidden: vec![], height: 0.0 };
     let mut b = Build { doc, sheet, ua, t, depth: 0, counts: vec![] };
     let mut root = Style { display: K::Block, ..Style::root() };

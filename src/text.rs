@@ -54,13 +54,8 @@ pub struct Fonts {
     spare: Vec<(u32, Option<usize>)>, // which offer has letters like these
 }
 
-const OWN: [(&str, f32, &[u8]); 5] = [
-    ("sans", 400.0, include_bytes!("fonts/sans.woff2")),
-    ("sans", 700.0, include_bytes!("fonts/sans-bold.woff2")),
-    ("serif", 400.0, include_bytes!("fonts/serif.woff2")),
-    ("serif", 700.0, include_bytes!("fonts/serif-bold.woff2")),
-    ("mono", 400.0, include_bytes!("fonts/mono.woff2")),
-];
+// the built-in fonts, in the order of goods::font
+const OWN: [(&str, f32); 5] = [("sans", 400.0), ("sans", 700.0), ("serif", 400.0), ("serif", 700.0), ("mono", 400.0)];
 
 /// The built-in font that stands for a name every computer knows.
 fn stand_in(name: &str) -> Option<&'static str> {
@@ -128,7 +123,7 @@ impl Fonts {
             }
         }
         f.own = f.offers.len();
-        for (name, w, _) in OWN {
+        for (name, w) in OWN {
             f.offers.push(Offer { family: name.into(), weight: (w, w), italic: false, range: vec![], url: "".into(), font: None });
         }
         f
@@ -224,7 +219,7 @@ impl Fonts {
 
     fn ready(&mut self, k: usize, s: &Style) -> Option<u16> {
         if k >= self.own && self.offers[k].font.is_none() {
-            self.offers[k].font = Font::load(OWN[k - self.own].2);
+            self.offers[k].font = Font::load(crate::goods::font(k - self.own));
         }
         let o = &self.offers[k];
         let font = o.font.as_ref()?;
