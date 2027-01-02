@@ -75,7 +75,7 @@ static void prof_dump(void) {
     fprintf(stderr, "prof: %d ms in the thread of scripts, of it %d in dom.js, %d without a function, %d in other threads\n", prof_all, prof_dom, prof_none, prof_other);
     for (t = 0; t < 3; t++) {
         qsort(prof_t[t], 8192, sizeof(ProfRow), prof_cmp);
-        for (i = 0; i < 40 && prof_t[t][i].n > 9; i++)
+        for (i = 0; i < (t == 2 ? 3000 : 40) && prof_t[t][i].n > (t == 2 ? 0 : 9); i++)
             fprintf(stderr, "prof%d: %d %s %s:%d %p\n", t, prof_t[t][i].n, prof_t[t][i].name[0] ? prof_t[t][i].name : "-", prof_t[t][i].file, prof_t[t][i].line, prof_t[t][i].key);
     }
 }

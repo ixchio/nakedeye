@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        share: [0, 1, 2]
+        share: [0, 1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -28,4 +28,4 @@ jobs:
           rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
           sed -i 's/^# its internal self-checks.*/python3 scripts\/prof_patch.py target\/tuned/' scripts/build-small.sh
           CARGO_PROFILE_RELEASE_STRIP=none scripts/build-small.sh x86_64-unknown-linux-musl || ls -la target/x86_64-unknown-linux-musl/release/nakedeye
-      - run: python3 scripts/bench_jsprof.py target/x86_64-unknown-linux-musl/release/nakedeye src/dom.js ${{ matrix.share }} 3
+      - run: python3 scripts/bench_hosts.py target/x86_64-unknown-linux-musl/release/nakedeye ${{ matrix.share }} 5
