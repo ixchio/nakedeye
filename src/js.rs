@@ -342,10 +342,6 @@ pub fn doc_json(doc: &Doc, piece: bool) -> String {
     out
 }
 
-fn wrap_document(doc: &Doc) -> bool {
-    doc.nodes.iter().any(|n| n.tag == "html")
-}
-
 fn parts_json(u: &str) -> String {
     let (base, hash) = match u.find('#') {
         Some(i) => (&u[..i], &u[i..]),
@@ -794,7 +790,7 @@ impl Session {
             g.set("__enc", Function::new(ctx.clone(), enc)?)?;
             g.set("__dec", Function::new(ctx.clone(), dec)?)?;
             g.set("__cut", Function::new(ctx.clone(), cut)?)?;
-            g.set("__parse", Function::new(ctx.clone(), |h: Txt, frag: Option<i32>| doc_json(&nakedeye::parse::parse(&h.0), frag == Some(1)))?)?;
+            g.set("__parse", Function::new(ctx.clone(), |h: Txt, piece: i32| doc_json(&if piece == 1 { nakedeye::parse::piece(&h.0) } else { nakedeye::parse::parse(&h.0) }, piece == 1))?)?;
             g.set("__join", Function::new(ctx.clone(), |b: Txt, r: Txt| join(&b.0, &r.0))?)?;
             g.set("__urlparts", Function::new(ctx.clone(), |u: Txt| parts_json(&u.0))?)?;
             let w = web.clone();
@@ -827,7 +823,6 @@ impl Session {
             }
             return None;
         }
-        let _ = wrap_document(doc);
         // run scripts in document order
         let list = s.ctx.with(|ctx| ctx.globals().get::<_, Function>("__scripts").ok()?.call::<_, Txt>(()).ok())?.0;
         let scripts = Json::read(&list).unwrap_or(Json::Null);
