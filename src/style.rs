@@ -1,6 +1,7 @@
 // Which rules apply to an element, and the look they add up to.
 use crate::css::{self, Color, Comb, Compound, Decl, Len, Pseudo, Rule, Selector, Sheet, Test, Units};
 use crate::page::{Doc, Node};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 // ---------- matching ----------
@@ -137,27 +138,40 @@ pub fn rules<'a>(doc: &Doc, sheet: &'a Sheet, i: usize) -> Vec<&'a Rule> {
 #[derive(Default)]
 pub struct Vars {
     up: Option<Rc<Vars>>,
-    own: Vec<(u64, Rc<str>)>,
+    /// (one that is made of others is put together when something first asks for it)
+    own: RefCell<Vec<(u64, Rc<str>)>>,
     /// whether any of its own stay with the element they are set on
     alone: bool,
 }
 
-impl Vars {
-    fn find(&self, name: u64, alone: bool) -> Option<&Rc<str>> {
-        let mine = self.own.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v);
-        mine.or_else(|| self.up.as_ref().filter(|_| !alone)?.find(name, false))
-    }
+/// Where the next var() is.
+fn var(v: &str) -> Option<usize> {
+    v.as_bytes().windows(4).position(|w| w == b"var(")
+}
 
-    fn get(&self, name: u64, sheet: &Sheet) -> Option<Rc<str>> {
+impl Vars {
+    fn get(&self, name: u64, sheet: &Sheet, depth: u32) -> Option<Rc<str>> {
         let known = sheet.initial.get(&name);
-        let set = self.find(name, known.is_some_and(|p| p.alone)).filter(|v| &***v != "initial");
-        set.or(known.and_then(|p| p.initial.as_ref())).cloned()
+        let (mut at, mut set) = (Some(self), None);
+        while let Some(v) = at {
+            let found = v.own.borrow().iter().enumerate().rev().find(|(_, (k, _))| *k == name).map(|(i, (_, s))| (i, s.clone()));
+            if let Some((i, mut s)) = found {
+                if var(&s).is_some() {
+                    s = v.fill(&s, sheet, depth).map_or("initial".into(), |s| s.into());
+                    v.own.borrow_mut()[i].1 = s.clone();
+                }
+                set = Some(s).filter(|s| &**s != "initial");
+                break;
+            }
+            at = v.up.as_deref().filter(|_| !known.is_some_and(|p| p.alone));
+        }
+        set.or_else(|| known?.initial.clone())
     }
 
     /// The value with every var() replaced; None when one of them has nothing to stand for.
     fn fill(&self, v: &str, sheet: &Sheet, depth: u32) -> Option<String> {
         let (mut out, mut rest) = (String::new(), v);
-        while let Some(a) = rest.find("var(") {
+        while let Some(a) = var(rest) {
             out.push_str(&rest[..a]);
             let mut open = 1;
             let end = a + 4 + rest[a + 4..].bytes().position(|c| {
@@ -169,11 +183,7 @@ impl Vars {
                 Some((n, o)) => (n, Some(o)),
                 None => (inner, None),
             };
-            let name = css::hash(name.trim());
-            let got = match self.get(name, sheet) {
-                Some(g) if depth < 20 && g.contains("var(") => self.fill(&g, sheet, depth + 1).map(|s| s.into()),
-                got => got,
-            };
+            let got = if depth < 20 { self.get(css::hash(name.trim()), sheet, depth + 1) } else { None };
             match (got, other) {
                 (Some(g), _) => out.push_str(&g),
                 (None, Some(o)) if depth < 20 => out.push_str(self.fill(o.trim(), sheet, depth + 1)?.as_str()),
@@ -206,17 +216,11 @@ pub fn declared(doc: &Doc, sheet: &Sheet, i: usize, which: Pseudo, rules: &[&Rul
     let mut vars = up.clone();
     if !mine.is_empty() || up.alone {
         let alone = !sheet.initial.is_empty() && mine.iter().any(|(k, _)| sheet.initial.get(k).is_some_and(|p| p.alone));
-        let mut v = Vars { up: Some(up.clone()), own: mine, alone };
-        for k in 0..v.own.len() {
-            if v.own[k].1.contains("var(") {
-                v.own[k].1 = v.fill(&v.own[k].1, sheet, 0).map_or("initial".into(), |s| s.into());
-            }
-        }
-        vars = Rc::new(v);
+        vars = Rc::new(Vars { up: Some(up.clone()), own: mine.into(), alone });
     }
-    let value = |d: &Decl| match d.value.contains("var(") {
-        true => vars.fill(&d.value, sheet, 0).map_or("unset".into(), |s| s.into()),
-        false => d.value.clone(),
+    let value = |d: &Decl| match var(&d.value) {
+        Some(_) => vars.fill(&d.value, sheet, 0).map_or("unset".into(), |s| s.into()),
+        None => d.value.clone(),
     };
     let mut out: Values = vec![];
     // (the names of its animations, whether the last one keeps its end, and whether it goes on for ever)
