@@ -3,6 +3,7 @@ use nakedeye::css::Sheet;
 use nakedeye::json::Json;
 use crate::net::{Files, Net, Via, private_ip};
 use nakedeye::page::{self, Kind, Page, Source};
+use nakedeye::shot::{Scene, View};
 use nakedeye::weburl::{form_encode, Jar, Url};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,6 +16,25 @@ use std::time::{Duration, Instant};
 pub fn clock() -> u64 {
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// The day and the time, like 2 Jan 2027 06:45 UTC.
+fn now() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (mut day, mut year) = (t / 86400, 1970);
+    let long = |y: u64| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    while day >= 365 + long(year) as u64 {
+        day -= 365 + long(year) as u64;
+        year += 1;
+    }
+    let mut month = 0;
+    for (k, n) in [31, 28 + long(year) as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30].iter().enumerate() {
+        if day < *n {
+            break;
+        }
+        (day, month) = (day - n, k + 1);
+    }
+    format!("{} {} {year} {:02}:{:02} UTC", day + 1, &"JanFebMarAprMayJunJulAugSepOctNovDec"[month * 3..][..3], t / 3600 % 24, t / 60 % 60)
 }
 
 pub fn debug() -> bool {
@@ -35,9 +55,10 @@ pub struct Loaded {
     styles: Styles,
     sheet: Sheet,
     js: Option<crate::js::Session>,
-    smuggled: Vec<String>,
+    smuggled: Vec<(String, usize)>,
     notes: Vec<String>,
     at_home: bool, // it is on this machine or this network
+    files: Option<Files>, // fonts and pictures, once a picture of it was taken
 }
 
 pub struct Browser {
@@ -395,6 +416,11 @@ pub fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Messages that only another version of the page has (so there is no saying where in this one).
+fn missing(other: &[(String, usize)], here: &[(String, usize)]) -> Vec<(String, usize)> {
+    other.iter().filter(|x| !here.iter().any(|y| y.0 == x.0)).map(|x| (x.0.clone(), usize::MAX)).collect()
+}
+
 fn dialog_notes(d: &[String]) -> Vec<String> {
     d.iter()
         .take(5)
@@ -580,7 +606,7 @@ impl Browser {
             if let Some(b) = &mut before {
                 // what was smuggled in the page as served stays reported, even if scripts took it out
                 page::clean(b);
-                let more: Vec<String> = b.smuggled.iter().filter(|x| !doc.smuggled.contains(x)).cloned().collect();
+                let more = missing(&b.smuggled, &doc.smuggled);
                 doc.smuggled.extend(more);
                 b.smuggled = doc.smuggled.clone();
                 // compare like with like: a big <noscript> would otherwise look like text the scripts removed
@@ -620,42 +646,49 @@ impl Browser {
             }
         } else if low.starts_with("text/") || low.contains("json") || low.contains("xml") || low.contains("javascript") {
             let t = decode(&bytes, &ctype);
-            Page { title: String::new(), text: t, items: vec![], controls: vec![], forms: vec![], removed: vec![], visible_flags: vec![], stylesheets: vec![], ne: vec![] }
+            Page { text: t, ..Page::default() }
         } else {
             let t = format!("(This is a {} file, {} bytes. nakedeye only reads web pages and text.)", if ctype.is_empty() { "binary" } else { &ctype }, bytes.len());
-            Page { title: String::new(), text: t, items: vec![], controls: vec![], forms: vec![], removed: vec![], visible_flags: vec![], stylesheets: vec![], ne: vec![] }
+            Page { text: t, ..Page::default() }
         };
         if push {
             if let Some(c) = &self.cur {
                 self.history.push(format!("{}{}", c.url, c.hash));
             }
         }
-        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, doc: kept, styles, sheet, js: session, smuggled, notes, at_home });
+        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, doc: kept, styles, sheet, js: session, smuggled, notes, at_home, files: None });
         self.view()
     }
 
-    /// The page as a picture.
-    pub fn picture(&mut self, k: f32) -> Result<(Vec<u8>, String), String> {
-        let c = self.cur.as_ref().ok_or("ERROR: no page is open")?;
+    /// A picture of the page (a PNG file), and what to say about it.
+    pub fn picture(&mut self, part: Option<usize>, marks: bool, xray: bool, bare: f32) -> Result<(Vec<u8>, String), String> {
+        let wait = if self.tor.is_some() { 30 } else { 8 };
+        let c = self.cur.as_ref().ok_or("ERROR: no page open")?;
         let reach = self.reach(&c.url, c.at_home).ok_or("ERROR: this page can not be drawn")?;
-        let mut files = Files::new(Arc::new(move |x: &str| reach.file(x)));
+        let c = self.cur.as_mut().ok_or("ERROR: no page open")?;
+        let files = c.files.get_or_insert_with(|| Files::new(Arc::new(move |x: &str| reach.file(x))));
         let sheet = sheet_of(&c.styles, base_of(&c.doc, &c.url), true);
         let t0 = Instant::now();
-        // (pictures that take too long are left out, like a person would stop waiting)
-        let until = t0 + Duration::from_secs(if self.tor.is_some() { 30 } else { 8 });
+        // (files that take too long are left out, like a person would stop waiting)
+        let until = t0 + Duration::from_secs(wait);
         let mut get = |fonts: &[Rc<str>], pics: &[Rc<str>]| -> Vec<Option<Vec<u8>>> {
             let all = || fonts.iter().chain(pics).take(400).filter(|u| !u.starts_with("data:"));
             all().for_each(|u| files.want(u));
             fonts.iter().chain(pics).map(|u| if u.starts_with("data:") { None } else { files.by(u, until) }).collect()
         };
-        let mut scene = nakedeye::shot::Scene::new(&c.doc, &sheet, &mut get);
+        let mut scene = Scene::new(&c.doc, &sheet, &mut get);
         let t1 = Instant::now();
-        let (png, w, h, part) = scene.png(k);
+        let (url, when) = (c.url.to_string(), now());
+        let shot = scene.png(&c.page, &View { part, marks, xray: xray.then_some((&*url, &*when)), bare });
         if debug() {
-            eprintln!("picture: files and layout {} ms, painting {} ms, {} bytes", (t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64, png.len());
+            eprintln!("picture: files and layout {} ms, painting {} ms, {} bytes", (t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64, shot.png.len());
         }
-        let note = format!("{w}x{h} pixels{}", if part < 1.0 { format!(", the first {}% of the page", (part * 100.0) as i32) } else { String::new() });
-        Ok((png, note))
+        let more = match part {
+            Some(n) => format!(", part {} of {}", n.clamp(1, shot.all as usize), shot.all),
+            None if shot.all < 1.0 => format!(", the first {}% of the page", (shot.all * 100.0) as i32),
+            None => String::new(),
+        };
+        Ok((shot.png, format!("{}x{} pixels{more}", shot.w, shot.h)))
     }
 
     /// The page's style sheets, each fetched once, with what they import.
@@ -731,9 +764,9 @@ impl Browser {
         let c = self.cur.as_mut().unwrap();
         let mut doc = out.doc;
         page::clean(&mut doc);
-        let more: Vec<String> = doc.smuggled.iter().filter(|x| !c.smuggled.contains(x)).cloned().collect();
-        c.smuggled.extend(more);
-        doc.smuggled = c.smuggled.clone();
+        let more = missing(&c.smuggled, &doc.smuggled);
+        doc.smuggled.extend(more);
+        c.smuggled = doc.smuggled.clone();
         doc.scripted = true;
         // scripts may have added or changed <style>s; what was linked stays as it came
         let base = base_of(&doc, &c.url);
@@ -791,7 +824,9 @@ impl Browser {
     fn ne(&self, n: usize) -> Option<u32> {
         let c = self.cur.as_ref()?;
         c.js.as_ref()?;
-        *c.page.ne.get(n.wrapping_sub(1))?
+        let el = c.doc.nodes.get(*c.page.at.get(n.wrapping_sub(1))?)?;
+        // (a frame is opened, not clicked)
+        el.attr("data-ne-id").filter(|_| el.tag != "iframe")?.parse().ok()
     }
 
     pub fn click(&mut self, n: usize) -> String {
@@ -925,7 +960,7 @@ impl Browser {
         // use the first submit button of the form as the submitter
         let sub = c.page.forms[form].controls.iter().cloned().find(|&x| matches!(c.page.controls[x].ftype.as_str(), "submit" | "image") && c.page.controls[x].visible);
         if let (Some(fne), Some(js)) = (c.page.forms[form].ne, c.js.as_ref()) {
-            let sne = sub.and_then(|x| c.page.controls[x].num).and_then(|k| c.page.ne.get(k - 1).cloned().flatten());
+            let sne = sub.and_then(|x| c.page.controls[x].num).and_then(|k| self.ne(k));
             if let Some(out) = js.submit(fne, sne) {
                 return self.apply(out, "Submitted the form");
             }

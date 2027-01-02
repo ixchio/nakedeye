@@ -651,6 +651,6 @@ impl Files {
             let (u, b) = self.door.1.recv_timeout(when.saturating_duration_since(Instant::now())).ok()?;
             self.here.insert(u, b);
         }
-        self.here.remove(url)?
+        self.here[url].clone()
     }
 }
