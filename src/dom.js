@@ -167,8 +167,8 @@
   function fresh(h) { for (var i = h.t.length; i < looks.length; i++) h.t.push(looks[i].indexOf(h.c) >= 0 ? (h.any = true) : 0); return h; }
   function mark(e, k, v) {
     if (k === "class") e._k = v === null ? undefined : look(v);
-    else if (k === "id") { edits++; if (v === null) e._n = undefined; else note(e._n = v, e); }
-    else if (k === "name" && v) note(v, e, true);
+    else if (k === "id") { edits++; if (v === null) e._n = undefined; else known(e._n = v, e); }
+    else if (k === "name" && v) known(v, e, true);
   }
   var LIST = Object.create(Array.prototype);
   hide(LIST, "item", function (i) { return this[i] || null; }); hide(LIST, "namedItem", function (v) { return pick(this, v, true); });
@@ -341,7 +341,7 @@
   function alias(on, v, get) {
     if (!(v in on)) Object.defineProperty(on, v, { get: get, set: function (x) { Object.defineProperty(this, v, { value: x, writable: true, enumerable: true, configurable: true }); }, configurable: true });
   }
-  function note(v, e, named) {
+  function known(v, e, named) {
     if (FIELDS[e.localName]) alias(FACES.form, v, function () { return pick(this.elements, v) || undefined; });
     if (!named || CALLED[e.localName]) hide(IDS, v, 1);
     if (named && CALLED[e.localName]) alias(document, v, function () { return called(v); });
@@ -358,6 +358,15 @@
     if (groups) hide(a, "namedItem", function (v) { return pick(a, v); });
     return a;
   }
+
+  // How big a thing is, roughly: scripts pick a layout by it (the one for phones, if they are told that the
+  // page is 100 pixels wide). A block is as wide as the window; words, buttons and pictures are small. All of
+  // them are low and at the top: what waits until it can be seen does not wait.
+  var SMALL = /^(a|abbr|b|button|canvas|cite|code|em|i|iframe|img|input|label|li|option|path|picture|select|small|span|strong|svg|sub|sup|td|th|time|u|video)$/;
+  var WIDTH = /(?:^|;)\s*width:\s*(\d+)px/, HEIGHT = /(?:^|;)\s*height:\s*(\d+)px/;
+  function size(e, k, R) { var m = R.exec(raw(e, "style")) || /^(\d+)$/.exec(raw(e, k)); return m ? +m[1] : 0; }
+  function wide(e) { return size(e, "width", WIDTH) || (SMALL.test(e.localName) ? 100 : 1280); }
+  function high(e) { return size(e, "height", HEIGHT) || 20; }
 
   class Parent {
     append() { puts(this, arguments, null); }
@@ -553,10 +562,10 @@
     matches(s) { scope = this; return compile(s)(this); }
     webkitMatchesSelector(s) { return this.matches(s); }
     closest(s) { var m = compile(s), n = scope = this; while (n && n.nodeType === 1) { if (m(n)) return n; n = n.parentNode; } return null; }
-    getBoundingClientRect() { return { x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 20, width: 100, height: 20 }; }
+    getBoundingClientRect() { var w = wide(this), h = high(this); return { x: 0, y: 0, top: 0, left: 0, right: w, bottom: h, width: w, height: h }; }
     getClientRects() { return [this.getBoundingClientRect()]; }
-    get offsetWidth() { return 100; } get offsetHeight() { return 20; } get offsetTop() { return 0; } get offsetLeft() { return 0; }
-    get clientWidth() { return 100; } get clientHeight() { return 20; } get scrollWidth() { return 100; } get scrollHeight() { return 20; }
+    get offsetWidth() { return wide(this); } get offsetHeight() { return high(this); } get offsetTop() { return 0; } get offsetLeft() { return 0; }
+    get clientWidth() { return wide(this); } get clientHeight() { return this.localName === "html" ? 800 : high(this); } get scrollWidth() { return wide(this); } get scrollHeight() { return high(this); }
     get offsetParent() { var b = document.body; return this === b || this === document.documentElement || !this.isConnected ? null : b; }
     focus() {
       var was = document._focus, n = this.localName;
@@ -844,7 +853,7 @@ get type() {
     toString() { var n = this.startContainer; return n === this.endContainer && n.nodeType === 3 ? n._d.slice(this.startOffset, this.endOffset) : ""; }
     detach() {}
     createContextualFragment(h) { var f = new DocumentFragment(); puts(f, live(build(h, 1)), null); return born(f); }
-    getBoundingClientRect() { return Element.prototype.getBoundingClientRect(); }
+    getBoundingClientRect() { var n = this.commonAncestorContainer; while (n && n.nodeType !== 1) n = n.parentNode; return (n || document.documentElement).getBoundingClientRect(); }
     getClientRects() { return [this.getBoundingClientRect()]; }
   }
   function selection() {
@@ -1902,12 +1911,23 @@ get type() {
         var me = this;
         if (!el || me._of.indexOf(el) >= 0) return;
         me._of.push(el);
-        if (entry && me._new.push(el) === 1) addTimer(function () { var l = me._new; me._new = []; if (l.length) me._cb.call(me, l.map(entry), me); }, 0, [], false);
+        if (entry === seen) { if (SIGHT.push([me, el]) === 1) addTimer(sight, 100, [], false); }
+        else if (entry && me._new.push(el) === 1) addTimer(function () { var l = me._new; me._new = []; if (l.length) me._cb.call(me, l.map(entry), me); }, 0, [], false);
       },
       unobserve: function (el) { [this._of, this._new].forEach(function (l) { var i = l.indexOf(el); if (i >= 0) l.splice(i, 1); }); },
       disconnect: function () { this._of = []; this._new = []; }, takeRecords: function () { return []; },
     };
     return Observer;
+  }
+  // What waits until it can be seen is told that it is, but not all at once: first the first few things, later
+  // more and more of them. They may bring the whole rest of a page, and must not hold up the top of it.
+  var SIGHT = [], sights = 8;
+  function sight() {
+    var now = new Map();
+    SIGHT.splice(0, sights).forEach(function (x) { if (x[0]._of.indexOf(x[1]) >= 0) now.has(x[0]) ? now.get(x[0]).push(x[1]) : now.set(x[0], [x[1]]); });
+    sights = SIGHT.length ? sights * 2 : 8;
+    if (SIGHT.length) addTimer(sight, 100, [], false);
+    now.forEach(function (l, o) { try { o._cb.call(o, l.map(seen), o); } catch (x) { errors.push(errText(x)); } });
   }
   function seen(el) { var r = el.getBoundingClientRect(); return Object.setPrototypeOf({ target: el, isIntersecting: true, intersectionRatio: 1, boundingClientRect: r, intersectionRect: r, rootBounds: document.documentElement.getBoundingClientRect(), time: CLOCK }, W.IntersectionObserverEntry.prototype); }
   function sized(el) { var r = el.getBoundingClientRect(), s = [{ inlineSize: r.width, blockSize: r.height }]; return { target: el, contentRect: r, borderBoxSize: s, contentBoxSize: s, devicePixelContentBoxSize: s }; }
@@ -2033,7 +2053,7 @@ get type() {
   })(Date);
 
   // ---------------- host entry points ----------------
-  G.__kit = KIT = [HTMLElement.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, FACES, NONE, look, note, attach, SVGElement.prototype, DRAWN, IDS];
+  G.__kit = KIT = [HTMLElement.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, FACES, NONE, look, known, attach, SVGElement.prototype, DRAWN, IDS];
   G.__load = function (top, n) {
     var html = top.filter(function (n) { return n.localName === "html"; })[0];
     ids = Math.max(ids, n); html.parentNode = document; document.childNodes = [html]; document._e = null; LATER = [];
