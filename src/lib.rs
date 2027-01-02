@@ -15,7 +15,8 @@ mod squeeze;
 pub mod style;
 pub mod svg;
 pub mod text;
-mod webp;
+#[doc(hidden)]
+pub mod webp;
 pub mod weburl;
 
 /// Run the shield on raw HTML (plus any extra CSS) and return what an agent should read.

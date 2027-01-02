@@ -10,4 +10,8 @@ fn main() {
     let packed = miniz_oxide::deflate::compress_to_vec_zlib(lean.as_bytes(), 10);
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("dom.js.z");
     std::fs::write(out, packed).unwrap();
+    // Windows gives a program 1 MB of stack, and scripts may use that much by themselves
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
 }

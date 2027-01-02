@@ -192,7 +192,7 @@ impl Reach {
             }
             let cookie = if cross { None } else { self.jar.lock().unwrap().header(&u) };
             let from = if cross { format!("{}/", self.page.origin()) } else { self.page.to_string() };
-            let mut head = vec![("Accept", "*/*")];
+            let mut head = vec![("Accept", "image/webp,*/*")];
             head.extend(lang(self.tor.is_some()));
             if !(self.page.scheme == "https" && u.scheme == "http") {
                 head.push(("Referer", from.as_str()));

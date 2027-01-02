@@ -12,7 +12,7 @@ pub struct Album {
 }
 
 /// The most pixels a picture may have.
-const MOST: usize = 50_000_000;
+pub const MOST: usize = 50_000_000;
 
 impl Album {
     pub fn add(&mut self, url: &str, data: Vec<u8>) {
