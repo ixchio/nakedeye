@@ -11,34 +11,22 @@ categories = ["command-line-utilities", "web-programming"]
 exclude = ["docs/", "assets/", ".github/"]
 
 [dependencies]
-miniz_oxide = "0.9"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json = "1.0.157"
+miniz_oxide = "0.9"
 rquickjs = { version = "0.15", default-features = false, features = ["std", "loader"] }
 
 # Windows uses its own TLS (schannel), which keeps the .exe under 2 MB; everything else uses rustls + ring
 [target.'cfg(all(not(target_arch = "wasm32"), not(windows)))'.dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-ring = { version = "0.17", default-features = false }
-
-# these C libraries would add 13 KB of tables for exp, log and pow; the same functions do without here
-[target.'cfg(target_env = "musl")'.dependencies]
-libm = "0.2"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "socks-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [target.'cfg(windows)'.dependencies]
-native-tls = { version = "0.2", default-features = false, features = ["alpn"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip", "socks-proxy"] }
 
 [build-dependencies]
-brotli = { version = "9.1.6", default-features = false, features = ["std"] }
-webpki-roots = "1"
-
-[dev-dependencies]
-webpki-roots = "1"
-
-# scripts/build-small.sh sets `fast`: a few small functions that take most of the time are built for speed
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fast)"] }
+miniz_oxide = "0.9"
 
 [profile.release]
 opt-level = "z"

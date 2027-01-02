@@ -1,7 +1,7 @@
 // A small, forgiving HTML parser. It builds the same tree shape a browser would for
 // ordinary pages (implied </p>, </li>, </td>..., void tags, raw script/style text),
 // without the weight of a full spec parser.
-use crate::{goods::*, page::{Doc, Node}};
+use crate::page::{Doc, Node};
 
 const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen"];
 const RAW: &[&str] = &["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "plaintext"];
@@ -10,15 +10,26 @@ const CLOSES_P: &[&str] = &[
     "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul", "summary",
 ];
 
-
-/// The character with this name. Old names also work without the `;` after them.
-fn entity(name: &str, closed: bool) -> Option<char> {
-    if let Some(i) = text(LATIN).split(' ').position(|n| n == name) {
-        return char::from_u32(0xa0 + i as u32);
-    }
-    let some = if closed { usize::MAX } else { 4 };
-    let code = text(NAMED).split(' ').take(some).find_map(|n| n.strip_prefix(name)?.strip_prefix(':'))?;
-    u32::from_str_radix(code, 16).ok().and_then(char::from_u32)
+fn entity(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'", "nbsp" => "\u{a0}", "copy" => "©", "reg" => "®",
+        "trade" => "™", "hellip" => "…", "mdash" => "—", "ndash" => "–", "lsquo" => "‘", "rsquo" => "’", "ldquo" => "“", "rdquo" => "”",
+        "sbquo" => "‚", "bdquo" => "„", "bull" => "•", "middot" => "·", "times" => "×", "divide" => "÷", "euro" => "€", "pound" => "£",
+        "yen" => "¥", "cent" => "¢", "deg" => "°", "plusmn" => "±", "laquo" => "«", "raquo" => "»", "larr" => "←", "rarr" => "→",
+        "uarr" => "↑", "darr" => "↓", "harr" => "↔", "hearts" => "♥", "star" => "☆", "check" => "✓", "sect" => "§", "para" => "¶",
+        "iexcl" => "¡", "iquest" => "¿", "shy" => "\u{ad}", "zwj" => "\u{200d}", "zwnj" => "\u{200c}", "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}", "thinsp" => "\u{2009}", "prime" => "′", "Prime" => "″", "dagger" => "†", "micro" => "µ", "frac12" => "½",
+        "frac14" => "¼", "frac34" => "¾", "sup2" => "²", "sup3" => "³", "le" => "≤", "ge" => "≥", "ne" => "≠", "infin" => "∞",
+        "minus" => "−", "radic" => "√", "sum" => "∑", "alpha" => "α", "beta" => "β", "pi" => "π", "mu" => "μ", "lambda" => "λ",
+        "auml" => "ä", "ouml" => "ö", "uuml" => "ü", "Auml" => "Ä", "Ouml" => "Ö", "Uuml" => "Ü", "szlig" => "ß", "eacute" => "é",
+        "egrave" => "è", "ecirc" => "ê", "aacute" => "á", "agrave" => "à", "acirc" => "â", "iacute" => "í", "oacute" => "ó",
+        "uacute" => "ú", "ntilde" => "ñ", "ccedil" => "ç", "Eacute" => "É", "aring" => "å", "oslash" => "ø", "aelig" => "æ",
+        "tab" => "\t", "newline" => "\n", "colon" => ":", "comma" => ",", "period" => ".", "lpar" => "(", "rpar" => ")",
+        "excl" => "!", "quest" => "?", "num" => "#", "dollar" => "$", "percnt" => "%", "ast" => "*", "plus" => "+", "equals" => "=",
+        "sol" => "/", "bsol" => "\\", "lsqb" => "[", "rsqb" => "]", "lcub" => "{", "rcub" => "}", "verbar" => "|", "grave" => "`",
+        "hyphen" => "‐", "lowbar" => "_", "semi" => ";", "commat" => "@", "Hat" => "^",
+        _ => return None,
+    })
 }
 
 pub fn decode_entities(s: &str) -> String {
@@ -40,8 +51,8 @@ pub fn decode_entities(s: &str) -> String {
                 out.push(char::from_u32(v).filter(|&c| c != '\0').unwrap_or('\u{fffd}'));
                 done = true;
             }
-        } else if let Some(e) = entity(name, semi).filter(|_| semi || !rest[end..].starts_with('=')) {
-            out.push(e);
+        } else if let Some(e) = entity(name) {
+            out.push_str(e);
             done = true;
         }
         if done {
@@ -55,13 +66,9 @@ pub fn decode_entities(s: &str) -> String {
     out
 }
 
-/// What goes into the <head> as long as there is no <body>.
-const HEAD: &[&str] = &["base", "link", "meta", "title", "noscript", "noframes", "style", "script", "template"];
-
 struct P {
     nodes: Vec<Node>,
     stack: Vec<usize>,
-    whole: bool, // a whole page, not a piece of one
 }
 
 impl P {
@@ -70,46 +77,15 @@ impl P {
     }
     fn add(&mut self, tag: String, attrs: Vec<(String, String)>, text: String) -> usize {
         let parent = self.cur();
-        add(&mut self.nodes, parent, tag, attrs, text)
-    }
-    fn has(&self, tag: &str) -> Option<usize> {
-        self.nodes.iter().position(|n| n.tag == tag)
-    }
-    fn enter(&mut self, tag: &str) {
-        let n = self.has(tag).unwrap_or_else(|| self.add(tag.into(), vec![], String::new()));
-        self.stack.push(n);
-    }
-    /// A page always has an <html>, a <head> and a <body>, whatever its author left out. This opens the
-    /// one where a thing of this kind goes.
-    fn ready(&mut self, tag: &str) {
-        if !self.whole || self.stack.len() > 3 || tag == "html" {
-            return;
-        }
-        if self.stack.len() == 1 {
-            self.enter("html");
-        }
-        let early = HEAD.contains(&tag) || tag == "head";
-        if self.stack.len() == 3 && !early && self.nodes[self.cur()].tag == "head" {
-            self.stack.pop();
-        }
-        if self.stack.len() == 2 && tag != "head" {
-            if early && self.has("body").is_none() {
-                return self.enter("head");
-            }
-            if self.has("head").is_none() {
-                self.add("head".into(), vec![], String::new());
-            }
-            if tag != "body" && tag != "frameset" {
-                self.enter("body");
-            }
-        }
+        let classes = attrs.iter().find(|(k, _)| k == "class").map(|(_, v)| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
+        let id = self.nodes.len();
+        self.nodes.push(Node { tag, attrs, text, parent: Some(parent), children: vec![], classes, elem_index: 0, elem_count: 0 });
+        self.nodes[parent].children.push(id);
+        id
     }
     fn text(&mut self, t: &str) {
-        if t.is_empty() || self.whole && self.stack.len() < 3 && t.trim().is_empty() {
+        if t.is_empty() {
             return;
-        }
-        if !t.trim().is_empty() {
-            self.ready("");
         }
         let p = self.cur();
         if let Some(&last) = self.nodes[p].children.last() {
@@ -246,8 +222,7 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
                 val = decode_entities(&s[vs..i]);
             }
         }
-        // (data-ne-* are our own marks: a page can't set them)
-        if !name.starts_with("data-ne-") && !out.iter().any(|(k, _)| *k == name) {
+        if !out.iter().any(|(k, _)| *k == name) {
             out.push((name, val));
         }
     }
@@ -272,24 +247,9 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     None
 }
 
-/// A whole page.
 pub fn parse(html: &str) -> Doc {
-    read(html, true, false)
-}
-
-/// A piece of a page, as scripts add them.
-pub fn piece(html: &str) -> Doc {
-    read(html, false, false)
-}
-
-/// XML, as scripts read it: every tag can close itself, and none is special.
-pub fn xml(text: &str) -> Doc {
-    read(text, false, true)
-}
-
-fn read(html: &str, whole: bool, xml: bool) -> Doc {
-    let mut p = P { nodes: vec![], stack: vec![0], whole };
-    add(&mut p.nodes, 0, "#doc".into(), vec![], String::new());
+    let mut p = P { nodes: vec![], stack: vec![0] };
+    p.nodes.push(Node { tag: "#doc".into(), attrs: vec![], text: String::new(), parent: None, children: vec![], classes: vec![], elem_index: 0, elem_count: 0 });
     let s = html;
     let b = s.as_bytes();
     let mut i = 0;
@@ -312,13 +272,6 @@ fn read(html: &str, whole: bool, xml: bool) -> Doc {
             let c = s[(i + 4).min(end)..end].to_string();
             p.add("#comment".into(), vec![], c);
             i = (end + 3).min(b.len());
-            text_start = i;
-            continue;
-        }
-        if xml && let Some(c) = s[i..].strip_prefix("<![CDATA[") {
-            let end = c.find("]]>").unwrap_or(c.len());
-            p.text(&c[..end]);
-            i = (i + 9 + end + 3).min(b.len());
             text_start = i;
             continue;
         }
@@ -356,13 +309,11 @@ fn read(html: &str, whole: bool, xml: bool) -> Doc {
         text_start = i;
         if let Some(name) = inner.strip_prefix('/') {
             let tag: String = name.trim().split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_ascii_lowercase();
-            if tag == "br" && !xml {
-                p.ready("");
+            if tag == "br" {
                 p.add("br".into(), vec![], String::new());
                 continue;
             }
             if tag == "p" && p.open_index("p", &["table", "td", "th", "button"]).is_none() {
-                p.ready("");
                 p.add("p".into(), vec![], String::new());
                 continue;
             }
@@ -378,7 +329,7 @@ fn read(html: &str, whole: bool, xml: bool) -> Doc {
         let attrs = parse_attrs(&inner[nend..]);
         if matches!(tag.as_str(), "html" | "body" | "head") {
             // merge into a single element of that kind
-            if let Some(n) = p.has(&tag) {
+            if let Some(n) = p.nodes.iter().position(|n| n.tag == tag) {
                 for (k, v) in attrs {
                     if !p.nodes[n].attrs.iter().any(|(a, _)| *a == k) {
                         if k == "class" {
@@ -395,27 +346,8 @@ fn read(html: &str, whole: bool, xml: bool) -> Doc {
                 }
             }
         }
-        if !xml {
-            p.implied_close(&tag);
-            // (rows are always in a part of a table, and cells in a row)
-            let cell = tag == "td" || tag == "th";
-            if (cell || tag == "tr") && p.nodes[p.cur()].tag == "table" {
-                let n = p.add("tbody".into(), vec![], String::new());
-                p.stack.push(n);
-            }
-            if cell && matches!(p.nodes[p.cur()].tag.as_str(), "tbody" | "thead" | "tfoot") {
-                let n = p.add("tr".into(), vec![], String::new());
-                p.stack.push(n);
-            }
-        }
-        p.ready(&tag);
+        p.implied_close(&tag);
         let id = p.add(tag.clone(), attrs, String::new());
-        if xml {
-            if !self_close {
-                p.stack.push(id);
-            }
-            continue;
-        }
         if VOID.contains(&tag.as_str()) || (self_close && (tag == "svg" || tag == "path" || p.stack.iter().any(|&n| p.nodes[n].tag == "svg"))) {
             continue;
         }
@@ -437,35 +369,14 @@ fn read(html: &str, whole: bool, xml: bool) -> Doc {
     }
     let t = decode_entities(&s[text_start..]);
     p.text(&t);
-    if p.has("body").is_none() && p.has("frameset").is_none() {
-        p.stack.truncate(1);
-        p.ready("");
-    }
-    finish(p.nodes)
-}
-
-/// A document from its nodes, with the sibling positions for :first-child / :last-child filled in.
-pub fn finish(mut nodes: Vec<Node>) -> Doc {
-    for n in 0..nodes.len() {
-        let kids = std::mem::take(&mut nodes[n].children);
-        let elem = |k: &&usize| !nodes[**k].tag.is_empty() && !nodes[**k].tag.starts_with('#');
-        let elems: Vec<usize> = kids.iter().filter(elem).copied().collect();
-        for (ix, &e) in elems.iter().enumerate() {
-            nodes[e].elem_index = ix;
-            nodes[e].elem_count = elems.len();
+    // sibling positions for :first-child / :last-child
+    for n in 0..p.nodes.len() {
+        let elems: Vec<usize> = p.nodes[n].children.iter().cloned().filter(|&k| !p.nodes[k].tag.is_empty() && !p.nodes[k].tag.starts_with('#')).collect();
+        let c = elems.len();
+        for (ix, e) in elems.into_iter().enumerate() {
+            p.nodes[e].elem_index = ix;
+            p.nodes[e].elem_count = c;
         }
-        nodes[n].children = kids;
     }
-    Doc { nodes, smuggled: vec![], scripted: false, live: false, known: vec![] }
-}
-
-/// A new node under `parent`.
-pub fn add(nodes: &mut Vec<Node>, parent: usize, tag: String, attrs: Vec<(String, String)>, text: String) -> usize {
-    let classes = attrs.iter().find(|(k, _)| k == "class").map(|(_, v)| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
-    let id = nodes.len();
-    nodes.push(Node { tag, attrs, text, parent: (id > 0).then_some(parent), children: vec![], classes, elem_index: 0, elem_count: 0 });
-    if id > 0 {
-        nodes[parent].children.push(id);
-    }
-    id
+    Doc { nodes: p.nodes, smuggled: vec![], scripted: false }
 }

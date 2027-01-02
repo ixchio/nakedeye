@@ -18,9 +18,6 @@ jobs:
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
       - run: cargo test --release --locked
-      # once more with the libraries the downloads are built with, and their cryptography against the original
-      - run: cargo test --release --locked --features rquickjs/disable-assertions --config "$(python3 scripts/tune.py x86_64-unknown-linux-gnu target/tuned)"
-      - run: python3 scripts/tune_test.py
       - run: rustup target add wasm32-unknown-unknown && cd wasm && cargo build --release --target wasm32-unknown-unknown
 
   size:

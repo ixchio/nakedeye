@@ -24,13 +24,6 @@ fn clean(s: &str) -> String {
     o
 }
 
-/// The part behind the #, which may hold almost anything.
-pub fn clean_hash(s: &str) -> String {
-    let mut o = String::new();
-    enc_into(&mut o, s, "-._~:/?#[]@!$&'()*+,;=%{}|\\^");
-    o
-}
-
 pub fn form_encode(pairs: &[(String, String)]) -> String {
     let mut o = String::new();
     for (i, (k, v)) in pairs.iter().enumerate() {
@@ -88,15 +81,6 @@ impl Url {
         let mut host = rest[..hend].to_ascii_lowercase();
         if let Some(at) = host.rfind('@') {
             host = host[at + 1..].to_string(); // drop user:pass@
-        }
-        // (a port that goes without saying is left out)
-        let usual = match &scheme[..] {
-            "https" | "wss" => ":443",
-            "http" | "ws" => ":80",
-            _ => "/",
-        };
-        if let Some(h) = host.strip_suffix(usual) {
-            host.truncate(h.len());
         }
         // (only web addresses need a host: apps build paths on bases like a://)
         if (host.is_empty() && matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp")) || !host.is_ascii() || host.contains(' ') {

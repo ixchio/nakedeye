@@ -1,8 +1,0 @@
-<!doctype html><title>t</title><body><div id=a></div><div id=b></div><script>
-(function () { var out = [], w = (n, v) => out.push(n + '=' + v), log = [], take = () => log.splice(0).join(), $ = (i) => document.getElementById(i);
-customElements.define('x-in', class extends HTMLElement { connectedCallback() { log.push('in ' + this.id + this.isConnected); } disconnectedCallback() { log.push('out ' + this.id + this.isConnected); } });
-customElements.define('x-box', class extends HTMLElement { constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<x-in id=s></x-in>'; } connectedCallback() { log.push('box in'); } disconnectedCallback() { log.push('box out'); } });
-$('a').innerHTML = '<p><x-in id=1></x-in><x-box id=2><x-in id=3></x-in></x-box></p>'; w('made', take()); var p = $('a').firstChild; $('b').appendChild(p); w('moved', log.splice(0).sort().join()); p.remove(); w('removed', take()); $('a').append(p); w('back', take());
-$('a').innerHTML = ''; w('cleared', take()); $('a').append(p); take(); $('a').textContent = 'x'; w('text', take()); $('a').replaceChildren(p); w('put', take()); p.replaceWith('gone'); w('replaced', take()); p.firstChild.remove(); w('elsewhere', take() || 'none'); $('b').append(p.firstChild); take(); $('b').removeChild($('b').firstChild); w('child', take());
-var name2 = window.name; window.name = {}; w('name', window.name + typeof name2 + name2.length); document.title = out.join(';'); })();
-</script>
