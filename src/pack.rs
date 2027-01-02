@@ -376,6 +376,10 @@ impl Png {
             let (d, check) = filtered(&rows, &above, w);
             (deflate(&d, false), check, d.len())
         };
+        // (a web page has no threads)
+        if cfg!(target_arch = "wasm32") {
+            return self.add(work());
+        }
         while self.busy.len() >= std::thread::available_parallelism().map_or(2, |n| n.get()) {
             self.wait();
         }
@@ -383,10 +387,14 @@ impl Png {
     }
 
     fn wait(&mut self) {
-        if let Some((d, sum, n)) = self.busy.pop_front().and_then(|j| j.join().ok()) {
-            chunk(&mut self.out, b"IDAT", &d);
-            self.sum = joined(self.sum, sum, n);
+        if let Some(d) = self.busy.pop_front().and_then(|j| j.join().ok()) {
+            self.add(d);
         }
+    }
+
+    fn add(&mut self, (d, sum, n): (Vec<u8>, u32, usize)) {
+        chunk(&mut self.out, b"IDAT", &d);
+        self.sum = joined(self.sum, sum, n);
     }
 
     pub fn end(mut self) -> Vec<u8> {

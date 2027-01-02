@@ -5,6 +5,7 @@ use crate::js::{Act, Live, NODE, Nav, Outcome};
 use crate::net::{Files, Net, Via, private_ip};
 use nakedeye::page::{self, Kind, Page, Source};
 use nakedeye::css::WIDE;
+use nakedeye::image::inline;
 use nakedeye::pdf;
 use std::sync::atomic::Ordering::Relaxed;
 use nakedeye::shot::{Scene, View};
@@ -788,9 +789,10 @@ impl Browser {
         // (like Tor Browser at its safest, no fonts from the net in Tor mode without scripts)
         let plain = self.tor.is_some() && !self.js;
         let mut get = |fonts: &[Rc<str>], pics: &[Rc<str>]| -> Vec<Option<Vec<u8>>> {
-            let all = || fonts.iter().map(|u| (u, plain)).chain(pics.iter().map(|u| (u, false))).map(|(u, no)| (u, no || u.starts_with("data:")));
-            all().take(400).filter(|u| !u.1).for_each(|u| files.want(u.0));
-            all().map(|(u, no)| if no { None } else { files.by(u, until) }).collect()
+            let here = |u: &str| u.starts_with("data:");
+            let all = || fonts.iter().map(|u| (u, plain)).chain(pics.iter().map(|u| (u, here(u))));
+            all().take(400).filter(|(u, no)| !no && !here(u)).for_each(|u| files.want(u.0));
+            all().map(|(u, no)| if no { None } else if here(u) { inline(u) } else { files.by(u, until) }).collect()
         };
         let mut scene = Scene::new(&c.doc, &sheet, paper, &mut get);
         let t1 = Instant::now();

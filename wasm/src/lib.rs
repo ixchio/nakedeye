@@ -50,9 +50,20 @@ pub extern "C" fn shield(hp: *const u8, hl: usize, cp: *const u8, cl: usize) -> 
     o.push_str("],\"flags\":[");
     o.push_str(&p.visible_flags.iter().map(|f| js(f)).collect::<Vec<_>>().join(","));
     o.push_str("]}");
+    give(o.into_bytes())
+}
+
+/// The page as a PNG file, `wide` CSS pixels across: as people see it, or as an X-ray.
+#[unsafe(no_mangle)]
+pub extern "C" fn draw(hp: *const u8, hl: usize, wide: u32, xray: u32) -> *const u8 {
+    let html = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(hp, hl)) };
+    give(nakedeye::draw_html(html, wide, xray != 0))
+}
+
+fn give(d: Vec<u8>) -> *const u8 {
     OUT.with(|b| {
         let mut b = b.borrow_mut();
-        *b = o.into_bytes();
+        *b = d;
         b.as_ptr()
     })
 }

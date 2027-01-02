@@ -20,10 +20,7 @@ impl Album {
     }
 
     pub fn data(&self, url: &str) -> Option<Cow<'_, [u8]>> {
-        let Some(rest) = url.strip_prefix("data:") else { return self.files.get(url).map(|d| Cow::from(&d[..])) };
-        let (kind, body) = rest.split_once(',')?;
-        let plain = unescape(body);
-        Some(Cow::from(if kind.ends_with("base64") { base64(&plain) } else { plain }))
+        inline(url).map(Cow::from).or_else(|| self.files.get(url).map(|d| Cow::from(&d[..])))
     }
 
     pub fn size(&self, url: &str) -> [Option<f32>; 3] {
@@ -51,6 +48,13 @@ impl Album {
         all.insert(key, got.clone());
         got
     }
+}
+
+/// What is in a `data:` address.
+pub fn inline(url: &str) -> Option<Vec<u8>> {
+    let (kind, body) = url.strip_prefix("data:")?.split_once(',')?;
+    let plain = unescape(body);
+    Some(if kind.ends_with("base64") { base64(&plain) } else { plain })
 }
 
 fn unescape(s: &str) -> Vec<u8> {
