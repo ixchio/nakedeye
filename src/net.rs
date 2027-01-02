@@ -101,7 +101,11 @@ impl Write for Timed {
 #[cfg(not(windows))]
 mod tls {
     use super::*;
+    use rustls::SignatureScheme;
+    use rustls::crypto::WebPkiSupportedAlgorithms;
+    use rustls::crypto::ring::{cipher_suite as suites, kx_group as groups};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+    use webpki::ring as w;
     pub type Stream = rustls::StreamOwned<rustls::ClientConnection, Timed>;
     pub type Setup = Arc<rustls::ClientConfig>;
 
@@ -112,6 +116,36 @@ mod tls {
             Err(rustls::Error::General("no client keys".into()))
         }
     }
+
+    #[derive(Debug)]
+    struct Chance;
+    impl rustls::crypto::SecureRandom for Chance {
+        fn fill(&self, b: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), b).map_err(|_| rustls::crypto::GetRandomFailed)
+        }
+    }
+
+    // What rustls offers with ring, but for three things that stay out to keep the file small: signing
+    // with a key of our own (that is for servers), ChaCha20 (every site that has it has AES too, and TLS 1.3
+    // demands it), and Ed25519 certificates (no authority that browsers trust gives them out).
+    static SIGNED: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+        all: &[
+            w::ECDSA_P256_SHA256, w::ECDSA_P256_SHA384, w::ECDSA_P384_SHA256, w::ECDSA_P384_SHA384,
+            w::RSA_PSS_2048_8192_SHA256_LEGACY_KEY, w::RSA_PSS_2048_8192_SHA384_LEGACY_KEY, w::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+            w::RSA_PKCS1_2048_8192_SHA256, w::RSA_PKCS1_2048_8192_SHA384, w::RSA_PKCS1_2048_8192_SHA512,
+            w::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS, w::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS, w::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+        ],
+        mapping: &[
+            (SignatureScheme::ECDSA_NISTP384_SHA384, &[w::ECDSA_P384_SHA384, w::ECDSA_P256_SHA384]),
+            (SignatureScheme::ECDSA_NISTP256_SHA256, &[w::ECDSA_P256_SHA256, w::ECDSA_P384_SHA256]),
+            (SignatureScheme::RSA_PSS_SHA512, &[w::RSA_PSS_2048_8192_SHA512_LEGACY_KEY]),
+            (SignatureScheme::RSA_PSS_SHA384, &[w::RSA_PSS_2048_8192_SHA384_LEGACY_KEY]),
+            (SignatureScheme::RSA_PSS_SHA256, &[w::RSA_PSS_2048_8192_SHA256_LEGACY_KEY]),
+            (SignatureScheme::RSA_PKCS1_SHA512, &[w::RSA_PKCS1_2048_8192_SHA512]),
+            (SignatureScheme::RSA_PKCS1_SHA384, &[w::RSA_PKCS1_2048_8192_SHA384]),
+            (SignatureScheme::RSA_PKCS1_SHA256, &[w::RSA_PKCS1_2048_8192_SHA256]),
+        ],
+    };
 
     /// Mozilla's list of roots is built in; a custom CA file (corporate proxies) replaces it.
     pub fn setup() -> Setup {
@@ -124,11 +158,20 @@ mod tls {
         if roots.is_empty() {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
-        // ring keeps the binary small; it still does TLS 1.2 and 1.3. Its code for signing with a key
-        // of our own stays out: that is for servers.
-        #[allow(deprecated)]
-        let ring = rustls::crypto::ring::default_provider();
-        let ring = Arc::new(rustls::crypto::CryptoProvider { key_provider: &NoKeys, ..ring });
+        let ring = Arc::new(rustls::crypto::CryptoProvider {
+            cipher_suites: vec![
+                suites::TLS13_AES_256_GCM_SHA384,
+                suites::TLS13_AES_128_GCM_SHA256,
+                suites::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                suites::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                suites::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            ],
+            kx_groups: vec![groups::X25519, groups::SECP256R1, groups::SECP384R1],
+            signature_verification_algorithms: SIGNED,
+            secure_random: &Chance,
+            key_provider: &NoKeys,
+        });
         let mut c = rustls::ClientConfig::builder_with_provider(ring)
             .with_safe_default_protocol_versions()
             .expect("tls")
@@ -597,5 +640,14 @@ impl Files {
             self.here.insert(u, b);
         }
         self.here[url].as_deref()
+    }
+
+    /// One file, if it gets here in time.
+    pub fn by(&mut self, url: &str, when: Instant) -> Option<Vec<u8>> {
+        while !self.here.contains_key(url) {
+            let (u, b) = self.door.1.recv_timeout(when.saturating_duration_since(Instant::now())).ok()?;
+            self.here.insert(u, b);
+        }
+        self.here.remove(url)?
     }
 }

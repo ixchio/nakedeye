@@ -808,7 +808,7 @@ impl Style {
                 _ => set!(self.weight, css::weight(v)),
             },
             "font-variation-settings" => {
-                if let Some(w) = v.split(',').find_map(|one| one.trim().strip_prefix(['"', '\''])?.strip_prefix("wght")?[1..].trim().parse().ok()) {
+                if let Some(w) = v.split(',').find_map(|one| css::real(one.trim().strip_prefix(['"', '\''])?.strip_prefix("wght")?[1..].trim())) {
                     self.weight = w;
                 }
             }
@@ -1024,9 +1024,9 @@ impl Style {
                 };
                 let mut seen = 0;
                 for w in css::words(v) {
-                    match w.parse::<f32>() {
-                        Ok(x) if seen == 0 => self.grow = x,
-                        Ok(x) if seen == 1 => self.shrink = x,
+                    match css::real(w) {
+                        Some(x) if seen == 0 => self.grow = x,
+                        Some(x) if seen == 1 => self.shrink = x,
                         _ => set!(self.basis, len(w)),
                     }
                     seen += 1;
@@ -1358,7 +1358,7 @@ fn image(v: &str, len: Lens, color: &dyn Fn(&str) -> Option<Color>) -> Option<Im
         let w = css::words(p);
         let Some(c) = w.iter().find_map(|w| color(w)) else { continue };
         let mut at = w.iter().filter_map(|w| match w.strip_suffix("deg").or(w.strip_suffix("turn")) {
-            Some(d) => d.parse::<f32>().ok().map(|d| Len::Fix(0.0, if w.ends_with("turn") { d } else { d / 360.0 })),
+            Some(d) => css::real(d).map(|d| Len::Fix(0.0, if w.ends_with("turn") { d } else { d / 360.0 })),
             None => len(w),
         });
         stops.push((c, at.next()));
@@ -1410,7 +1410,7 @@ fn layer(v: &str, len: Lens, color: &dyn Fn(&str) -> Option<Color>, bg: Option<&
 pub fn angle(v: &str) -> Option<f32> {
     let v = v.trim();
     let units = [("deg", 1.0), ("grad", 0.9), ("rad", 57.295_78), ("turn", 360.0)];
-    units.iter().find_map(|(u, k)| Some(v.strip_suffix(u)?.trim().parse::<f32>().ok()? * k)).or_else(|| css::num(v).filter(|x| *x == 0.0))
+    units.iter().find_map(|(u, k)| Some(css::real(v.strip_suffix(u)?.trim())? * k)).or_else(|| css::num(v).filter(|x| *x == 0.0))
 }
 
 pub fn moves(v: &str, len: Lens) -> Vec<Move> {

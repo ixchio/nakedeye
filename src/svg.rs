@@ -44,7 +44,7 @@ fn number(b: &[u8], i: &mut usize, flag: bool) -> Option<f32> {
         }
         *i += 1;
     }
-    std::str::from_utf8(&b[start..*i]).ok()?.parse().ok()
+    css::real(std::str::from_utf8(&b[start..*i]).ok()?)
 }
 
 fn numbers(v: &str) -> Vec<f32> {
@@ -509,7 +509,7 @@ impl Draw<'_> {
         }
         let get = |k: &str| all.iter().find_map(|&i| self.attr(i, k));
         let boxed = get("gradientUnits") != Some("userSpaceOnUse");
-        let n = |k: &str, way: u8, d: f32| get(k).and_then(|v| if boxed { css::num(v.trim_end_matches('%')).map(|x| if v.contains('%') { x / 100.0 } else { x }) } else { self.size(v, way) }).unwrap_or(if boxed { d } else { self.size(&format!("{}%", d * 100.0), way).unwrap_or(0.0) });
+        let n = |k: &str, way: u8, d: f32| get(k).and_then(|v| if boxed { css::num(v.trim_end_matches('%')).map(|x| if v.contains('%') { x / 100.0 } else { x }) } else { self.size(v, way) }).unwrap_or(if boxed { d } else { self.size(&format!("{}%", (d * 100.0) as i32), way).unwrap_or(0.0) });
         let round = self.doc.nodes[i].tag.eq_ignore_ascii_case("radialgradient");
         let mut m = if round {
             let r = n("r", 2, 0.5);

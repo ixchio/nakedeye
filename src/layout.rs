@@ -362,7 +362,7 @@ impl Build<'_> {
         let tag = n.tag.as_str();
         let value = || n.attr("data-ne-value").or(n.attr("value")).unwrap_or("");
         let on = || (n.attr("data-ne-checked").is_some() || n.attr("checked").is_some()) && n.attr("data-ne-unchecked").is_none();
-        let num = |k: &str| n.attr(k).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
+        let num = |k: &str| n.attr(k).and_then(|v| css::real(v.trim().trim_end_matches("px")));
         let (mut pic, mut natural, mut auto, mut shown) = (None, [None; 3], (None, None), None);
         match tag {
             "br" => {
@@ -405,7 +405,7 @@ impl Build<'_> {
                 "range" => {
                     let (a, z) = (num("min").unwrap_or(0.0), num("max").unwrap_or(100.0));
                     natural = [Some(129.0), Some(16.0), None];
-                    pic = Some(Pic::Bar(((value().parse().unwrap_or((a + z) / 2.0) - a) / (z - a)).clamp(0.0, 1.0), true));
+                    pic = Some(Pic::Bar(((css::real(&value()).unwrap_or((a + z) / 2.0) - a) / (z - a)).clamp(0.0, 1.0), true));
                 }
                 "image" => pic = Some(Pic::Url(self.full(n.attr("src").unwrap_or("")))),
                 "color" => auto = (Some(44.0), Some(23.0)),
@@ -720,7 +720,7 @@ fn source(doc: &Doc, i: usize) -> Option<String> {
             let mut w = one.split_whitespace();
             let Some(url) = w.next() else { continue };
             let d = w.next().map_or(1.0, |d| {
-                let n = d[..d.len() - d.chars().next_back().map_or(0, |c| c.len_utf8())].parse().unwrap_or(1.0);
+                let n = css::real(&d[..d.len() - d.chars().next_back().map_or(0, |c| c.len_utf8())]).unwrap_or(1.0);
                 if d.ends_with('w') { n / slot.max(1.0) } else { n }
             });
             let better = match best {

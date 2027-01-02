@@ -493,7 +493,7 @@ impl<'a> R<'a> {
             _ => {}
         }
         if let Some(o) = g("opacity") {
-            let o: f32 = if let Some(p) = o.strip_suffix('%') { p.parse::<f32>().unwrap_or(100.0) / 100.0 } else { o.parse().unwrap_or(1.0) };
+            let o: f32 = if let Some(p) = o.strip_suffix('%') { css::real(p).unwrap_or(100.0) / 100.0 } else { css::real(o).unwrap_or(1.0) };
             c.opacity *= o;
         }
         if let Some(f) = g("filter") {

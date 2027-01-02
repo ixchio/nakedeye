@@ -250,10 +250,10 @@ fn quantity(v: &str) -> Option<f32> {
     }
     let v = v.trim();
     if let Some(d) = v.strip_suffix("dppx").or(v.strip_suffix('x').filter(|x| !x.ends_with('p'))) {
-        return d.parse().ok();
+        return real(d);
     }
     if let Some(d) = v.strip_suffix("dpi") {
-        return d.parse::<f32>().ok().map(|d| d / 96.0);
+        return real(d).map(|d| d / 96.0);
     }
     px(v, 16.0)
 }
@@ -843,7 +843,7 @@ pub fn weight(v: &str) -> Option<f32> {
     match v {
         "normal" => Some(400.0),
         "bold" => Some(700.0),
-        _ => v.parse().ok(),
+        _ => real(v),
     }
 }
 
@@ -1029,7 +1029,7 @@ impl Calc<'_> {
             }
             self.i += 1;
         }
-        let n: f32 = self.s[from..self.i].parse().ok()?;
+        let n = real(&self.s[from..self.i])?;
         let from = self.i;
         while b.get(self.i).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'%') {
             self.i += 1;
@@ -1121,6 +1121,39 @@ pub fn num(v: &str) -> Option<f32> {
         Val::Len(Len::Fix(a, b)) if a == 0.0 => Some(b),
         _ => None,
     }
+}
+
+/// A plain number like -12.5e3, and nothing else around it.
+pub fn real(s: &str) -> Option<f32> {
+    let (mut n, mut e, mut seen, mut dot) = (0.0f64, 0i32, false, false);
+    let b = s.as_bytes();
+    let signed = |b: &[u8]| matches!(b.first(), Some(b'-' | b'+')) as usize;
+    let mut i = signed(b);
+    while let Some(c) = b.get(i) {
+        match c {
+            b'0'..=b'9' => {
+                n = n * 10.0 + (c - b'0') as f64;
+                e -= dot as i32;
+                seen = true;
+            }
+            b'.' if !dot => dot = true,
+            b'e' | b'E' if seen => {
+                let p = &b[i + 1..];
+                let digits = &p[signed(p)..];
+                if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let p = digits.iter().fold(0, |p, c| (p * 10 + (c - b'0') as i32).min(9999)) * if s.as_bytes()[i + 1] == b'-' { -1 } else { 1 };
+                e += p;
+                break;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    let far = (0..e.unsigned_abs().min(400)).fold(1.0f64, |p, _| p * 10.0);
+    let n = if n == 0.0 { 0.0 } else if e < 0 { n / far } else { n * far };
+    seen.then_some(if b[0] == b'-' { -n } else { n } as f32)
 }
 
 /// A whole number, which huge ones only come close to.
@@ -1261,7 +1294,7 @@ pub fn color(v: &str, now: Color) -> Option<Color> {
         let [space, one, two] = parts[..] else { return None };
         let part = |p: &str| -> Option<(Color, Option<f32>)> {
             let w = words(p);
-            let share = w.iter().find_map(|w| w.strip_suffix('%')?.parse::<f32>().ok().map(|x| x / 100.0));
+            let share = w.iter().find_map(|w| real(w.strip_suffix('%')?).map(|x| x / 100.0));
             let c = w.iter().find(|w| !w.ends_with('%'))?;
             Some((color(c, now)?, share))
         };
@@ -1313,10 +1346,10 @@ pub fn color(v: &str, now: Color) -> Option<Color> {
             return Some(0.0);
         }
         if let Some(p) = s.strip_suffix('%') {
-            return p.parse::<f32>().ok().map(|p| p / 100.0 * whole);
+            return real(p).map(|p| p / 100.0 * whole);
         }
         let turn = [("deg", 1.0), ("grad", 0.9), ("rad", 57.295_78), ("turn", 360.0)];
-        match turn.iter().find_map(|(u, k)| Some(s.strip_suffix(u)?.parse::<f32>().ok()? * k)) {
+        match turn.iter().find_map(|(u, k)| Some(real(s.strip_suffix(u)?)? * k)) {
             Some(x) => Some(x),
             None => num(s),
         }

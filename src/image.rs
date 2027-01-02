@@ -1,4 +1,5 @@
 // Pictures: how big they are, and what is in them. Any byte in them may be wrong.
+use crate::css;
 use crate::raster::{Bitmap, Px, dim};
 use std::{borrow::Cow, cell::{Cell, RefCell}, collections::HashMap, rc::Rc};
 
@@ -720,7 +721,7 @@ pub fn size(d: &[u8]) -> [Option<f32>; 3] {
 pub fn drawn(attr: &dyn Fn(&str) -> Option<String>) -> [Option<f32>; 3] {
     let side = |k: &str| attr(k).filter(|v| !v.contains('%')).and_then(|v| crate::css::px(v.trim(), 16.0)).filter(|v| *v > 0.0);
     let (w, h) = (side("width"), side("height"));
-    let seen: Vec<f32> = attr("viewBox").unwrap_or_default().split([' ', ',']).filter_map(|x| x.parse().ok()).collect();
+    let seen: Vec<f32> = attr("viewBox").unwrap_or_default().split([' ', ',']).filter_map(css::real).collect();
     let shape = if let [_, _, w, h] = seen[..] { (w * h > 0.0).then(|| w / h) } else { None };
     [w, h, w.zip(h).map(|(w, h)| w / h).or(shape)]
 }

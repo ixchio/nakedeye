@@ -1,5 +1,6 @@
 // The browser session: load pages, click, type, submit, go back.
 use nakedeye::css::Sheet;
+use nakedeye::json::Json;
 use crate::net::{Files, Net, Via, private_ip};
 use nakedeye::page::{self, Kind, Page, Source};
 use nakedeye::weburl::{form_encode, Jar, Url};
@@ -11,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// milliseconds since the program started, for NAKEDEYE_DEBUG
-pub fn clock() -> u128 {
+pub fn clock() -> u64 {
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    T0.get_or_init(Instant::now).elapsed().as_millis()
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 pub fn debug() -> bool {
@@ -36,6 +37,7 @@ pub struct Loaded {
     js: Option<crate::js::Session>,
     smuggled: Vec<String>,
     notes: Vec<String>,
+    at_home: bool, // it is on this machine or this network
 }
 
 pub struct Browser {
@@ -217,9 +219,9 @@ impl Reach {
 
     /// What a page's script asks for: (method, url, body, headers and credentials mode as JSON).
     fn script(&self, method: &str, url: &str, body: Option<String>, wants: &str) -> Result<Got, String> {
-        let v: serde_json::Value = serde_json::from_str(wants).unwrap_or_default();
-        let headers = v["h"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
-        let ask = Ask { page: &self.page, at_home: self.at_home, headers, credentials: v["c"].as_str().unwrap_or("same-origin").to_string(), form: false, opaque: v["m"] == "no-cors" };
+        let v = Json::read(wants).unwrap_or(Json::Null);
+        let headers = v.get("h").map().iter().filter_map(|(k, v)| Some((k.clone(), v.str()?.to_string()))).collect();
+        let ask = Ask { page: &self.page, at_home: self.at_home, headers, credentials: v.get("c").str().unwrap_or("same-origin").to_string(), form: false, opaque: v.get("m").str() == Some("no-cors") };
         http(&|u| self.to(u), &self.jar, self.tor.as_ref(), method, url, body, Some(&ask))
     }
 }
@@ -601,7 +603,7 @@ impl Browser {
             });
             if debug() {
                 eprintln!("js: text after scripts: {} bytes, as served: {:?}", after.text.len(), served.as_ref().map(|s| s.0.text.len()));
-                let ms = |d: Duration| d.as_millis();
+                let ms = |d: Duration| d.as_millis() as u64;
                 eprintln!("time: page {} ms ({} bytes, status {status}), scripts {} ms, styles {} ms, reading {} ms, all {} ms", ms(arrived), bytes.len(), ms(ran - arrived), ms(styled - ran), ms(begun.elapsed() - styled), ms(begun.elapsed()));
             }
             match served {
@@ -628,8 +630,32 @@ impl Browser {
                 self.history.push(format!("{}{}", c.url, c.hash));
             }
         }
-        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, doc: kept, styles, sheet, js: session, smuggled, notes });
+        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, doc: kept, styles, sheet, js: session, smuggled, notes, at_home });
         self.view()
+    }
+
+    /// The page as a picture.
+    pub fn picture(&mut self, k: f32) -> Result<(Vec<u8>, String), String> {
+        let c = self.cur.as_ref().ok_or("ERROR: no page is open")?;
+        let reach = self.reach(&c.url, c.at_home).ok_or("ERROR: this page can not be drawn")?;
+        let mut files = Files::new(Arc::new(move |x: &str| reach.file(x)));
+        let sheet = sheet_of(&c.styles, base_of(&c.doc, &c.url), true);
+        let t0 = Instant::now();
+        // (pictures that take too long are left out, like a person would stop waiting)
+        let until = t0 + Duration::from_secs(if self.tor.is_some() { 30 } else { 8 });
+        let mut get = |fonts: &[Rc<str>], pics: &[Rc<str>]| -> Vec<Option<Vec<u8>>> {
+            let all = || fonts.iter().chain(pics).take(400).filter(|u| !u.starts_with("data:"));
+            all().for_each(|u| files.want(u));
+            fonts.iter().chain(pics).map(|u| if u.starts_with("data:") { None } else { files.by(u, until) }).collect()
+        };
+        let mut scene = nakedeye::shot::Scene::new(&c.doc, &sheet, &mut get);
+        let t1 = Instant::now();
+        let (png, w, h, part) = scene.png(k);
+        if debug() {
+            eprintln!("picture: files and layout {} ms, painting {} ms, {} bytes", (t1 - t0).as_millis() as u64, t1.elapsed().as_millis() as u64, png.len());
+        }
+        let note = format!("{w}x{h} pixels{}", if part < 1.0 { format!(", the first {}% of the page", (part * 100.0) as i32) } else { String::new() });
+        Ok((png, note))
     }
 
     /// The page's style sheets, each fetched once, with what they import.

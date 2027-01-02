@@ -3,6 +3,7 @@
 // through nakedeye's own HTTP (same cookies, same Tor circuit), and a hard time budget.
 use crate::browser::{Got, debug};
 use crate::net::{Files as Downloads, Gate};
+use nakedeye::json::{Json, Quoted};
 use nakedeye::page::{Doc, Node};
 use nakedeye::weburl::Url;
 use rquickjs::context::EvalOptions;
@@ -36,15 +37,15 @@ type Answer = (String, String);
 fn answer(r: Result<Got, String>) -> Answer {
     match r {
         Ok(g) => {
-            let head: serde_json::Map<String, serde_json::Value> = g.head.into_iter().map(|(k, v)| (k, v.into())).collect();
-            let meta = serde_json::json!({"status": g.status, "url": g.url, "ctype": g.ctype, "head": head});
-            (meta.to_string(), String::from_utf8_lossy(&g.body).into_owned())
+            let head: Vec<String> = g.head.iter().map(|(k, v)| format!("{}:{}", Quoted(k), Quoted(v))).collect();
+            let meta = format!("{{\"status\":{},\"url\":{},\"ctype\":{},\"head\":{{{}}}}}", g.status, Quoted(&g.url), Quoted(&g.ctype), head.join(","));
+            (meta, String::from_utf8_lossy(&g.body).into_owned())
         }
         Err(e) => {
             if debug() {
                 eprintln!("js: fetch failed: {e}");
             }
-            (serde_json::json!({"error": e}).to_string(), String::new())
+            (format!("{{\"error\":{}}}", Quoted(&e)), String::new())
         }
     }
 }
@@ -203,15 +204,13 @@ fn import_maps(doc: &Doc, page: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut out = vec![];
     for n in doc.nodes.iter().filter(|n| n.tag == "script" && n.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("importmap"))) {
         let text: String = if n.children.is_empty() { n.text.clone() } else { n.children.iter().map(|&c| doc.nodes[c].text.as_str()).collect() };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        let table = |v: &serde_json::Value| -> Vec<(String, String)> {
+        let Some(v) = Json::read(&text) else { continue };
+        let table = |v: &Json| -> Vec<(String, String)> {
             let key = |k: &str| if k.starts_with('/') || k.starts_with('.') { join(page, k) } else { k.to_string() };
-            v.as_object().map(|o| o.iter().filter_map(|(k, v)| Some((key(k), join(page, v.as_str()?)))).collect()).unwrap_or_default()
+            v.map().iter().filter_map(|(k, v)| Some((key(k), join(page, v.str()?)))).collect()
         };
-        if let Some(scopes) = v.get("scopes").and_then(|s| s.as_object()) {
-            out.extend(scopes.iter().map(|(scope, m)| (join(page, scope), table(m))));
-        }
-        out.push((String::new(), table(&v["imports"])));
+        out.extend(v.get("scopes").map().iter().map(|(scope, m)| (join(page, scope), table(m))));
+        out.push((String::new(), table(v.get("imports"))));
     }
     out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     out
@@ -356,8 +355,7 @@ fn parts_json(u: &str) -> String {
         // about:blank, data:, mailto: and the like
         return match base.split_once(':') {
             Some((s, rest)) if s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && !matches!(s, "http" | "https" | "ws" | "wss" | "ftp") => {
-                let v = serde_json::json!({"opaque": true, "protocol": format!("{s}:"), "host": "", "hostname": "", "port": "", "pathname": rest, "search": "", "hash": hash, "origin": "null"});
-                v.to_string()
+                format!("{{\"opaque\":true,\"protocol\":\"{s}:\",\"host\":\"\",\"hostname\":\"\",\"port\":\"\",\"pathname\":{},\"search\":\"\",\"hash\":{},\"origin\":\"null\"}}", Quoted(rest), Quoted(hash))
             }
             _ => "{\"error\":1}".into(),
         };
@@ -426,10 +424,7 @@ fn exc(ctx: &Ctx) -> String {
 }
 
 fn json_list(s: &str) -> Vec<String> {
-    match serde_json::from_str::<serde_json::Value>(s) {
-        Ok(serde_json::Value::Array(a)) => a.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
-        _ => vec![],
-    }
+    Json::read(s).iter().flat_map(|v| v.list()).filter_map(|v| v.str().map(|s| s.to_string())).collect()
 }
 
 /// Text from a script. JavaScript text may hold half an emoji, which is not valid Unicode: that half
@@ -584,7 +579,7 @@ impl Session {
                 ticks += 1;
                 if n != seen {
                     seen = n;
-                    last = (begun.elapsed().as_millis(), (at - from) as i64);
+                    last = (begun.elapsed().as_millis() as u64, (at - from) as i64);
                 }
             }
             if Instant::now() > self.deadline.get() {
@@ -613,7 +608,7 @@ impl Session {
             }
         }
         if debug() {
-            eprintln!("time: settled {} ms, {ticks} turns; last change after {} ms, page time {} ms", begun.elapsed().as_millis(), last.0, last.1);
+            eprintln!("time: settled {} ms, {ticks} turns; last change after {} ms, page time {} ms", begun.elapsed().as_millis() as u64, last.0, last.1);
         }
     }
 
@@ -682,12 +677,13 @@ impl Session {
         if list.is_empty() {
             return false;
         }
-        let added: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap_or_default();
-        let src = |a: &serde_json::Value| a.get(1).and_then(|v| v.as_str()).map(|s| join(&self.web.page, s));
+        let added = Json::read(&list).unwrap_or(Json::Null);
+        let added = added.list();
+        let src = |a: &Json| a.at(1).str().map(|s| join(&self.web.page, s));
         self.web.want(&added.iter().filter_map(src).collect::<Vec<_>>());
-        for a in &added {
-            let id = a.get(0).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let module = a.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+        for a in added {
+            let id = a.at(0).whole().unwrap_or(0) as u32;
+            let module = a.at(3).yes();
             self.host("__begin", id, None);
             let ok = match src(a) {
                 Some(url) if tracker(&url) => false,
@@ -699,7 +695,7 @@ impl Session {
                     }
                     None => false,
                 },
-                None => self.eval(a.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string(), &format!("{}#added-{id}", self.web.page), module),
+                None => self.eval(a.at(2).str().unwrap_or("").to_string(), &format!("{}#added-{id}", self.web.page), module),
             };
             self.host("__loaded", id, Some(ok));
             self.jobs();
@@ -731,21 +727,12 @@ impl Session {
             let nav = if nav_s.is_empty() {
                 None
             } else {
-                match serde_json::from_str::<serde_json::Value>(&nav_s) {
-                    Ok(serde_json::Value::String(u)) => Some(Nav::Get(u)),
-                    Ok(serde_json::Value::Object(o)) => {
-                        let url = o.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let method = o.get("method").and_then(|v| v.as_str()).unwrap_or("get").to_string();
-                        let pairs = o
-                            .get("body")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str().unwrap_or("").to_string())))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Some(Nav::Submit { url, method, pairs })
+                match Json::read(&nav_s) {
+                    Some(Json::Str(u)) => Some(Nav::Get(u)),
+                    Some(o @ Json::Map(_)) => {
+                        let text = |v: &Json| v.str().unwrap_or("").to_string();
+                        let pairs = o.get("body").list().iter().filter_map(|p| Some((p.at(0).str()?.to_string(), text(p.at(1))))).collect();
+                        Some(Nav::Submit { url: text(o.get("url")), method: o.get("method").str().unwrap_or("get").to_string(), pairs })
                     }
                     _ => None,
                 }
@@ -795,8 +782,8 @@ impl Session {
                 }
             })));
         }
-        use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays, WeakRef};
-        let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise, WeakRef)>(&rt).ok()?;
+        use rquickjs::context::intrinsic::{self, Date, Eval, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays, WeakRef};
+        let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, intrinsic::Json, Proxy, MapSet, TypedArrays, Promise, WeakRef)>(&rt).ok()?;
         let s = Session { _rt: rt, ctx, deadline, web: web.clone() };
         let ok = s.ctx.with(|ctx| -> rquickjs::Result<()> {
             let g = ctx.globals();
@@ -843,17 +830,18 @@ impl Session {
         let _ = wrap_document(doc);
         // run scripts in document order
         let list = s.ctx.with(|ctx| ctx.globals().get::<_, Function>("__scripts").ok()?.call::<_, Txt>(()).ok())?.0;
-        let scripts: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap_or_default();
+        let scripts = Json::read(&list).unwrap_or(Json::Null);
+        let scripts = scripts.list();
         let (mut ran, mut failed, mut skipped) = (0usize, 0usize, 0usize);
-        let src = |sc: &serde_json::Value| sc.get(1).and_then(|v| v.as_str()).map(|src| join(url, src));
+        let src = |sc: &Json| sc.at(1).str().map(|src| join(url, src));
         // download every script file (and module the page says it will need) at once, as a browser does
         let mut wanted: Vec<String> = scripts.iter().filter_map(src).collect();
         let preload = doc.nodes.iter().filter(|n| n.tag == "link" && n.attr("rel").is_some_and(|r| r.eq_ignore_ascii_case("modulepreload")));
         wanted.extend(preload.filter_map(|n| n.attr("href")).map(|h| join(url, h)));
         web.want(&wanted);
         for (i, sc) in scripts.iter().take(400).enumerate() {
-            let id = sc.get(0).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let module = sc.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+            let id = sc.at(0).whole().unwrap_or(0) as u32;
+            let module = sc.at(3).yes();
             s.host("__begin", id, None);
             let ok = match src(sc) {
                 Some(full) if tracker(&full) => {
@@ -866,7 +854,7 @@ impl Session {
                     None => false,
                 },
                 None => {
-                    let code = sc.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let code = sc.at(2).str().unwrap_or("").to_string();
                     let name = if module { format!("{url}#module-{i}") } else { url.to_string() };
                     if module {
                         web.ahead(&name, &code);
@@ -900,7 +888,7 @@ impl Session {
             let w = &s.web;
             eprintln!(
                 "time: scripts {} ms, of it {} ms on files and {} ms on {} requests; {} ran, {} failed, {} skipped",
-                begun.elapsed().as_millis(), w.t_files.get().as_millis(), w.t_asks.get().as_millis(), w.asks.get(), ran, failed, skipped
+                begun.elapsed().as_millis() as u64, w.t_files.get().as_millis() as u64, w.t_asks.get().as_millis() as u64, w.asks.get(), ran, failed, skipped
             );
         }
         Some((s, out))
