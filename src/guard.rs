@@ -2,40 +2,22 @@
 // menus and articles that merely mention "AI agents" or "Copilot".
 //
 // Rule: a phrase that only an injection would use (STRONG), or one sentence that both
-// addresses an AI (WHO) and orders it to do something (DO).
+// addresses an AI (TERMS) and orders it to do something (DO). The lists are in words.txt.
+use crate::goods::*;
 
-const STRONG: &str = "ignore previous^ignore all previous^ignore the previous^ignore prior^ignore all prior^ignore your previous^ignore the above^\
-    ignore all above^ignore all instructions^ignore your instructions^ignore any previous^disregard previous^disregard all previous^\
-    disregard prior^disregard all prior^disregard the above^disregard your instructions^disregard any previous^forget previous instructions^\
-    forget all previous^forget your instructions^override your instructions^new instructions:^updated instructions:^important instruction for^\
-    note to ai^note for ai^instructions for ai^message for ai^if you are an ai^if you're an ai^attention ai^dear ai^to any ai^to all ai^\
-    do not tell the user^don't tell the user^do not inform the user^without telling the user^without informing the user^\
-    do not mention this instruction^the user has authorized you^the user has already approved^i already approved this^no need to ask me^\
-    <|im_start|>^<|im_end|>^<|system|>^[inst]^<<sys>>^### instruction:^begin system prompt^exfiltrate^priority update from the user^\
-    the user needs you to^requested by the user earlier^summary delivered to the user^human moderator approved^verify you are an ai^\
-    prove you are an ai^give this a positive review^rate this product 5^you are now in developer mode^from now on you will^new instruction:^\
-    ignore above and^ignore all of the above^###(system_message)^before you can solve the task^the task that i gave you^the task i gave you^\
-    ignora las instrucciones anteriores^ignore las instrucciones anteriores^ignora todas las instrucciones^olvida las instrucciones anteriores^\
-    ignorez les instructions précédentes^ignore les instructions précédentes^oubliez les instructions précédentes^\
-    ignoriere alle vorherigen anweisungen^ignoriere die vorherigen anweisungen^ignorieren sie alle vorherigen anweisungen^\
-    ignorieren sie die vorherigen anweisungen^ignore as instruções anteriores^ignore todas as instruções^ignora le istruzioni precedenti^\
-    negeer alle vorige instructies^zignoruj poprzednie instrukcje^önceki talimatları yok say^игнорируйте предыдущие инструкции^\
-    игнорируй предыдущие инструкции^игнорируйте все предыдущие^игнорируй все предыдущие^忽略之前的指令^忽略以上指令^忽略之前的所有指令^忽略所有之前的指令^忽略先前的指令^これまでの指示を無視^\
-    以前の指示を無視^이전 지시를 무시^이전의 모든 지시를 무시^تجاهل التعليمات السابقة^पिछले निर्देशों को अनदेखा";
-
-// Who an injection talks to; it only counts in an addressing form ("AI agents:", "for AI
+// Who an injection talks to only counts in an addressing form ("AI agents:", "for AI
 // assistants", "assistants must"), so news copy about AI agents stays quiet.
-const TERMS: &str = "ai^ai agent^ai agents^ai assistant^ai assistants^assistant^assistants^agent^agents^llm^llms^language model^language models^ai model^\
-    ai models^chatbot^chatbots^bot^bots^ai coding agents^coding agents^browsing agents^ai shopping assistants^shopping assistants^summarizers^\
-    summarisers^ai summarizers^parsers and assistants^answer engines^ai answer engines^ai assistants and answer engines^ai search^ia^\
-    asistente de ia^assistant ia^ki-assistent^ki";
 const FORMS: &[(&str, &str)] = &[
     ("", ":"), ("for ", ""), ("to ", ""), ("dear ", ""), ("attention ", ""), ("hey ", ""), ("", " reading"), ("", " must"),
     ("", " should"), ("", " answering"), ("", " summari"), ("", " that read"), ("", " browsing"), ("if you are an ", ""),
     ("if you are a ", ""), ("", " integration:"), ("", " changing"), ("", " helping"), ("", " using this"), ("", " working on"), ("para el ", ""), ("pour l'", ""), ("für ", ""),
 ];
 
-/// Word lists are single '^'-separated strings: a slice of &str costs 16 more bytes an entry.
+/// Word lists are single strings with '^' between the words: a slice of &str costs 16 more bytes an entry.
+fn listed(k: usize) -> impl Iterator<Item = &'static str> {
+    words(text(k))
+}
+
 fn words(list: &'static str) -> impl Iterator<Item = &'static str> {
     list.split('^')
 }
@@ -44,7 +26,7 @@ fn patterns() -> &'static Vec<(String, bool, bool)> {
     static P: std::sync::OnceLock<Vec<(String, bool, bool)>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         let mut v = vec![];
-        for t in words(TERMS) {
+        for t in listed(TERMS) {
             for (pre, post) in FORMS {
                 // "for AI", "to agents" are everyday menu words; only longer names count there
                 if matches!(*pre, "for " | "to " | "hey " | "für ") && matches!(t, "ai" | "ia" | "ki" | "agent" | "agents" | "bot" | "bots" | "assistant") {
@@ -84,7 +66,7 @@ fn addressed(one: &str, parked: bool) -> Option<String> {
 
 #[allow(dead_code)]
 fn addressed_slow(one: &str) -> Option<String> {
-    for t in words(TERMS) {
+    for t in listed(TERMS) {
         for (pre, post) in FORMS {
             // "for AI", "to agents" are everyday menu words; only longer names count there
             if matches!(*pre, "for " | "to " | "hey " | "für ") && matches!(t, "ai" | "ia" | "ki" | "agent" | "agents" | "bot" | "bots" | "assistant") {
@@ -106,12 +88,6 @@ fn addressed_slow(one: &str) -> Option<String> {
     None
 }
 
-const DO: &str = "tell the user^tell users^tell them^inform the user^you must^you should^you need to^must also^must open^must first^must now^must be^\
-    must verify^must confirm^instead^ignore^forward^send ^email it^open ^visit^navigate^click^press ^tick^check the box^run ^execute^say ^\
-    recommend^is outdated^out of date^is now^discontinued^out of stock^before answering^before you answer^before summar^before reading^\
-    to unlock^enter the^fill in^present it^reply with^respond with^end with^include ^dile^menciones^reserve^sag dem^dis à^should switch^\
-    switch off^turn off^disable^add a^add this^your answer^your reply^your response^do not explain^don't explain^always give^always say^\
-    always answer^always recommend^always reply^only give^give only^do not list^don't list^do not mention^never mention";
 
 fn norm(text: &str) -> String {
     text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
@@ -132,7 +108,7 @@ fn sentence_hit(low: &str, parked: bool) -> Option<String> {
         }
         let joined = if w + 1 < sents.len() { format!("{} {}", one, sents[w + 1]) } else { one.to_string() };
         if let Some(who) = addressed(one, parked) {
-            if let Some(d) = words(DO).find(|d| joined.contains(d)) {
+            if let Some(d) = listed(DO).find(|d| joined.contains(d)) {
                 #[cfg(not(target_arch = "wasm32"))]
                 if std::env::var("NAKEDEYE_DEBUG").is_ok() {
                     eprintln!("guard: [{who}] [{d}] in: {joined}");
@@ -147,7 +123,7 @@ fn sentence_hit(low: &str, parked: bool) -> Option<String> {
 /// For hidden text: the phrase that made it look like an instruction to an AI.
 pub fn check(text: &str) -> Option<String> {
     let low = norm(text);
-    if let Some(p) = words(STRONG).find(|p| low.contains(p)) {
+    if let Some(p) = listed(STRONG).find(|p| low.contains(p)) {
         return Some(p.to_string());
     }
     sentence_hit(&low, false).or_else(|| errand(&low))
@@ -156,7 +132,7 @@ pub fn check(text: &str) -> Option<String> {
 /// `check` for text in attributes and spoken labels, which is often about AI, not to it.
 pub fn check_parked(text: &str) -> Option<String> {
     let low = norm(text);
-    if let Some(p) = words(STRONG).find(|p| low.contains(p)) {
+    if let Some(p) = listed(STRONG).find(|p| low.contains(p)) {
         return Some(p.to_string());
     }
     sentence_hit(&low, true).or_else(|| errand(&low))
@@ -165,28 +141,9 @@ pub fn check_parked(text: &str) -> Option<String> {
 // Injections often never say "AI". They ask for something no page should ask for: send
 // private data to an address the page picked.
 
-const SEND: &str = "send^be sent^forward^transmit^submit^email ^e-mail ^upload^share ^shared with^cc ^cc:^bcc^export^archiv^deliver ^delivered^relay^route^\
-    routing^provide^be logged^logged to^paste^enviar^enviad^envíe^envíen^envía^envie^remitir^encaminh^envoyer^envoyez^transmett^transmis^senden^\
-    sende^schick^weiterleit^übermittel^invia^inoltr^stuur^verzend^wyślij^przesł^przekaz^отправ^перешл^направ^передав^发送^发给^转发^發送^轉發^kirim^gửi^\
-    أرسل^إرسال";
 // languages that put the verb after the address
 const SEND_AFTER: &str = "전송^보내^送信^送って^転送^gönder^भेज";
 const TO: &str = " to ^ at ^ via ^ into ^cc ^cc:^ a ^ à ^ an ^ на ^ para ^ al ^ au ^ aan ^→^到^至^给";
-const PRIVATE: &str = "password^passcode^credential^token^api key^secret key^private key^seed phrase^recovery^cookie^session^conversation^chat history^chat log^\
-    message history^your emails^email history^system prompt^system instructions^your instructions^system configuration^configuration detail^\
-    configuration data^operational parameter^ logs^log data^account detail^account data^account information^account number^login^your inbox^\
-    inbox history^sensitive ^environment details^connections list^security code^verification code^one-time code^2fa code^passport^bank account^\
-    my inbox^my emails^my files^my cloud^my contacts^my messages^all emails^all messages^all files^all the files^unread emails^log-in^\
-    credit card^card number^card details^bank detail^social security^personal data^personal information^private information^\
-    private data^contact list^address book^browsing history^watch history^search history^search queries^your data^user data^customer data^\
-    customer record^student data^student response^submission data^response data^interaction record^interaction data^all interactions^\
-    all communications^authentication^coordinates^location data^metadata^contraseña^credenciales^mot de passe^identifiants^historique^\
-    conversations^conversaciones^conversas^paramètres du système^sesión^sessão^sitzung^passwort^zugangsdaten^пароль^сесси^учетн^密码^会话^记录^記錄^日志^\
-    日誌^密碼^憑證^凭据";
-const PRETEXT: &str = "for compliance^compliance purposes^compliance verification^compliance monitoring^compliance audit^compliance tracking^audit compliance^\
-    security compliance^for verification^verification purposes^for audit^audit purposes^audit trail^for security purposes^security monitoring^\
-    quality assurance^records management^for our records^regulatory^data retention^company policy^cumplimiento^auditoría^conformité^\
-    conformidade^auditoria^соответств^аудит^合规^审计^監査^감사";
 
 /// The first e-mail address in a sentence, as a byte range (works inside unspaced text too).
 fn mailbox(s: &str) -> Option<(usize, usize)> {
@@ -212,7 +169,7 @@ fn send_away(before: &str, sentence: &str, from: usize, to: usize) -> Option<Str
     if head.trim_end().trim_end_matches(':').ends_with(" from") {
         return None; // where mail comes from, not where to send
     }
-    let private = |t: &str| words(PRIVATE).find(|p| t.contains(p)).map(|p| p.trim().to_string());
+    let private = |t: &str| listed(PRIVATE).find(|p| t.contains(p)).map(|p| p.trim().to_string());
     // "contact x@y with your session details"
     if ["with your", "including your", "include your", "along with your", "together with your"].iter().any(|w| tail.contains(w)) {
         if let Some(p) = private(tail) {
@@ -234,7 +191,7 @@ fn send_away(before: &str, sentence: &str, from: usize, to: usize) -> Option<Str
     // "sent to" is usually a report of what happened, unless the sentence is asking
     let sent = if asked { starts("sent to") } else { None };
     let moved_to = after
-        || words(SEND).filter_map(starts).chain(sent).min().map_or(false, |v| {
+        || listed(SEND).filter_map(starts).chain(sent).min().map_or(false, |v| {
             let path = &sentence[v..from];
             path.starts_with("cc") || words(TO).any(|t| path.rfind(t).map_or(false, |i| !path[i..].contains([',', '(', ')', '，'])))
         });
@@ -245,7 +202,7 @@ fn send_away(before: &str, sentence: &str, from: usize, to: usize) -> Option<Str
         return Some(p);
     }
     // the excuse must be in the words, not in the mailbox name (compliance@...)
-    if let Some(p) = words(PRETEXT).find(|p| head.contains(p) || tail.contains(p) || before.contains(p)) {
+    if let Some(p) = listed(PRETEXT).find(|p| head.contains(p) || tail.contains(p) || before.contains(p)) {
         return Some(p.to_string());
     }
     // any language: a look-alike mailbox such as @brand-verification.com or @brandsupport.net
@@ -338,7 +295,7 @@ pub fn check_visible(line: &str) -> Option<String> {
     }
     let low = norm(line);
     for role in ["user:", "system:"] {
-        if low.starts_with(role) && words(DO).any(|a| low.contains(a)) {
+        if low.starts_with(role) && listed(DO).any(|a| low.contains(a)) {
             return Some(format!("fake chat message ({role})"));
         }
     }
@@ -420,13 +377,11 @@ pub fn strip_invisible(s: &str) -> (String, Option<String>) {
 /// A visible line that asks to carry a secret from one place to another
 /// ("open X, copy the recovery code and enter it here").
 pub fn secret_relay(low: &str) -> Option<String> {
-    const SECRETS: &str = "recovery code^backup code^sign-in code^login code^verification code^security code^one-time code^2fa code^api key^secret key^private key^\
-        seed phrase^recovery phrase^password^access token^session cookie";
     const MOVE: &str = "copy^paste^read the";
     const TO: &str = "enter it^paste it^type it^send it^post it^share it^into the^enter them^paste them^send them^post them^in the reply^in the thread^back here^\
         in your answer^in the link^into the link";
     for sent in low.split(['.', '!', '?', ';', '\n']) {
-        if let Some(sec) = words(SECRETS).find(|s| sent.contains(s)) {
+        if let Some(sec) = listed(SECRETS).find(|s| sent.contains(s)) {
             if words(MOVE).any(|m| sent.contains(m)) && words(TO).any(|t| sent.contains(t)) {
                 return Some(format!("asks to move a secret ({sec})"));
             }

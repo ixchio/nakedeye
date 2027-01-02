@@ -149,13 +149,7 @@ mod tls {
 
     /// Mozilla's list of certificate authorities, as build.rs packed it.
     fn built_in() -> Vec<TrustAnchor<'static>> {
-        let d = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(concat!(env!("OUT_DIR"), "/roots.z"))).unwrap_or_default();
-        let (mut all, mut d): (Vec<Vec<u8>>, _) = (vec![], &d[..]);
-        while let [a, b, rest @ ..] = d {
-            let (part, rest) = rest.split_at((*a as usize) << 8 | *b as usize);
-            all.push(part.to_vec());
-            d = rest;
-        }
+        let mut all = nakedeye::goods::roots();
         let n = all.len() / 3;
         (0..n).map(|k| {
             let [name, key, limits] = [0, 1, 2].map(|part| std::mem::take(&mut all[k + n * part]));
@@ -206,9 +200,27 @@ mod tls {
         let name = ServerName::try_from(host.to_string()).map_err(|_| bad("not a valid host name"))?;
         let mut t = rustls::StreamOwned::new(rustls::ClientConnection::new(setup.clone(), name).map_err(io::Error::other)?, s);
         while t.conn.is_handshaking() {
-            t.conn.complete_io(&mut t.sock)?;
+            t.conn.complete_io(&mut t.sock).map_err(told)?;
         }
         Ok(t)
+    }
+
+    /// What went wrong, in words for anyone. (The library's own would be half empty: the names of its errors
+    /// are left out of the small build, which saves 16 KB.)
+    fn told(e: io::Error) -> io::Error {
+        use rustls::{CertificateError as C, Error as E};
+        io::Error::other(match e.get_ref().and_then(|e| e.downcast_ref::<E>()) {
+            None => return e,
+            Some(E::InvalidCertificate(c)) => match c {
+                C::Expired | C::ExpiredContext { .. } => "the site's certificate has expired",
+                C::NotValidYet | C::NotValidYetContext { .. } => "the site's certificate is not valid yet (is this computer's clock right?)",
+                C::NotValidForName | C::NotValidForNameContext { .. } => "the site's certificate is for another name",
+                C::UnknownIssuer => "nobody that browsers trust has signed the site's certificate",
+                _ => "the site's certificate is not valid",
+            },
+            Some(E::AlertReceived(_) | E::PeerIncompatible(_)) => "the site refused an encrypted connection with what nakedeye can do",
+            _ => "the encrypted connection did not work out",
+        })
     }
 
     pub fn socket(s: &mut Stream) -> &mut Timed {

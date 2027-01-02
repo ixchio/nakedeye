@@ -1,6 +1,6 @@
 name: site check
 
-# Temporary, on this branch only: how big the coming build is on every platform, and whether it works there.
+# Temporary, on this branch only: where the time goes, moment by moment.
 on:
   push:
     branches: [real-sites]
@@ -8,58 +8,23 @@ on:
 permissions: {}
 
 jobs:
-  size:
+  sites:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-clang, cc: clang-cl }
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+        share: [0, 1, 2, 3, 4, 5]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - name: checkout
-        shell: bash
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - if: contains(matrix.target, 'musl')
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools >/dev/null
-      - shell: bash
-        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t "$(echo ${{ matrix.target }} | tr ' ' ',')" 2>&1 | tail -1
-      - shell: bash
-        env:
-          NK_EXTRA: ${{ matrix.extra }}
-          NK_CC: ${{ matrix.cc }}
+      - name: get the released build and build this one
         run: |
-          sed -i.bak -e 's/^limit=2000000/limit=3000000/' -e 's/^# the script engine and the enc/flags="$flags ${NK_EXTRA:-}"\n&/' scripts/build-small.sh
-          if [ -n "$NK_CC" ]; then
-            export CC_x86_64_pc_windows_msvc="$NK_CC" CFLAGS_x86_64_pc_windows_msvc="/clang:-Oz /Gy /Gw -Wno-unused-command-line-argument"
-            which clang-cl; clang-cl --version | head -1
-          fi
-          if [[ "${{ matrix.name }}" == windows* ]]; then export NK_EXTRA="$NK_EXTRA -C link-arg=/MAP:nake.map"; fi
-          for t in ${{ matrix.target }}; do scripts/build-small.sh $t out/$t/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK|lld-link|warning: nakedeye|cl : |error:" -A6; done
-          first=$(echo ${{ matrix.target }} | cut -d' ' -f1); cp out/$first/nakedeye out/nakedeye
-      - if: startsWith(matrix.name, 'windows')
-        shell: bash
-        run: |
-          m=$(find . -name nake.map | head -1); ls -l $m; python scripts/mapsum.py "$m"
-      - shell: bash
-        run: |
-          b=out/nakedeye; $b --version
-          for u in https://pypi.org/project/requests/ https://github.com/ixchio/nakedeye https://nodejs.org/en https://crates.io/crates/serde https://www.wikipedia.org/ https://huggingface.co/ https://letsencrypt.org/ https://www.cloudflare.com/ https://www.microsoft.com/ https://www.apple.com/; do
-            $b $u > page.txt; echo "== $? $u $(wc -c < page.txt) $(sed -n 2p page.txt | head -c 80)"
-          done
-          for s in "pypi https://pypi.org/project/requests/" "github https://github.com/ixchio/nakedeye" "node https://nodejs.org/en" "apple https://www.apple.com/"; do set -- $s
-            printf 'open %s\nshot %s.png\npdf %s.pdf\nxray %s-x.png\n' $2 $1 $1 $1 | $b | grep -E "pixels|page|ERR" | tail -3; ls -l $1.png $1.pdf
-          done
-      - name: the same page gives the same picture everywhere
-        shell: bash
-        run: |
-          b=../out/nakedeye; cd scripts; (python3 -m http.server 8140 || python -m http.server 8140) >/dev/null 2>&1 & sleep 3
-          for p in pdftest write; do
-            $b http://127.0.0.1:8140/$p.html --shot $p.png --pdf $p.pdf; (sha256sum $p.png || shasum -a 256 $p.png) 2>/dev/null; ls -l $p.pdf
-          done
+          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools time) > /dev/null
+          rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
+          scripts/build-small.sh x86_64-unknown-linux-musl out/nakedeye
+      - run: python3 scripts/bench_trace.py none out/nakedeye res ${{ matrix.share }} 6
