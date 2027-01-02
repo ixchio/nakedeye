@@ -160,16 +160,18 @@
   // Every distinct class="..." is a number (e._k), so "which elements have this class" is a look into a
   // table for each of them. The walking is the host's work: __find(root, rules, how, LIST), __up(node, stop).
   // A rule: [tag or an object of tags, class table, id, attribute, what else to ask]; 0 = anything goes.
-  var looks = [], lookOf = new Map(), tables = new Map(), IDS = new Set();
+  var looks = [], lookOf = new Map(), tables = new Map();
   function look(v) { var k = lookOf.get(v); if (k === undefined) { lookOf.set(v, k = looks.length); looks.push(" " + v.replace(/\s+/g, " ") + " "); } return k; }
   function hasClass(e, c) { return e._k !== undefined && looks[e._k].indexOf(" " + c + " ") >= 0; }
   function table(c) { var h = tables.get(c); if (!h) tables.set(c, h = { c: " " + c + " ", t: [], any: false }); return h; }
   function fresh(h) { for (var i = h.t.length; i < looks.length; i++) h.t.push(looks[i].indexOf(h.c) >= 0 ? (h.any = true) : 0); return h; }
   function mark(e, k, v) {
     if (k === "class") e._k = v === null ? undefined : look(v);
-    else if (k === "id") { edits++; if (v === null) e._n = undefined; else IDS.add(e._n = v); }
+    else if (k === "id") { edits++; if (v === null) e._n = undefined; else note(e._n = v, e); }
+    else if (k === "name" && v) note(v, e, true);
   }
-  var LIST = Object.create(Array.prototype, { item: { value: function (i) { return this[i] || null; }, writable: true, configurable: true } });
+  var LIST = Object.create(Array.prototype);
+  hide(LIST, "item", function (i) { return this[i] || null; }); hide(LIST, "namedItem", function (v) { return pick(this, v, true); });
   function NodeList() {}
   NodeList.prototype = LIST; hide(LIST, "constructor", NodeList);
   function list(a) { return Object.setPrototypeOf(a, LIST); }
@@ -318,12 +320,43 @@
   function named(t) { return function (e) { return e.localName === t; }; }
   // by id: the last answer is kept, and checked before it is used again
   function byId(root, id) {
-    if (!IDS.has(id)) return null;
+    if (!hasOwn.call(IDS, id)) return null;
     var seen = root._ids || (root._ids = new Map()), c = seen.get(id), r;
     if (c && (c.e ? c.e._n === id && __up(c.e, null) === root : c.n === edits)) return c.e;
     r = find(root, [[0, 0, id]], 1);
     seen.set(id, { e: r, n: edits });
     return r;
+  }
+
+  // What a page reaches by a name alone: `menu` is the element with id="menu", `document.login` the form of
+  // that name and `login.user` the field in it. IDS has every name there ever was; what stands behind the
+  // window's own things (see __named) asks the function it comes from what a name means now.
+  var CALLED = { __proto__: null, form: 1, img: 1, iframe: 1, embed: 1, object: 1 }, IDS = Object.create(function (v) {
+    if (v in EventTarget.prototype) return;
+    var x = byId(document, v);
+    if (!x || x.localName === "iframe") x = called(v) || x;
+    return x && x.localName === "iframe" && raw(x, "name") === v ? x.contentWindow : x || undefined;
+  });
+  function called(v) { return find(document, [[CALLED, 0, 0, "name", function (e) { return raw(e, "name") === v; }]], 1) || undefined; }
+  function alias(on, v, get) {
+    if (!(v in on)) Object.defineProperty(on, v, { get: get, set: function (x) { Object.defineProperty(this, v, { value: x, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+  }
+  function note(v, e, named) {
+    if (FIELDS[e.localName]) alias(FACES.form, v, function () { return pick(this.elements, v) || undefined; });
+    if (!named || CALLED[e.localName]) hide(IDS, v, 1);
+    if (named && CALLED[e.localName]) alias(document, v, function () { return called(v); });
+  }
+  // the one of these elements that has a name, or all of them if it is a group of buttons
+  function pick(a, v, one) {
+    a = a.filter(function (e) { return e._n === v || raw(e, "name") === v; });
+    if (one || a.length < 2) return a[0] || null;
+    Object.defineProperty(list(a), "value", { get: function () { return (a.filter(function (e) { return e.checked; })[0] || "").value || ""; }, set: function (v) { a.forEach(function (e) { if (e.value === v) e.checked = true; }); } });
+    return a;
+  }
+  function byName(a, groups) {
+    a.forEach(function (e) { [e._n, raw(e, "name")].forEach(function (v) { if (v && (!(v in a) || groups && hasOwn.call(a, v))) hide(a, v, v in a ? pick(a, v) : e); }); });
+    if (groups) hide(a, "namedItem", function (v) { return pick(a, v); });
+    return a;
   }
 
   class Parent {
@@ -429,7 +462,7 @@
     v = String(v);
     while (i < a.length && a[i][0] !== k) i++;
     if (i < a.length) { old = a[i][1]; a[i][1] = v; } else a.push([k, v]);
-    if (k === "id" || k === "class") mark(e, k, v);
+    if (k === "id" || k === "class" || k === "name") mark(e, k, v);
     if (watchers.length) tell("attributes", e, null, null, null, null, k, old);
     if (e._up) attrChanged(e, k, old, v);
     else if (k === "src" && e.localName === "script" && e.isConnected) runScript(e);
@@ -566,7 +599,7 @@ get type() {
     set selectedIndex(i) { this.options.forEach(function (o, j) { o.selected = i === j; }); }
     get selectedOptions() { return this.options.filter(function (o) { return o.selected; }); }
     get form() { var n = this.parentNode; while (n && n.localName !== "form") n = n.parentNode; if (!n && this.getAttribute("form")) n = document.getElementById(this.getAttribute("form")); return n || null; }
-    get elements() { var e = find(this, [[FIELDS]], 0); e.namedItem = function (n) { return e.filter(function (x) { return x.name === n || x.id === n; })[0] || null; }; e.forEach(function (x) { if (x.name && !(x.name in e)) e[x.name] = x; }); return e; }
+    get elements() { return byName(find(this, [[FIELDS]], 0), true); }
     get labels() { var id = this.id; return id ? find(document, [["label", 0, 0, "for", function (e) { return raw(e, "for") === id; }]], 0) : []; }
     get content() { if (this.localName !== "template") return this.getAttribute("content") || ""; if (!this._content) (this._content = document.createDocumentFragment())._i = -1; return this._content; } set content(v) { this.setAttribute("content", v); }
     get tabIndex() { var v = parseInt(raw(this, "tabindex")), n = this.localName; return v === v ? v : /^(button|iframe|input|object|select|textarea|audio|video|a|area)$/.test(n) && (n.charAt(0) !== "a" || n === "audio" || this.hasAttribute("href")) ? 0 : -1; }
@@ -639,7 +672,7 @@ get type() {
     get willValidate() { return true; },
     namedItem: function (n) { return this.options.filter(function (o) { return raw(o, "name") === n || o.id === n; })[0] || null; },
     item: function (i) { return this.options[i] || null; },
-    get length() { return (this.localName === "form" ? this.elements : this.options).length; },
+    get length() { if (this.localName !== "form") return this.options.length; var n = this.elements.length; places(n); return n; },
     set length(v) { this.options.slice(v).forEach(function (o) { o.remove(); }); },
     add: function (o, before) { put(this, o, (typeof before === "number" ? this.options[before] : before) || null); },
     get selectionStart() { return this.value.length; }, set selectionStart(v) {},
@@ -745,6 +778,9 @@ get type() {
   Object.keys(MOVED).forEach(function (w) { delete Element.prototype[w]; });
   MOVED = null;
   Object.assign(KINDS.HTMLMediaElement.prototype, { muted: false, volume: 1, playbackRate: 1, duration: NaN, ended: false, error: null, srcObject: null });
+  // form[0], form[1]...
+  function places(n) { for (var i = 0; i < n; i++) (function (i) { alias(FACES.form, i, function () { return this.elements[i]; }); })(i); }
+  places(8);
   hide(FACES.a, "toString", function () { return this.href; }); hide(FACES.area, "toString", FACES.a.toString);
   FACES.select.remove = function (i) { if (arguments.length) { i = this.options[i]; if (i) i.remove(); } else Node.prototype.remove.call(this); };
 
@@ -1065,8 +1101,8 @@ get type() {
     get domain() { return location.hostname; } get referrer() { return ""; }
     get cookie() { return __cookie(null); } set cookie(v) { __cookie(String(v)); }
     get defaultView() { return G; }
-    get forms() { return this.getElementsByTagName("form"); }
-    get images() { return this.getElementsByTagName("img"); }
+    get forms() { return byName(this.getElementsByTagName("form")); }
+    get images() { return byName(this.getElementsByTagName("img")); }
     get links() { return this.querySelectorAll("a[href],area[href]"); }
     get scripts() { return this.getElementsByTagName("script"); }
     get hidden() { return false; } get visibilityState() { return "visible"; }
@@ -1981,7 +2017,7 @@ get type() {
     Object.keys(o).forEach(function (n) { var f = Object.getOwnPropertyDescriptor(o, n).value; if (typeof f === "function") { p[n] = f; delete o[n]; } });
     Object.setPrototypeOf(o, p);
   });
-  (W.Window = function () {}).prototype = Object.create(EventTarget.prototype); Object.setPrototypeOf(G, W.Window.prototype);
+  (W.Window = function () {}).prototype = Object.create(__named(IDS, EventTarget.prototype)); Object.setPrototypeOf(G, W.Window.prototype);
   // what Object.prototype.toString says of things: pages tell a list or an element from a plain object by it
   Object.keys(W).forEach(function (k) { var p = typeof W[k] === "function" && W[k].prototype; if (p && !hasOwn.call(p, Symbol.toStringTag)) hide(p, Symbol.toStringTag, k); });
   hide(G, Symbol.toStringTag, "Window");
@@ -1997,7 +2033,7 @@ get type() {
   })(Date);
 
   // ---------------- host entry points ----------------
-  G.__kit = KIT = [HTMLElement.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, FACES, NONE, look, function (id) { edits++; IDS.add(id); }, attach, SVGElement.prototype, DRAWN];
+  G.__kit = KIT = [HTMLElement.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, FACES, NONE, look, note, attach, SVGElement.prototype, DRAWN, IDS];
   G.__load = function (top, n) {
     var html = top.filter(function (n) { return n.localName === "html"; })[0];
     ids = Math.max(ids, n); html.parentNode = document; document.childNodes = [html]; document._e = null; LATER = [];

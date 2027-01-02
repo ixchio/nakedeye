@@ -6,6 +6,7 @@ use rquickjs::qjs::*;
 use rquickjs::{Array, Ctx};
 use std::collections::HashMap;
 use std::ffi::c_int;
+use std::ptr::null_mut;
 
 /// What dom.js keeps on its nodes: children, kind, tag, class (as a number), id, attributes, parent,
 /// number, place among its siblings, text, what a <template> holds, whether a script has run.
@@ -21,7 +22,7 @@ fn atom(c: *mut JSContext, s: &str) -> JSAtom {
 struct Maker<'a> {
     c: *mut JSContext,
     names: [JSAtom; NAMES.len()],
-    kit: [JSValue; 11],
+    kit: [JSValue; 12],
     id: i32,
     base: i32,
     piece: bool,
@@ -118,8 +119,22 @@ impl<'a> Maker<'a> {
         self.put(e, 3, class);
         let id = n.attr("id").map_or(JS_UNDEFINED, |v| self.text(v));
         self.put(e, 4, id);
-        if n.attr("id").is_some() {
-            self.call(7, &mut [id]);
+        if let Some(v) = n.attr("id") {
+            unsafe {
+                let a = atom(self.c, v);
+                JS_DefinePropertyValue(self.c, self.kit[11], a, JS_TRUE, JS_PROP_C_W_E as c_int);
+                JS_FreeAtom(self.c, a);
+            }
+        }
+        // these are reached by their names too, as in document.login.user
+        if matches!(n.tag.as_str(), "input" | "select" | "textarea" | "button" | "fieldset" | "output" | "form" | "img" | "iframe" | "embed" | "object") {
+            for (k, by) in [("id", JS_FALSE), ("name", JS_TRUE)] {
+                if let Some(v) = n.attr(k) {
+                    let v = self.text(v);
+                    self.call(7, &mut [v, e, by]);
+                    unsafe { JS_FreeValue(self.c, v) };
+                }
+            }
         }
         if n.tag == "script" {
             self.put(e, 11, JS_TRUE);
@@ -160,7 +175,7 @@ impl<'a> Maker<'a> {
 /// markup keeps every space, which frameworks count on when they walk it. drawn: it goes into a drawing.
 pub fn grow(ctx: &Ctx, doc: &Doc, piece: bool, drawn: bool, kit: &Array, ids: i32, out: &Array) -> i32 {
     let c = ctx.as_raw().as_ptr();
-    let kit: [V; 11] = std::array::from_fn(|i| V(c, unsafe { JS_GetPropertyUint32(c, kit.as_raw(), i as u32) }));
+    let kit: [V; 12] = std::array::from_fn(|i| V(c, unsafe { JS_GetPropertyUint32(c, kit.as_raw(), i as u32) }));
     let names = NAMES.map(|n| atom(c, n));
     let mut m = Maker { c, names, kit: std::array::from_fn(|i| kit[i].1), id: ids + if piece { 0 } else { doc.nodes.len() as i32 }, base: ids, piece, doc, classes: HashMap::new() };
     let mut n = 0;
@@ -379,13 +394,48 @@ unsafe extern "C" fn blank(c: *mut JSContext, _: JSValue, argc: c_int, argv: *mu
     }
 }
 
-/// Gives a page's engine __find, __up and __blank.
+/// What the window has by the name of an element. This stands behind everything else the window has; `o` was
+/// made with the list of all names there ever were, and the list comes from the function that knows what
+/// a name means now.
+unsafe extern "C" fn named(c: *mut JSContext, d: *mut JSPropertyDescriptor, o: JSValue, a: JSAtom) -> c_int {
+    unsafe {
+        let ids = JS_MKPTR(JS_TAG_OBJECT, JS_GetAnyOpaque(o, &mut 0));
+        if JS_GetOwnProperty(c, null_mut(), ids, a) <= 0 {
+            return 0;
+        }
+        let (f, name) = (V(c, JS_GetPrototype(c, ids)), V(c, JS_AtomToString(c, a)));
+        let v = JS_Call(c, f.1, JS_UNDEFINED, 1, [name.1].as_mut_ptr());
+        if !JS_IsObject(v) {
+            return if JS_IsException(v) { -1 } else { 0 };
+        }
+        match d.as_mut() {
+            Some(d) => *d = JSPropertyDescriptor { flags: (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE) as c_int, value: v, getter: JS_UNDEFINED, setter: JS_UNDEFINED },
+            None => JS_FreeValue(c, v),
+        }
+        1
+    }
+}
+
+/// __named(list, prototype): an object that answers as above.
+unsafe extern "C" fn by_name(c: *mut JSContext, _: JSValue, _: c_int, args: *mut JSValue, _: c_int, _: *mut JSValue) -> JSValue {
+    static HOOKS: JSClassExoticMethods = JSClassExoticMethods { get_own_property: Some(named), get_own_property_names: None, delete_property: None, define_own_property: None, has_property: None, get_property: None, set_property: None };
+    unsafe {
+        let (rt, mut id) = (JS_GetRuntime(c), 0);
+        JS_NewClassID(rt, &mut id);
+        JS_NewClass(rt, id, &JSClassDef { class_name: c"Window".as_ptr(), finalizer: None, gc_mark: None, call: None, exotic: &raw const HOOKS as *mut _ });
+        let o = JS_NewObjectProtoClass(c, *args.add(1), id);
+        JS_SetOpaque(o, JS_VALUE_GET_PTR(*args));
+        o
+    }
+}
+
+/// Gives a page's engine __find, __up, __blank and __named.
 pub fn install(ctx: &Ctx) {
     let c = ctx.as_raw().as_ptr();
     unsafe {
         let mut names = NAMES.map(|n| JS_MKVAL(JS_TAG_INT, atom(c, n) as i32));
         let g = V(c, JS_GetGlobalObject(c));
-        for (name, f, args) in [(c"__find", Some(find as _), 4), (c"__up", Some(up as _), 2), (c"__blank", Some(blank as _), 5)] {
+        for (name, f, args) in [(c"__find", Some(find as _), 4), (c"__up", Some(up as _), 2), (c"__blank", Some(blank as _), 5), (c"__named", Some(by_name as _), 2)] {
             let f: JSCFunctionData = f;
             JS_SetPropertyStr(c, g.1, name.as_ptr(), JS_NewCFunctionData(c, f, args, 0, names.len() as c_int, names.as_mut_ptr()));
         }
