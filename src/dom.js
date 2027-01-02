@@ -41,6 +41,7 @@
     composedPath() { var p = [], n = this.target; while (n) { p.push(n); n = n.parentNode; } p.push(G); return p; }
     initEvent(t, b, c) { this.type = t; this.bubbles = b; this.cancelable = c; }
   }
+  ["UI", "Mouse", "Keyboard"].forEach(function (k) { Event.prototype["init" + k + "Event"] = Event.prototype.initEvent; });
   class CustomEvent extends Event { initCustomEvent(t, b, c, d) { this.initEvent(t, b, c); this.detail = d; } }
   class Target {
     addEventListener(t, f, o) {
@@ -100,7 +101,7 @@
   }
   function beside(n, by) { var p = n.parentNode, i, s; if (!p) return null; i = at(p, n) + by; s = p.childNodes[i]; if (!s) return null; s._i = i; return s; }
   function empty(n) { var k = n.childNodes, old = k.slice(), i = 0; for (k.length = 0; i < old.length; i++) old[i].parentNode = null; if (n._e) n._e.length = 0; return old; }
-  function words(n) { for (var s = "", k = n.childNodes, i = 0, c; i < k.length; i++) { c = k[i]; if (c.nodeType !== 8) s += c.nodeType === 3 ? c.data : words(c); } return s; }
+  function words(n) { for (var s = "", k = n.childNodes, i = 0, c; i < k.length; i++) { c = k[i]; if (c.nodeType !== 8) s += c.nodeType === 3 ? c._d : words(c); } return s; }
   function path(n) { var p = []; for (; n; n = n.parentNode) p.push(n); return p; }
   // an attribute by its exact, lower-case name
   function raw(e, k) { for (var a = e._a, i = 0; i < a.length; i++) if (a[i][0] === k) return a[i][1]; return null; }
@@ -160,9 +161,12 @@
     return c;
   }
   function clear(p) { var old = empty(p); if (watchers.length && old.length) tell("childList", p, null, old); }
-  function puts(p, a, ref) { for (var i = 0; i < a.length; i++) put(p, a[i] && a[i].nodeType ? a[i] : new Text(a[i]), ref); }
+  function puts(p, a, ref) { for (var i = 0; i < a.length; i++) put(p, a[i] && a[i].nodeType ? a[i] : text(a[i]), ref); }
+  // elements, texts and comments are made by the host, with what every node has as fields of its own
+  function text(d) { return __blank(Text.prototype, 3, ++ids, String(d), NONE); }
+  function comment(d) { return __blank(Comment.prototype, 8, ++ids, String(d), NONE); }
   class Node {
-    constructor(t) { this.nodeType = t; this.parentNode = null; this._id = ++ids; this._i = 0; this.childNodes = []; }
+    get nodeName() { var t = this.nodeType; return t === 1 ? this.tagName : t === 3 ? "#text" : t === 8 ? "#comment" : t === 9 ? "#document" : "#document-fragment"; }
     get parentElement() { var p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
     get firstChild() { return this.childNodes[0] || null; }
     get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
@@ -170,7 +174,7 @@
     get previousElementSibling() { var n = this.previousSibling; while (n && n.nodeType !== 1) n = n.previousSibling; return n; }
     get nextSibling() { return beside(this, 1); }
     get previousSibling() { return beside(this, -1); }
-    get ownerDocument() { return document; }
+    get ownerDocument() { return this.nodeType === 9 ? null : document; }
     get isConnected() { return __up(this, null) === document; }
     getRootNode(o) { var n = this; while (n.parentNode && !(n.mode && !(o && o.composed))) n = n.parentNode; return n; }
     hasChildNodes() { return this.childNodes.length > 0; }
@@ -187,19 +191,19 @@
     prepend() { puts(this, arguments, this.firstChild); }
     replaceChildren() { clear(this); puts(this, arguments, null); }
     get textContent() {
-      if (this.nodeType === 3 || this.nodeType === 8) return this.data;
+      if (this.nodeType === 3 || this.nodeType === 8) return this._d;
       return words(this);
     }
     set textContent(v) {
-      if (this.nodeType === 3 || this.nodeType === 8) { this.nodeValue = v; return; }
-      clear(this); if (v !== "" && v != null) put(this, new Text(v), null);
+      if (this.nodeType === 3 || this.nodeType === 8) { this.data = v; return; }
+      clear(this); if (v !== "" && v != null) put(this, text(v), null);
     }
-    get nodeValue() { return this.nodeType === 1 ? null : this.data; }
-    set nodeValue(v) { if (this.nodeType === 1) return; shown++; this.data = v == null ? "" : String(v); if (watchers.length) tell("characterData", this); }
+    get nodeValue() { var v = this._d; return v === undefined ? null : v; }
+    set nodeValue(v) { if (this._d !== undefined) this.data = v; }
     cloneNode(deep) {
       var n;
-      if (this.nodeType === 3) return document.createTextNode(this.data);
-      if (this.nodeType === 8) return document.createComment(this.data);
+      if (this.nodeType === 3) return text(this._d);
+      if (this.nodeType === 8) return comment(this._d);
       if (this.nodeType === 11) n = document.createDocumentFragment();
       else { n = make(this.localName, !registry[this.localName] && Object.getPrototypeOf(this)); n._ns = this._ns; n._started = this._started; n._a = this._a.map(function (a) { return [a[0], a[1]]; }); n._k = this._k; n._n = this._n; if ("_v" in this) n._v = this._v; if (this._content) n._content = this._content.cloneNode(true); }
       if (deep) this.childNodes.forEach(function (c, i) { c = c.cloneNode(true); c.parentNode = n; c._i = i; n.childNodes.push(c); });
@@ -217,27 +221,31 @@
     isEqualNode(o) { return o && o.outerHTML === this.outerHTML; }
     isSameNode(o) { return o === this; }
   }
+  class CharacterData {
+    get data() { return this._d; }
+    set data(v) { shown++; this._d = v == null ? "" : String(v); if (watchers.length) tell("characterData", this); }
+    get length() { return this._d.length; }
+    appendData(s) { this.data += s; }
+    insertData(o, s) { this.replaceData(o, 0, s); }
+    deleteData(o, n) { this.replaceData(o, n, ""); }
+    replaceData(o, n, s) { this.data = this._d.slice(0, o) + s + this._d.slice(o + n); }
+    substringData(o, n) { return this._d.slice(o, o + n); }
+  }
   class Text {
-    constructor(d) { this.nodeType = 3; this.parentNode = null; this._id = ++ids; this._i = 0; this.childNodes = NONE; this.data = String(d); }
-    get nodeName() { return "#text"; }
-    get wholeText() { return this.data; }
-    get length() { return this.data.length; }
+    constructor(d) { return text(d === undefined ? "" : d); }
+    get wholeText() { return this._d; }
+    splitText(o) { var t = text(this._d.slice(o)); this.data = this._d.slice(0, o); if (this.parentNode) put(this.parentNode, t, this.nextSibling); return t; }
   }
   class Comment {
-    constructor(d) { this.nodeType = 8; this.parentNode = null; this._id = ++ids; this._i = 0; this.childNodes = NONE; this.data = String(d); }
-    get nodeName() { return "#comment"; }
+    constructor(d) { return comment(d === undefined ? "" : d); }
   }
-  under(Node, Target); under(Text, Node); under(Comment, Node);
-
-  var CHARS = {
-    appendData: function (s) { this.data += s; },
-    insertData: function (o, s) { this.replaceData(o, 0, s); },
-    deleteData: function (o, n) { this.replaceData(o, n, ""); },
-    replaceData: function (o, n, s) { this.data = this.data.slice(0, o) + s + this.data.slice(o + n); },
-    substringData: function (o, n) { return this.data.slice(o, o + n); },
-  };
-  Object.assign(Text.prototype, CHARS); Object.assign(Comment.prototype, CHARS);
-  Text.prototype.splitText = function (o) { var t = new Text(this.data.slice(o)); this.data = this.data.slice(0, o); if (this.parentNode) put(this.parentNode, t, this.nextSibling); return t; };
+  under(Node, Target); under(CharacterData, Node); under(Text, CharacterData); under(Comment, CharacterData);
+  // Scripts that clean markup borrow getters from Node, so that a page can't fool them. Each gives the
+  // field of the same name, which hides it otherwise.
+  function field(C, k) {
+    Object.defineProperty(C.prototype, k, { configurable: true, enumerable: true, get: function () { return hasOwn.call(this, k) ? this[k] : null; }, set: noop });
+  }
+  ["nodeType", "parentNode", "childNodes"].forEach(function (k) { field(Node, k); });
   function noop() {}
 
   var ANY = [[]];
@@ -256,7 +264,8 @@
   }
 
   class Parent {
-    constructor(t) { this.nodeType = t; this.parentNode = null; this._id = ++ids; this._i = 0; this.childNodes = []; }
+    nodeType; parentNode = null; _id = ++ids; _i = 0; childNodes = [];
+    constructor(t) { this.nodeType = t; }
     get children() { return elems(this); }
     get childElementCount() { return elems(this).length; }
     get firstElementChild() { return elems(this)[0] || null; }
@@ -289,7 +298,6 @@
 
   class DocumentFragment extends Parent {
     constructor() { super(11); }
-    get nodeName() { return "#document-fragment"; }
     getElementById(id) { return byId(this, String(id)); }
     get innerHTML() { return this.childNodes.map(ser).join(""); }
     set innerHTML(h) { clear(this); puts(this, build(h, 1), null); }
@@ -369,21 +377,17 @@
     if (e._up) attrChanged(e, k, old, null);
   }
   var UPPER = Object.create(null), FIELDS = { __proto__: null, input: 1, select: 1, textarea: 1, button: 1, fieldset: 1, output: 1 };
-  function fill(e, tag) { e.nodeType = 1; e.parentNode = null; e._id = ++ids; e._i = 0; e.childNodes = []; e.localName = tag; e._a = []; e._k = e._n = undefined; }
-  function Blank(tag) { fill(this, tag); }
-  function make(tag, P) { Blank.prototype = P || FACES[tag] || HTMLElement.prototype; return new Blank(tag); }
+  function make(tag, P) { return __blank(P || FACES[tag] || HTMLElement.prototype, 1, ++ids, tag); }
   // Everything elements can do. What only some of them can moves on to those, see KINDS.
   class Element extends Parent {
     constructor() {
-      super(1);
       // a custom element's class calls super(): hand it the element being upgraded or created
       if (upgrading) { var u = upgrading; upgrading = null; return u; }
       var tag = creating; creating = null;
       for (var k in registry) if (!tag && registry[k].ctor === new.target) tag = k;
-      fill(this, tag || "unknown");
+      return make(tag || "unknown", new.target.prototype);
     }
     get tagName() { var t = this.localName; return UPPER[t] || (UPPER[t] = t.toUpperCase()); }
-    get nodeName() { return this.tagName; }
     get attributes() {
       var e = this, a = list(this._a.map(function (a) { return attribute(a[0], a[1], e); }));
       a.forEach(function (x) { x._in = a; if (!(x.name in a)) a[x.name] = x; });
@@ -505,6 +509,7 @@ get type() {
       if ((this.localName === "button" && t === "submit") || (this.localName === "input" && (t === "submit" || t === "image"))) { var fm = this.form; if (fm) submitForm(fm, this, true); }
     }
   }
+  field(Element, "localName");
   "protocol host hostname port pathname search hash origin".split(" ").forEach(function (k) {
     Object.defineProperty(Element.prototype, k, { configurable: true,
       get: function () { var h = raw(this, "href"); if (h === null) return k === "protocol" ? ":" : ""; var p = urlOf(__join(loc.href, h)); return p ? p[k] : ""; },
@@ -708,10 +713,10 @@ get type() {
     setEndBefore(n) { this.setEnd(n.parentNode, indexIn(n)); }
     setEndAfter(n) { this.setEnd(n.parentNode, indexIn(n) + 1); }
     selectNode(n) { this.setStartBefore(n); this.setEndAfter(n); }
-    selectNodeContents(n) { this.setStart(n, 0); this.setEnd(n, n.nodeType === 3 ? n.data.length : n.childNodes.length); }
+    selectNodeContents(n) { this.setStart(n, 0); this.setEnd(n, n.nodeType === 3 ? n._d.length : n.childNodes.length); }
     collapse(toStart) { if (toStart) this.setEnd(this.startContainer, this.startOffset); else this.setStart(this.endContainer, this.endOffset); }
     cloneRange() { return Object.assign(new Range(), this); }
-    toString() { var n = this.startContainer; return n === this.endContainer && n.nodeType === 3 ? n.data.slice(this.startOffset, this.endOffset) : ""; }
+    toString() { var n = this.startContainer; return n === this.endContainer && n.nodeType === 3 ? n._d.slice(this.startOffset, this.endOffset) : ""; }
     detach() {}
     createContextualFragment(h) { var f = new DocumentFragment(); puts(f, live(build(h, 1)), null); return f; }
     getBoundingClientRect() { return Element.prototype.getBoundingClientRect(); }
@@ -905,8 +910,8 @@ get type() {
   function build(html, piece) { var out = []; ids = __parse(String(html), piece, KIT, ids, out); return out; }
   function live(ns) { ns.forEach(function (n) { if (n.nodeType === 1) { if (n.localName === "script") n._started = false; live(n.childNodes); } }); return ns; }
   function ser(n) {
-    if (n.nodeType === 3) return n.parentNode && RAW.test(n.parentNode.localName) ? n.data : esc(n.data);
-    if (n.nodeType === 8) return "<!--" + n.data + "-->";
+    if (n.nodeType === 3) return n.parentNode && RAW.test(n.parentNode.localName) ? n._d : esc(n._d);
+    if (n.nodeType === 8) return "<!--" + n._d + "-->";
     if (n.nodeType === 11) return n.childNodes.map(ser).join("");
     var s = "<" + n.localName;
     n._a.forEach(function (a) { s += " " + a[0] + '="' + esc(a[1], true) + '"'; });
@@ -919,7 +924,6 @@ get type() {
   // ---------------- document ----------------
   class Document extends Parent {
     constructor() { super(9); this.readyState = "loading"; this.currentScript = null; this.activeElement = null; }
-    get nodeName() { return "#document"; }
     get documentElement() { return elems(this)[0] || null; }
     get head() { var h = this.documentElement; return h && elems(h).find(named("head")) || null; }
     get body() { var h = this.documentElement; return h && elems(h).find(function (e) { return e.localName === "body" || e.localName === "frameset"; }) || null; } set body(v) { var b = this.body; if (b && v !== b) b.parentNode.replaceChild(v, b); }
@@ -946,10 +950,10 @@ get type() {
       return make(t);
     }
     createElementNS(ns, t) { var k = String(t).toLowerCase(), e = ns === SVG ? make(k, DRAWN[k] || SVGElement.prototype) : this.createElement(t); if (ns) e._ns = ns; return e; }
-    createTextNode(d) { return new Text(d); }
-    createComment(d) { return new Comment(d); }
+    createTextNode(d) { return text(d); }
+    createComment(d) { return comment(d); }
     createDocumentFragment() { return new DocumentFragment(); }
-    createEvent() { return new Event(""); }
+    createEvent(k) { return new (/^custom/i.test(k) ? CustomEvent : Event)(""); }
     createRange() { return new Range(); }
     createAttribute(n) { return attribute(String(n).toLowerCase(), "", null); }
     createTreeWalker(root, show, filter) {
@@ -1453,7 +1457,7 @@ get type() {
   }
 
   // ---------------- window ----------------
-  var loc = { href: __url };
+  var loc = { href: __url }, crumbs = __cookie(null);
   // the parts of an address, or null when it is none
   var urls = new Map();
   function urlOf(s) {
@@ -1481,7 +1485,8 @@ get type() {
   var location = {
     get href() { return loc.href; }, set href(v) { visit(__join(loc.href, String(v))); },
     assign: function (v) { visit(__join(loc.href, String(v))); }, replace: function (v) { visit(__join(loc.href, String(v))); },
-    reload: function () {}, toString: function () { return loc.href; },
+    // the same page again only makes sense once a script got a cookie, as the "is this a browser" pages do
+    reload: function () { if (__cookie(null) !== crumbs) navTo = loc.href; }, toString: function () { return loc.href; },
     get origin() { return parts().origin; },
   };
   // (what is stored sits on the thing itself, as pages also read localStorage.name)
@@ -1823,7 +1828,7 @@ get type() {
   Object.assign(W, KINDS);
   W.Image.prototype = FACES.img; W.Audio.prototype = FACES.audio; W.Option.prototype = FACES.option;
   W.HTMLScriptElement.supports = function (t) { return t === "classic" || t === "module" || t === "importmap"; };
-  W.CharacterData = Node; W.DOMTokenList = ClassList; W.MutationRecord = Change; W.DOMStringMap = W.CSSStyleDeclaration = W.CSSRule = W.CSSStyleRule = W.StyleSheet = W.MediaList = W.DOMRect = W.DOMRectReadOnly = W.FileList = W.DataTransfer = W.TreeWalker = W.NodeIterator = W.DocumentType = W.MessagePort = W.IDBRequest = W.IDBDatabase = W.IDBTransaction = W.IDBObjectStore = W.IDBIndex = W.IDBCursor = function () {};
+  W.CharacterData = CharacterData; W.DOMTokenList = ClassList; W.MutationRecord = Change; 
   "Touch Wheel Drag Toggle Command DeviceMotion DeviceOrientation Clipboard Animation Transition Submit PromiseRejection BeforeUnload Storage Composition Close MediaQueryList PageTransition SecurityPolicyViolation".split(" ").forEach(function (n) { W[n + "Event"] = Event; });
   "ELEMENT ATTRIBUTE TEXT CDATA_SECTION ENTITY_REFERENCE ENTITY PROCESSING_INSTRUCTION COMMENT DOCUMENT DOCUMENT_TYPE DOCUMENT_FRAGMENT".split(" ").forEach(function (n, i) { Node[n + "_NODE"] = Node.prototype[n + "_NODE"] = i + 1; });
   "DISCONNECTED PRECEDING FOLLOWING CONTAINS CONTAINED_BY IMPLEMENTATION_SPECIFIC".split(" ").forEach(function (n, i) { n = "DOCUMENT_POSITION_" + n; Node[n] = Node.prototype[n] = 1 << i; });
@@ -1831,7 +1836,7 @@ get type() {
   W.PerformanceObserver.supportedEntryTypes = [];
   W.webkitURL = URL; W.WebKitMutationObserver = W.MutationObserver; W.clientInformation = W.navigator;
   // names that pages test things against, or hang their own additions on
-  ("MathMLElement SVGAnimatedString ElementInternals ValidityState StaticRange RadioNodeList HTMLFormControlsCollection DOMStringList TimeRanges CanvasRenderingContext2D PerformanceEntry PerformanceResourceTiming PerformanceNavigationTiming ResizeObserverEntry IntersectionObserverEntry DOMImplementation NamedNodeMap Attr Selection").split(" ").forEach(function (n) { W[n] = function () {}; });
+  ("MathMLElement SVGAnimatedString ElementInternals ValidityState StaticRange RadioNodeList HTMLFormControlsCollection DOMStringList TimeRanges CanvasRenderingContext2D PerformanceEntry PerformanceResourceTiming PerformanceNavigationTiming PerformanceMark PerformanceMeasure PerformanceObserverEntryList ResizeObserverEntry IntersectionObserverEntry DOMImplementation NamedNodeMap Attr Selection DOMStringMap CSSStyleDeclaration CSSRule CSSStyleRule CSSRuleList CSSGroupingRule CSSConditionRule CSSMediaRule CSSSupportsRule CSSKeyframesRule CSSKeyframeRule CSSFontFaceRule CSSImportRule StyleSheet StyleSheetList MediaList DOMRect DOMRectReadOnly FileList DataTransfer TreeWalker NodeIterator DocumentType XMLDocument CDATASection ProcessingInstruction HTMLAllCollection HTMLOptionsCollection AbstractRange MessagePort MediaQueryList MediaError TextTrack TextTrackList TextTrackCueList PluginArray Plugin MimeTypeArray MimeType SVGLength SVGPoint SVGMatrix SVGRect SVGTransform SVGNumber IDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor").split(" ").forEach(function (n) { W[n] = function () {}; });
   W.IntersectionObserverEntry.prototype.intersectionRatio = 0; W.IntersectionObserverEntry.prototype.isIntersecting = false;
   // one of a kind: each gets a prototype, where pages look for its functions and hang theirs
   ["History", "Navigator", "Screen", "Performance", "Crypto", "Location"].forEach(function (k) {

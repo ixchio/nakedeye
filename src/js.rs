@@ -475,7 +475,7 @@ struct Names<'js> {
 impl<'js> Names<'js> {
     fn new(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
         let a = |s: &str| Atom::from_str(ctx.clone(), s);
-        Ok(Names { kind: a("nodeType")?, data: a("data")?, tag: a("localName")?, attrs: a("_a")?, kids: a("childNodes")?, root: a("_sr")?, marks: ctx.globals().get("__marks")?, inside: ctx.globals().get("__inside")? })
+        Ok(Names { kind: a("nodeType")?, data: a("_d")?, tag: a("localName")?, attrs: a("_a")?, kids: a("childNodes")?, root: a("_sr")?, marks: ctx.globals().get("__marks")?, inside: ctx.globals().get("__inside")? })
     }
 }
 

@@ -9,7 +9,7 @@ use std::ffi::c_int;
 
 /// What dom.js keeps on its nodes: children, kind, tag, class (as a number), id, attributes, parent,
 /// number, place among its siblings, text, what a <template> holds, whether a script has run.
-const NAMES: [&str; 12] = ["childNodes", "nodeType", "localName", "_k", "_n", "_a", "parentNode", "_id", "_i", "data", "_content", "_started"];
+const NAMES: [&str; 12] = ["childNodes", "nodeType", "localName", "_k", "_n", "_a", "parentNode", "_id", "_i", "_d", "_content", "_started"];
 
 fn atom(c: *mut JSContext, s: &str) -> JSAtom {
     unsafe { JS_NewAtomLen(c, s.as_ptr().cast(), s.len() as _) }
@@ -347,13 +347,44 @@ unsafe extern "C" fn up(c: *mut JSContext, _: JSValue, argc: c_int, argv: *mut J
     n.copy()
 }
 
-/// Gives a page's engine __find and __up.
+/// __blank(prototype, kind, number, tag or text, children of a text): an empty element, a text or a
+/// comment. (An assignment to a new field in a script first looks for a setter in all the prototypes.)
+unsafe extern "C" fn blank(c: *mut JSContext, _: JSValue, argc: c_int, argv: *mut JSValue, _: c_int, names: *mut JSValue) -> JSValue {
+    if argc < 4 {
+        return JS_UNDEFINED;
+    }
+    unsafe {
+        let arg = |i| *argv.add(i);
+        let o = JS_NewObjectProto(c, arg(0));
+        let put = |i, v| {
+            JS_DefinePropertyValue(c, o, JS_VALUE_GET_INT(*names.add(i)) as JSAtom, v, (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE | JS_PROP_ENUMERABLE) as c_int);
+        };
+        let last = JS_DupValue(c, arg(3));
+        put(1, arg(1));
+        put(6, JS_NULL);
+        put(7, arg(2));
+        put(8, JS_MKVAL(JS_TAG_INT, 0));
+        if argc > 4 {
+            put(0, JS_DupValue(c, arg(4)));
+            put(9, last);
+        } else {
+            put(2, last);
+            put(5, JS_NewArray(c));
+            put(3, JS_UNDEFINED);
+            put(4, JS_UNDEFINED);
+            put(0, JS_NewArray(c));
+        }
+        o
+    }
+}
+
+/// Gives a page's engine __find, __up and __blank.
 pub fn install(ctx: &Ctx) {
     let c = ctx.as_raw().as_ptr();
     unsafe {
         let mut names = NAMES.map(|n| JS_MKVAL(JS_TAG_INT, atom(c, n) as i32));
         let g = V(c, JS_GetGlobalObject(c));
-        for (name, f, args) in [(c"__find", Some(find as _), 4), (c"__up", Some(up as _), 2)] {
+        for (name, f, args) in [(c"__find", Some(find as _), 4), (c"__up", Some(up as _), 2), (c"__blank", Some(blank as _), 5)] {
             let f: JSCFunctionData = f;
             JS_SetPropertyStr(c, g.1, name.as_ptr(), JS_NewCFunctionData(c, f, args, 0, names.len() as c_int, names.as_mut_ptr()));
         }
