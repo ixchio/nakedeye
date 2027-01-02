@@ -13,8 +13,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: macos-latest, target: aarch64-apple-darwin }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -32,12 +30,18 @@ jobs:
         run: |
           sed -i.bak 's/^limit=2000000/limit=3000000/' scripts/build-small.sh
           scripts/build-small.sh ${{ matrix.target }} out/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK" -A6
-      - shell: bash
+      - shell: pwsh
         run: |
-          b=out/nakedeye; $b --version
-          for u in https://pypi.org/project/requests/ https://github.com/ixchio/nakedeye https://nodejs.org/en https://crates.io/crates/serde https://www.wikipedia.org/ https://huggingface.co/ https://letsencrypt.org/ https://www.cloudflare.com/ https://www.microsoft.com/ https://www.apple.com/; do
-            $b $u > page.txt; echo "== $? $u $(wc -c < page.txt) $(sed -n 2p page.txt | head -c 80)"
-          done
-          for s in "pypi https://pypi.org/project/requests/" "github https://github.com/ixchio/nakedeye" "node https://nodejs.org/en"; do set -- $s
-            printf 'open %s\nshot %s.png\n' $2 $1 | $b | tail -2; ls -l $1.png
-          done
+          curl.exe -sLO https://github.com/ixchio/nakedeye/releases/download/v0.4.1/nakedeye-x86_64-pc-windows-msvc.exe
+          Get-ChildItem *.exe, out | Select-Object Name, Length
+          Copy-Item out/nakedeye new.exe; Copy-Item out/nakedeye big.exe; Copy-Item nakedeye-x86_64-pc-windows-msvc.exe old.exe
+          $edit = (Get-ChildItem "C:/Program Files/Microsoft Visual Studio","C:/Program Files (x86)/Microsoft Visual Studio" -Recurse -Filter editbin.exe -ErrorAction SilentlyContinue | Where-Object FullName -match "Hostx64.x64" | Select-Object -First 1).FullName
+          & $edit /STACK:8388608 big.exe
+          foreach ($u in "https://pypi.org/project/requests/","https://github.com/ixchio/nakedeye","https://nodejs.org/en","https://crates.io/crates/serde","https://www.wikipedia.org/","https://huggingface.co/","https://letsencrypt.org/") {
+            foreach ($b in "old","new","big") {
+              & "./$b.exe" $u > "$b.txt" 2> "$b.err"
+              "== $b $u exit 0x{0:X} {1} bytes" -f $LASTEXITCODE, (Get-Item "$b.txt").Length
+              Get-Content "$b.err" -TotalCount 3
+            }
+          }
+          exit 0
