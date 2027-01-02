@@ -1,6 +1,6 @@
 name: site check
 
-# Temporary, on this branch only: where the time goes, moment by moment.
+# Temporary, on this branch only: which functions take the time.
 on:
   push:
     branches: [real-sites]
@@ -8,11 +8,11 @@ on:
 permissions: {}
 
 jobs:
-  sites:
+  prof:
     strategy:
       fail-fast: false
       matrix:
-        share: [0, 1, 2, 3, 4, 5]
+        share: [0, 1, 2]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -22,9 +22,11 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: get the released build and build this one
+      - name: build with names
         run: |
-          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools time) > /dev/null
+          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools linux-tools-common linux-tools-$(uname -r)) > /dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version
           rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
-          scripts/build-small.sh x86_64-unknown-linux-musl out/nakedeye
-      - run: python3 scripts/bench_trace.py none out/nakedeye res ${{ matrix.share }} 6
+          CARGO_PROFILE_RELEASE_STRIP=none scripts/build-small.sh x86_64-unknown-linux-musl || ls -la target/x86_64-unknown-linux-musl/release/nakedeye
+      - run: python3 scripts/bench_prof.py target/x86_64-unknown-linux-musl/release/nakedeye ${{ matrix.share }} 3
