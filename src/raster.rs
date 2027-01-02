@@ -410,6 +410,33 @@ impl Mask {
 
 /// Three averages in each direction come close to the bell curve.
 pub fn blur(f: &mut [f32], w: usize, h: usize, parts: usize, sigma: f32) {
+    // what gets very soft is done with fewer pixels, which looks the same and takes a fraction of the time
+    if sigma >= 12.0 && w > 8 && h > 8 {
+        let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+        let mut small = vec![0.0f32; half_w * half_h * parts];
+        for y in 0..half_h {
+            let (a, b) = (2 * y * w * parts, (2 * y + 1).min(h - 1) * w * parts);
+            for x in 0..half_w {
+                let (l, r) = (2 * x * parts, (2 * x + 1).min(w - 1) * parts);
+                for c in 0..parts {
+                    small[(y * half_w + x) * parts + c] = (f[a + l + c] + f[a + r + c] + f[b + l + c] + f[b + r + c]) / 4.0;
+                }
+            }
+        }
+        // (taking four pixels together is a small blur already, and so is going back)
+        blur(&mut small, half_w, half_h, parts, (sigma * sigma / 4.0 - 0.25).sqrt());
+        for (y, row) in f.chunks_mut(w * parts).enumerate() {
+            let (a, b) = (y / 2, if y % 2 == 1 { (y / 2 + 1).min(half_h - 1) } else { (y / 2).saturating_sub(1) });
+            let (a, b) = (&small[a * half_w * parts..], &small[b * half_w * parts..]);
+            for (x, px) in row.chunks_mut(parts).enumerate() {
+                let (l, r) = (x / 2 * parts, if x % 2 == 1 { (x / 2 + 1).min(half_w - 1) } else { (x / 2).saturating_sub(1) } * parts);
+                for (c, v) in px.iter_mut().enumerate() {
+                    *v = (a[l + c] * 9.0 + (a[r + c] + b[l + c]) * 3.0 + b[r + c]) / 16.0;
+                }
+            }
+        }
+        return;
+    }
     let v = sigma * sigma / 3.0;
     let r = ((12.0 * v + 1.0).sqrt() - 1.0) / 2.0;
     let r = r.floor();
