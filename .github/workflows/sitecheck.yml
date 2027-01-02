@@ -32,9 +32,9 @@ jobs:
           scripts/build-small.sh ${{ matrix.target }} out/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK" -A6
       - shell: pwsh
         run: |
-          curl.exe -sLO https://github.com/ixchio/nakedeye/releases/download/v0.4.1/nakedeye-x86_64-pc-windows-msvc.exe
+          curl.exe -sLO https://github.com/ixchio/nakedeye/releases/download/v0.4.1/nakedeye-windows-x86_64.exe
           Get-ChildItem *.exe, out | Select-Object Name, Length
-          Copy-Item out/nakedeye new.exe; Copy-Item out/nakedeye big.exe; Copy-Item nakedeye-x86_64-pc-windows-msvc.exe old.exe
+          Copy-Item out/nakedeye new.exe; Copy-Item out/nakedeye big.exe; Copy-Item nakedeye-windows-x86_64.exe old.exe
           $edit = (Get-ChildItem "C:/Program Files/Microsoft Visual Studio","C:/Program Files (x86)/Microsoft Visual Studio" -Recurse -Filter editbin.exe -ErrorAction SilentlyContinue | Where-Object FullName -match "Hostx64.x64" | Select-Object -First 1).FullName
           & $edit /STACK:8388608 big.exe
           foreach ($u in "https://pypi.org/project/requests/","https://github.com/ixchio/nakedeye","https://nodejs.org/en","https://crates.io/crates/serde","https://www.wikipedia.org/","https://huggingface.co/","https://letsencrypt.org/") {
