@@ -34,7 +34,7 @@ jobs:
       - shell: bash
         run: |
           sed -i.bak 's/^limit=2000000/limit=3000000/' scripts/build-small.sh
-          for t in ${{ matrix.target }}; do scripts/build-small.sh $t out/$t/nakedeye 2>&1 | tail -4; done
+          for t in ${{ matrix.target }}; do scripts/build-small.sh $t out/$t/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK" -A6; done
           first=$(echo ${{ matrix.target }} | cut -d' ' -f1); cp out/$first/nakedeye out/nakedeye
       - shell: bash
         run: |

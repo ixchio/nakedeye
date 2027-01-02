@@ -9,11 +9,11 @@ nightly="${NAKEDEYE_NIGHTLY:-nightly-2026-12-08}"
 limit=2000000
 # fmt-debug=shallow: error debug text keeps variant names only, which is ~20 KB of code less
 # location-detail=none: no source file names in the binary (panics abort without printing them anyway)
-flags="-Zunstable-options -Cpanic=immediate-abort -Zfmt-debug=shallow -Zlocation-detail=none"
+# machine-outliner: what several functions have in common is moved into one of its own
+flags="-Zunstable-options -Cpanic=immediate-abort -Zfmt-debug=shallow -Zlocation-detail=none -C llvm-args=-enable-machine-outliner=always"
 case "$target" in
   *linux-musl)
-    # (what several functions have in common is moved into one of its own)
-    flags="$flags -C llvm-args=-enable-machine-outliner=always -C linker-features=+lld -C link-arg=-Wl,--icf=all -C relocation-model=static -C target-feature=+crt-static -C force-unwind-tables=no -C link-arg=-Wl,--no-eh-frame-hdr"
+    flags="$flags -C linker-features=+lld -C link-arg=-Wl,--icf=all -C relocation-model=static -C target-feature=+crt-static -C force-unwind-tables=no -C link-arg=-Wl,--no-eh-frame-hdr"
     tv=$(echo "$target" | tr '-' '_')
     export "CC_${tv}=${CC_MUSL:-gcc}"
     export "CFLAGS_${tv}=-Oz -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-asynchronous-unwind-tables -fno-stack-protector -ffunction-sections -fdata-sections"

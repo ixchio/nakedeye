@@ -1143,7 +1143,7 @@ pub fn real(s: &str) -> Option<f32> {
                 if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
                     return None;
                 }
-                let p = digits.iter().fold(0, |p, c| (p * 10 + (c - b'0') as i32).min(9999)) * if s.as_bytes()[i + 1] == b'-' { -1 } else { 1 };
+                let p = digits.iter().fold(0, |p, c| (p * 10 + (c - b'0') as i32).min(9999)) * if p[0] == b'-' { -1 } else { 1 };
                 e += p;
                 break;
             }
@@ -1153,7 +1153,7 @@ pub fn real(s: &str) -> Option<f32> {
     }
     let far = (0..e.unsigned_abs().min(400)).fold(1.0f64, |p, _| p * 10.0);
     let n = if n == 0.0 { 0.0 } else if e < 0 { n / far } else { n * far };
-    seen.then_some(if b[0] == b'-' { -n } else { n } as f32)
+    seen.then_some(if s.starts_with('-') { -n } else { n } as f32)
 }
 
 /// A whole number, which huge ones only come close to.
@@ -1397,4 +1397,24 @@ pub fn over(fg: &Color, bg: &Color) -> Color {
 pub fn contrast(fg: &Color, bg: &Color) -> f32 {
     let (l1, l2) = (lum(&over(fg, bg)), lum(bg));
     (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_numbers() {
+        for s in ["0", "-0", "1", "+1", "-1.5", ".5", "5.", "0.1", "12.345", "1e3", "1E-3", "2.5e+2", "3.40282e38", "1e39", "1e-50", "0e999", "1e-999", "16777217", "0.30000001192092896", "123456789012345678901234567890", "1e99999999999"] {
+            assert_eq!(real(s).map(f32::to_bits), s.parse::<f32>().ok().map(f32::to_bits), "{s}");
+        }
+        for s in ["", "+", "-", ".", "e5", "1e", "1e+", "1.2.3", "1 ", " 1", "1px", "inf", "NaN", "--1", "1e5.5", "é"] {
+            assert_eq!(real(s), None, "{s}");
+        }
+        // every way that a fraction with up to six digits can be written
+        for k in 0..200_000u32 {
+            let s = format!("{}.{:0w$}", k % 1000, k / 7 % 10u32.pow(k % 6 + 1), w = (k % 6 + 1) as usize);
+            assert_eq!(real(&s).unwrap().to_bits(), s.parse::<f32>().unwrap().to_bits(), "{s}");
+        }
+    }
 }

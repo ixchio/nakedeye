@@ -215,7 +215,10 @@ mod tls {
     }
 
     pub fn start(setup: &Setup, host: &str, s: Timed) -> io::Result<Stream> {
-        setup.connect(host, s).map_err(|e| io::Error::other(e.to_string()))
+        setup.connect(host, s).map_err(|e| match e {
+            native_tls::HandshakeError::Failure(e) => io::Error::other(e.to_string()),
+            native_tls::HandshakeError::WouldBlock(_) => io::ErrorKind::TimedOut.into(),
+        })
     }
 
     pub fn socket(s: &mut Stream) -> &mut Timed {
