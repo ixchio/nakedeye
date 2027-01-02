@@ -58,9 +58,13 @@ pub fn decode_entities(s: &str) -> String {
     out
 }
 
+/// What goes into the <head> as long as there is no <body>.
+const HEAD: &[&str] = &["base", "link", "meta", "title", "noscript", "noframes", "style", "script", "template"];
+
 struct P {
     nodes: Vec<Node>,
     stack: Vec<usize>,
+    whole: bool, // a whole page, not a piece of one
 }
 
 impl P {
@@ -71,9 +75,44 @@ impl P {
         let parent = self.cur();
         add(&mut self.nodes, parent, tag, attrs, text)
     }
-    fn text(&mut self, t: &str) {
-        if t.is_empty() {
+    fn has(&self, tag: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.tag == tag)
+    }
+    fn enter(&mut self, tag: &str) {
+        let n = self.has(tag).unwrap_or_else(|| self.add(tag.into(), vec![], String::new()));
+        self.stack.push(n);
+    }
+    /// A page always has an <html>, a <head> and a <body>, whatever its author left out. This opens the
+    /// one where a thing of this kind goes.
+    fn ready(&mut self, tag: &str) {
+        if !self.whole || self.stack.len() > 3 || tag == "html" {
             return;
+        }
+        if self.stack.len() == 1 {
+            self.enter("html");
+        }
+        let early = HEAD.contains(&tag) || tag == "head";
+        if self.stack.len() == 3 && !early && self.nodes[self.cur()].tag == "head" {
+            self.stack.pop();
+        }
+        if self.stack.len() == 2 && tag != "head" {
+            if early && self.has("body").is_none() {
+                return self.enter("head");
+            }
+            if self.has("head").is_none() {
+                self.add("head".into(), vec![], String::new());
+            }
+            if tag != "body" && tag != "frameset" {
+                self.enter("body");
+            }
+        }
+    }
+    fn text(&mut self, t: &str) {
+        if t.is_empty() || self.whole && self.stack.len() < 3 && t.trim().is_empty() {
+            return;
+        }
+        if !t.trim().is_empty() {
+            self.ready("");
         }
         let p = self.cur();
         if let Some(&last) = self.nodes[p].children.last() {
@@ -236,8 +275,18 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
     None
 }
 
+/// A whole page.
 pub fn parse(html: &str) -> Doc {
-    let mut p = P { nodes: vec![], stack: vec![0] };
+    read(html, true)
+}
+
+/// A piece of a page, as scripts add them.
+pub fn piece(html: &str) -> Doc {
+    read(html, false)
+}
+
+fn read(html: &str, whole: bool) -> Doc {
+    let mut p = P { nodes: vec![], stack: vec![0], whole };
     add(&mut p.nodes, 0, "#doc".into(), vec![], String::new());
     let s = html;
     let b = s.as_bytes();
@@ -299,10 +348,12 @@ pub fn parse(html: &str) -> Doc {
         if let Some(name) = inner.strip_prefix('/') {
             let tag: String = name.trim().split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_ascii_lowercase();
             if tag == "br" {
+                p.ready("");
                 p.add("br".into(), vec![], String::new());
                 continue;
             }
             if tag == "p" && p.open_index("p", &["table", "td", "th", "button"]).is_none() {
+                p.ready("");
                 p.add("p".into(), vec![], String::new());
                 continue;
             }
@@ -318,7 +369,7 @@ pub fn parse(html: &str) -> Doc {
         let attrs = parse_attrs(&inner[nend..]);
         if matches!(tag.as_str(), "html" | "body" | "head") {
             // merge into a single element of that kind
-            if let Some(n) = p.nodes.iter().position(|n| n.tag == tag) {
+            if let Some(n) = p.has(&tag) {
                 for (k, v) in attrs {
                     if !p.nodes[n].attrs.iter().any(|(a, _)| *a == k) {
                         if k == "class" {
@@ -336,6 +387,7 @@ pub fn parse(html: &str) -> Doc {
             }
         }
         p.implied_close(&tag);
+        p.ready(&tag);
         let id = p.add(tag.clone(), attrs, String::new());
         if VOID.contains(&tag.as_str()) || (self_close && (tag == "svg" || tag == "path" || p.stack.iter().any(|&n| p.nodes[n].tag == "svg"))) {
             continue;
@@ -358,6 +410,10 @@ pub fn parse(html: &str) -> Doc {
     }
     let t = decode_entities(&s[text_start..]);
     p.text(&t);
+    if p.has("body").is_none() && p.has("frameset").is_none() {
+        p.stack.truncate(1);
+        p.ready("");
+    }
     finish(p.nodes)
 }
 

@@ -261,7 +261,7 @@ impl Build<'_> {
         }
         // (browsers set the one family `monospace` smaller, unless told a size)
         let mono = |s: &Style| &*s.family == "monospace";
-        if mono(&s) != mono(up) && s.size == up.size && !all.iter().any(|(p, v)| p.starts_with("font-size") && &**v != "inherit") {
+        if mono(&s) != mono(up) && !s.fixed && !all.iter().any(|(p, v)| p.starts_with("font-size") && &**v != "inherit") {
             s.size *= if mono(&s) { 13.0 / 16.0 } else { 16.0 / 13.0 };
         }
         if n.tag == "html" {

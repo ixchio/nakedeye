@@ -2,6 +2,7 @@
 use crate::css::{self, Face};
 use crate::font::Font;
 use crate::style::{K, Style};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +50,8 @@ pub struct Fonts {
     sets: Vec<Rc<Set>>,
     own: usize, // the first of the built-in ones
     pub plain: bool, // two or three letters don't become one shape: who copies the text wants all of them
+    files: Option<Vec<(PathBuf, usize)>>, // fonts of this computer, best first, and which offer each is by now
+    spare: Vec<(u32, Option<usize>)>, // which offer has letters like these
 }
 
 const OWN: [(&str, f32, &[u8]); 5] = [
@@ -76,6 +79,44 @@ fn within(range: &[(u32, u32)], c: char) -> bool {
 /// Signs that steer the letters around them and have no shape of their own.
 fn silent(c: char) -> bool {
     matches!(c as u32, 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfe00..=0xfe0f | 0xfeff | 0xad) || c.is_control()
+}
+
+/// Signs that are meant to be colorful pictures, even if a font has them as letters.
+fn emoji(c: char) -> bool {
+    matches!(c as u32, 0x1f000.. | 0x231a..=0x231b | 0x23e9..=0x23f3 | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267f | 0x2693 | 0x26a1 | 0x26aa..=0x26ab
+        | 0x26bd..=0x26be | 0x26c4..=0x26c5 | 0x26ce | 0x26d4 | 0x26ea | 0x26f2..=0x26f5 | 0x26fa | 0x26fd | 0x2705 | 0x270a..=0x270b | 0x2728
+        | 0x274c | 0x274e | 0x2753..=0x2757 | 0x2795..=0x2797 | 0x27b0 | 0x2b1b..=0x2b1c | 0x2b50 | 0x2b55)
+}
+
+/// The fonts of this computer: plain ones first.
+fn installed() -> Vec<(PathBuf, usize)> {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = if cfg!(windows) {
+        vec![(var("WINDIR") + "\\Fonts").into(), (var("LOCALAPPDATA") + "\\Microsoft\\Windows\\Fonts").into()]
+    } else if cfg!(target_os = "macos") {
+        vec!["/System/Library/Fonts".into(), "/Library/Fonts".into(), (var("HOME") + "/Library/Fonts").into()]
+    } else {
+        vec!["/usr/share/fonts".into(), "/usr/local/share/fonts".into(), (var("HOME") + "/.local/share/fonts").into(), (var("HOME") + "/.fonts").into()]
+    };
+    let (mut all, mut left) = (vec![], 5000);
+    while let Some(d) = dirs.pop() {
+        for p in std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()) {
+            left -= 1;
+            if left < 0 {
+                break;
+            }
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".ttf") || name.ends_with(".ttc") || name.ends_with(".otf") {
+                // (two fonts have something for every letter, and it's not good to look at)
+                let odd = ["bold", "italic", "oblique", "light", "thin", "black", "mono", "serif", "cond", "medium", "heavy"].iter().filter(|w| name.contains(*w)).count();
+                all.push((odd + name.contains("unifont") as usize * 20 + name.contains("lastresort") as usize * 30, !name.contains("noto"), name, p));
+            } else if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    all.sort();
+    all.into_iter().map(|f| (f.3, usize::MAX)).collect()
 }
 
 impl Fonts {
@@ -152,6 +193,33 @@ impl Fonts {
             o.font = Some(font.clone());
         }
         self.sets.clear();
+    }
+
+    /// A letter that neither the page's fonts nor the built-in ones have, from a font of this computer.
+    fn help(&mut self, c: char, color: bool, s: &Style) -> Option<(u16, usize)> {
+        let like = (c as u32 >> 7) << 1 | color as u32;
+        let has = |f: &Fonts, k: usize| f.offers.get(k).and_then(|o| o.font.as_ref()).is_some_and(|f| f.glyph(c) != 0);
+        let mut known = self.spare.iter().filter(|x| x.0 == like).peekable();
+        let mut k = known.clone().find_map(|x| x.1.filter(|k| has(self, *k)));
+        // (where one letter of a kind isn't found, the others aren't either; and the search ends at some point)
+        if k.is_none() && known.all(|x| x.1.is_some()) && self.spare.len() < 60 {
+            let files = self.files.get_or_insert_with(installed);
+            let bright = |p: &PathBuf| p.to_string_lossy().to_ascii_lowercase().contains("emoji");
+            let offers = &self.offers;
+            let has = |f: &(PathBuf, usize)| offers.get(f.1).and_then(|o| o.font.as_ref()).map_or_else(|| Font::knows(&f.0, c), |f| f.glyph(c) != 0);
+            let at = [color, !color].iter().find_map(|b| files.iter().position(|f| bright(&f.0) == *b && has(f)));
+            k = at.and_then(|at| {
+                if files[at].1 == usize::MAX {
+                    let font = Font::load(&std::fs::read(&files[at].0).ok()?)?;
+                    files[at].1 = self.offers.len();
+                    self.offers.push(Offer { family: String::new(), weight: (400.0, 400.0), italic: false, range: vec![], url: "".into(), font: Some(font) });
+                }
+                Some(files[at].1)
+            });
+            self.spare.push((like, k));
+        }
+        let t = self.ready(k?, s)?;
+        Some((t, self.types[t as usize].font.glyph(c)))
     }
 
     fn ready(&mut self, k: usize, s: &Style) -> Option<u16> {
@@ -232,7 +300,16 @@ impl Fonts {
         let set = self.set(s);
         let mut out: Vec<Glyph> = Vec::with_capacity(text.len());
         let mut last = 0;
-        for c in text.chars() {
+        let mut all = text.chars();
+        while let Some(c) = all.next() {
+            // (what joins several emoji to one is part of it, if their font knows it)
+            let joint = out.last().and_then(|g| self.types.get(g.face as usize).filter(|t| t.font.colorful).map(|t| (g.face, t.font.glyph(c))));
+            if let (Some((face, id)), '\u{200d}' | '\u{fe0f}' | '\u{20e3}') = (joint, c) {
+                if c != '\u{fe0f}' && id != 0 {
+                    out.push(Glyph { c, face, id: id as u16, adv: 0.0 });
+                }
+                continue;
+            }
             if silent(c) {
                 out.push(Glyph { c, face: u16::MAX, id: 0, adv: 0.0 });
                 continue;
@@ -243,7 +320,12 @@ impl Fonts {
                 within(range, like).then(|| self.types[*t as usize].font.glyph(like)).filter(|g| *g != 0).map(|g| (*k, *t, g))
             };
             // (most letters come from the font the last one came from, unless an earlier one has them)
-            let got = (0..set.list.len()).find_map(|k| has(&k));
+            let color = emoji(c) || all.as_str().starts_with(if c.is_ascii() { "\u{fe0f}\u{20e3}" } else { "\u{fe0f}" });
+            let mut got = (0..set.list.len()).find_map(|k| has(&k));
+            // (a font that the page brings along comes first)
+            if (color || !c.is_ascii()) && got.is_none_or(|g| color && self.types[g.1 as usize].of.0 >= self.own) {
+                got = self.help(c, color, s).map(|(t, g)| (last, t, g)).or(got);
+            }
             let (k, face, id) = got.unwrap_or((last, set.list.get(last).map_or(u16::MAX, |l| l.0), 0));
             last = k;
             let adv = match self.types.get(face as usize) {
@@ -264,7 +346,7 @@ impl Fonts {
                 let mut ids: Vec<usize> = out[k..end].iter().map(|g| g.id as usize).collect();
                 let (mut from, mut to) = (0, k);
                 while from < ids.len() {
-                    let (id, n) = t.font.ligature(&ids[from..(from + 40).min(ids.len())]).filter(|l| l.1 > 3 || !self.plain).unwrap_or((ids[from], 1));
+                    let (id, n) = t.font.ligature(&ids[from..(from + 40).min(ids.len())]).filter(|l| l.1 > 3 || !self.plain || t.font.colorful).unwrap_or((ids[from], 1));
                     let adv = if n > 1 { t.font.advance(id) * s.size } else { out[k + from].adv };
                     out[to] = Glyph { id: id as u16, adv, ..out[k + from] };
                     ids[to - k] = id;

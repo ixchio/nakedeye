@@ -1,7 +1,7 @@
 // What a page looks like: every shape and letter in the order it is painted, and then the pixels.
 use crate::css::{self, Color, Len, Sheet, view_w};
 use crate::font::Seg;
-use crate::image::Album;
+use crate::image::{self, Album};
 use crate::layout::{Kind, NONE, Pic, Tree, What, numeral};
 use crate::page::Doc;
 use crate::raster::{self, Area, Canvas, Hole, Mask, Pen, Px, Turn, level, meet, rounded, then, to, undo, void, wider, zoom};
@@ -1364,33 +1364,48 @@ impl Brush<'_> {
                 continue;
             }
             let p = to(m, (here, at.1));
-            let draw = |m: Turn, area: Area| {
-                let m = then(&m, &[size, 0.0, if t.slant { -0.25 * size } else { 0.0 }, size, 0.0, 0.0]);
-                let path = t.font.outline(g.id as usize);
-                let mut mask = raster::cover(&path, &m, area, false);
-                if t.bold {
-                    // (a font without a bold kind gets an outline around its letters)
-                    let by = 1.0 / 24.0 - ((size * zoom(&m) / size - 9.0) / 27.0).clamp(0.0, 1.0) / 96.0;
-                    let line = raster::cover(&raster::stroke(&path, &Pen { w: by, ..Pen::default() }, zoom(&m)), &m, area, false);
-                    let (a, b) = (mask.area, line.area);
-                    let whole = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-                    mask = mask.onto(whole);
-                    for (x, y) in mask.a.iter_mut().zip(line.onto(whole).a) {
-                        *x = 255 - ((255 - *x as u32) * (255 - y as u32) / 255) as u8;
-                    }
-                }
-                mask
-            };
-            if !upright {
-                let mut mask = draw([m[0], m[1], m[2], m[3], p.0, p.1], wider(hole.area, 2));
-                mask.a.iter_mut().for_each(|a| *a = firm[*a as usize]);
-                cv.put(mask.area, Some(&mask), hole, &mut |_, _| c);
+            if let Some(d) = t.font.picture(g.id as usize) {
+                // (as wide as the letter, whatever size it is kept in)
+                let [Some(w), Some(h), _] = image::size(d) else { continue };
+                let wide = t.font.advance(g.id as usize) * size;
+                let b = [here, at.1 + 0.245 * size - wide * h / w, wide, wide * h / w];
+                let (kx, ky) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
+                let name: Rc<str> = format!("{}-{}", g.face, g.id).into();
+                self.album.made(&name, (b[2] * kx).round().max(1.0) as usize, (b[3] * ky).round().max(1.0) as usize, Some(d.into()));
+                self.fill(cv, raster::reach(&boxed(b, &SHARP), m, hole.area), None, hole, &Ink::Pic(name, Tile { at: b, step: (0.0, 0.0) }), m, false);
                 continue;
             }
-            let q = (p.0 * 4.0).round() as i32;
-            let (ix, iy, part) = (q.div_euclid(4), p.1.round() as i32, q.rem_euclid(4));
-            let mask = ready.letters.entry((g.face, g.id, (size * m[0] * 64.0) as u32, part as u8)).or_insert_with(|| draw([m[0], 0.0, 0.0, m[3], part as f32 / 4.0, 0.0], [-2000, -2000, 2000, 2000]));
-            stamp(cv, hole, mask, ix, iy, c, &firm);
+            let layers = if t.font.colorful { t.font.layers(g.id as usize) } else { vec![] };
+            let all = if layers.is_empty() { vec![(g.id, c)] } else { layers.iter().map(|l| (l.0 as u16, l.1.map_or(c, |[r, g, b, a]| raster::dim([r, g, b, 255], a)))).collect() };
+            for (id, c) in all {
+                let draw = |m: Turn, area: Area| {
+                    let m = then(&m, &[size, 0.0, if t.slant { -0.25 * size } else { 0.0 }, size, 0.0, 0.0]);
+                    let path = t.font.outline(id as usize);
+                    let mut mask = raster::cover(&path, &m, area, false);
+                    if t.bold {
+                        // (a font without a bold kind gets an outline around its letters)
+                        let by = 1.0 / 24.0 - ((size * zoom(&m) / size - 9.0) / 27.0).clamp(0.0, 1.0) / 96.0;
+                        let line = raster::cover(&raster::stroke(&path, &Pen { w: by, ..Pen::default() }, zoom(&m)), &m, area, false);
+                        let (a, b) = (mask.area, line.area);
+                        let whole = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                        mask = mask.onto(whole);
+                        for (x, y) in mask.a.iter_mut().zip(line.onto(whole).a) {
+                            *x = 255 - ((255 - *x as u32) * (255 - y as u32) / 255) as u8;
+                        }
+                    }
+                    mask
+                };
+                if !upright {
+                    let mut mask = draw([m[0], m[1], m[2], m[3], p.0, p.1], wider(hole.area, 2));
+                    mask.a.iter_mut().for_each(|a| *a = firm[*a as usize]);
+                    cv.put(mask.area, Some(&mask), hole, &mut |_, _| c);
+                    continue;
+                }
+                let q = (p.0 * 4.0).round() as i32;
+                let (ix, iy, part) = (q.div_euclid(4), p.1.round() as i32, q.rem_euclid(4));
+                let mask = ready.letters.entry((g.face, id, (size * m[0] * 64.0) as u32, part as u8)).or_insert_with(|| draw([m[0], 0.0, 0.0, m[3], part as f32 / 4.0, 0.0], [-2000, -2000, 2000, 2000]));
+                stamp(cv, hole, mask, ix, iy, c, &firm);
+            }
         }
     }
 }

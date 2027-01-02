@@ -1378,7 +1378,7 @@
     innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: "", closed: false, isSecureContext: true, origin: "",
     history: { length: 1, state: null, pushState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, replaceState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, back: function () {}, forward: function () {}, go: function () {}, scrollRestoration: "auto" },
     localStorage: Storage(), sessionStorage: Storage(),
-    Node: Node, Element: Element, HTMLElement: Element, ShadowRoot: DocumentFragment, NodeList: Array, HTMLCollection: Array, DOMParser: function () { this.parseFromString = function (h) { var d = new Document(); var html = document.createElement("html"); build(__parse(String(h), 1)).forEach(function (n) { html.appendChild(n); }); html.parentNode = d; d.childNodes = [html]; return d; }; }, SVGElement: Element, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: Target,
+    Node: Node, Element: Element, HTMLElement: Element, ShadowRoot: DocumentFragment, NodeList: Array, HTMLCollection: Array, DOMParser: function () { this.parseFromString = function (h, t) { var d = newDocument(); d.childNodes = build(__parse(String(h), /xml/.test(t) ? 1 : 0)); d.childNodes.forEach(function (n) { n.parentNode = d; }); return d; }; }, SVGElement: Element, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: Target,
     Event: Event, CustomEvent: CustomEvent, UIEvent: Event, MouseEvent: Event, KeyboardEvent: Event, FocusEvent: Event, InputEvent: Event, PointerEvent: Event, PopStateEvent: Event, HashChangeEvent: Event, ErrorEvent: Event, MessageEvent: Event, ProgressEvent: Event,
     Headers: Headers, Response: Response, Request: Request, fetch: fetch, XMLHttpRequest: XMLHttpRequest,
     URL: URL, URLSearchParams: URLSearchParams, FormData: FormData, Blob: Blob, File: function (parts, name, o) { var f = new Blob(parts, o); f.name = String(name); return f; }, FileReader: function () {}, AbortController: AbortController, AbortSignal: AbortSignal,
@@ -1455,21 +1455,8 @@
   // ---------------- host entry points ----------------
   G.__load = function (tree) {
     booting = true;
-    var nodes = build(tree), html = nodes.filter(function (n) { return n.localName === "html"; })[0];
-    if (!html) { html = document.createElement("html"); nodes.forEach(function (n) { html.appendChild(n); }); }
+    var html = build(tree).filter(function (n) { return n.localName === "html"; })[0];
     html.parentNode = document; document.childNodes = [html]; document._e = null;
-    // like a real browser: there is always a head and a body
-    var head = elems(html).filter(function (e) { return e.localName === "head"; })[0];
-    var body = elems(html).filter(function (e) { return e.localName === "body"; })[0];
-    if (!head) { head = document.createElement("head"); html.insertBefore(head, html.firstChild); }
-    if (!body) {
-      body = document.createElement("body");
-      html.childNodes.slice().forEach(function (n) {
-        if (n === head) return;
-        if (n.nodeType === 1 && /^(meta|link|title|base)$/.test(n.localName)) head.appendChild(n); else body.appendChild(n);
-      });
-      html.appendChild(body);
-    }
     booting = false;
   };
   G.__scripts = function () {

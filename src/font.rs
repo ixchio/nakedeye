@@ -2,7 +2,8 @@
 // and ligatures (icon fonts are made of those). Any byte in them may be wrong: reading past the end
 // gives zeros.
 use crate::{brotli, squeeze};
-use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, sync::OnceLock};
+use std::io::{Read, Seek, SeekFrom};
+use std::{cell::{Cell, RefCell}, collections::HashMap, fs::File, path::Path, rc::Rc, sync::OnceLock};
 
 /// A piece of an outline, with y growing downwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,6 +57,8 @@ pub struct Font {
     ligs: Vec<usize>,
     axes: Vec<([u8; 4], f32, f32, f32)>,
     cff: Option<Cff>,
+    /// whether it has glyphs that bring their own colors, like emoji
+    pub colorful: bool,
     /// how far to go along each axis (weight and so on), from -1 to 1
     pub coords: Vec<f32>,
     widths: RefCell<HashMap<usize, f32>>,
@@ -71,8 +74,8 @@ pub fn words() -> &'static [u8] {
 const TAGS: &[u8] = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill";
 
 impl Font {
-    pub fn load(d: &[u8]) -> Option<Font> {
-        let mut f = Font {
+    fn new() -> Font {
+        Font {
             data: Rc::default(),
             tables: vec![],
             ready: Rc::default(),
@@ -89,10 +92,38 @@ impl Font {
             ligs: vec![],
             axes: vec![],
             cff: None,
+            colorful: false,
             coords: vec![],
             widths: RefCell::default(),
             left: Cell::new(0),
+        }
+    }
+
+    /// Whether the font in a file has this letter. Of a big file, only the part that says so is read.
+    pub fn knows(file: &Path, c: char) -> bool {
+        let look = || {
+            let mut f = File::open(file).ok()?;
+            let mut read = |at: usize, n: usize| {
+                let mut d = vec![];
+                f.seek(SeekFrom::Start(at as u64)).ok()?;
+                (&mut f).take(n as u64).read_to_end(&mut d).ok()?;
+                Some(d)
+            };
+            let head = read(0, 16)?;
+            let head = read(if head.starts_with(b"ttcf") { u32_(&head, 12) } else { 0 }, 1036)?;
+            let e = (12..1036).step_by(16).find(|e| head.get(*e..e + 4) == Some(b"cmap"))?;
+            let map = read(u32_(&head, e + 8), u32_(&head, e + 12).min(4 << 20))?;
+            let mut font = Font::new();
+            font.tables.push((*b"cmap", 0, map.len()));
+            font.data = Rc::new(map);
+            font.map();
+            Some(font.glyph(c) != 0)
         };
+        look() == Some(true)
+    }
+
+    pub fn load(d: &[u8]) -> Option<Font> {
+        let mut f = Font::new();
         match d.get(..4)? {
             b"wOF2" => f.woff2(d)?,
             b"wOFF" => {
@@ -129,21 +160,8 @@ impl Font {
         self.tables.iter().find(|t| t.0 == *tag).and_then(|t| self.data.get(t.1..t.2)).unwrap_or(&[])
     }
 
-    fn setup(&mut self) -> Option<()> {
-        let head = self.table(b"head");
-        let upem = u16_(head, 18) as f32;
-        let (hhea, os2, post) = (self.table(b"hhea"), self.table(b"OS/2"), self.table(b"post"));
-        let mut m = [i16_(hhea, 4), -i16_(hhea, 6), i16_(hhea, 8)];
-        if u16_(os2, 62) & 128 != 0 || m[0] + m[1] == 0.0 {
-            m = [i16_(os2, 68), -i16_(os2, 70), i16_(os2, 72)];
-        }
-        if m[0] + m[1] <= 0.0 {
-            m = [u16_(os2, 74) as f32, u16_(os2, 76) as f32, 0.0];
-        }
-        let line = (i16_(post, 8), i16_(post, 10));
-        let hmtx = self.table(b"hmtx");
-        let advances = if self.advances.is_empty() { Rc::new((0..u16_(hhea, 34).min(hmtx.len() / 4)).map(|k| u16_(hmtx, k * 4) as f32).collect()) } else { self.advances.clone() };
-
+    /// Finds the best of the lists that say which glyph a letter has.
+    fn map(&mut self) {
         let cmap = self.table(b"cmap");
         let mut best = (0, 0, 0, false);
         for k in 0..u16_(cmap, 2).min(64) {
@@ -159,6 +177,24 @@ impl Font {
                 best = (rank, at, format, (platform, kind) == (3, 0));
             }
         }
+        (self.chars, self.symbol) = ((best.1, best.2), best.3);
+    }
+
+    fn setup(&mut self) -> Option<()> {
+        self.map();
+        let head = self.table(b"head");
+        let upem = u16_(head, 18) as f32;
+        let (hhea, os2, post) = (self.table(b"hhea"), self.table(b"OS/2"), self.table(b"post"));
+        let mut m = [i16_(hhea, 4), -i16_(hhea, 6), i16_(hhea, 8)];
+        if u16_(os2, 62) & 128 != 0 || m[0] + m[1] == 0.0 {
+            m = [i16_(os2, 68), -i16_(os2, 70), i16_(os2, 72)];
+        }
+        if m[0] + m[1] <= 0.0 {
+            m = [u16_(os2, 74) as f32, u16_(os2, 76) as f32, 0.0];
+        }
+        let line = (i16_(post, 8), i16_(post, 10));
+        let hmtx = self.table(b"hmtx");
+        let advances = if self.advances.is_empty() { Rc::new((0..u16_(hhea, 34).min(hmtx.len() / 4)).map(|k| u16_(hmtx, k * 4) as f32).collect()) } else { self.advances.clone() };
 
         let gpos = self.table(b"GPOS");
         let mut kerns: Vec<(bool, usize)> = lookups(gpos, &[b"kern"], 2, 9).into_iter().map(|at| (true, at)).collect();
@@ -172,7 +208,9 @@ impl Font {
                 at += u16_(kern, at + 2).max(6);
             }
         }
-        let ligs = lookups(self.table(b"GSUB"), &[b"liga", b"rlig", b"clig"], 4, 7);
+        let colorful = [b"COLR", b"CBDT", b"sbix"].iter().any(|t| !self.table(t).is_empty());
+        // (an emoji can be made of several: a family, or a flag)
+        let ligs = lookups(self.table(b"GSUB"), &[b"liga", b"rlig", if colorful { b"ccmp" } else { b"clig" }], 4, 7);
 
         let fvar = self.table(b"fvar");
         let fixed = |at: usize| u32_(fvar, at) as u32 as i32 as f32 / 65536.0;
@@ -181,7 +219,7 @@ impl Font {
             Some((fvar.get(at..at + 4)?.try_into().ok()?, fixed(at + 4), fixed(at + 8), fixed(at + 12)))
         }).collect();
         let cff = Cff::new(self.table(b"CFF "));
-        if upem == 0.0 || (cff.is_none() && self.ready.is_empty() && self.table(b"glyf").is_empty()) {
+        if upem == 0.0 || (cff.is_none() && !colorful && self.ready.is_empty() && self.table(b"glyf").is_empty()) {
             return None;
         }
         self.upem = upem;
@@ -189,7 +227,7 @@ impl Font {
         if line.1 > 0.0 {
             (self.line_at, self.line_w) = (-line.0 / upem, line.1 / upem);
         }
-        (self.advances, self.chars, self.symbol) = (advances, (best.1, best.2), best.3);
+        (self.advances, self.colorful) = (advances, colorful);
         (self.kerns, self.ligs, self.axes, self.cff) = (kerns, ligs, axes, cff);
         Some(())
     }
@@ -545,6 +583,43 @@ impl Font {
     }
 
     /// The outline of a glyph for a font size of 1.
+    /// The picture of a glyph, as Google's and Apple's emoji have them: a PNG file.
+    pub fn picture(&self, g: usize) -> Option<&[u8]> {
+        let (list, data) = (self.table(b"CBLC"), self.table(b"CBDT"));
+        // (the last size is the biggest)
+        let s = 48 * u32_(list, 4).wrapping_sub(1).min(1 << 16) + 8;
+        let all = u32_(list, s);
+        for e in (0..u32_(list, s + 8).min(1 << 12)).map(|k| all + 8 * k) {
+            let first = u16_(list, e);
+            if !(first..=u16_(list, e + 2)).contains(&g) {
+                continue;
+            }
+            let sub = all + u32_(list, e + 4);
+            let at = u32_(list, sub + 4) + match u16_(list, sub) {
+                1 => u32_(list, sub + 8 + 4 * (g - first)),
+                3 => u16_(list, sub + 8 + 2 * (g - first)),
+                _ => return None,
+            } + match u16_(list, sub + 2) { 17 => 5, 18 => 8, _ => 0 };
+            return data.get(at + 4..at + 4 + u32_(data, at));
+        }
+        let all = self.table(b"sbix");
+        let s = from(all, u32_(all, 4 + 4 * u32_(all, 4).min(1 << 16)));
+        let p = s.get(u32_(s, 4 + 4 * g) + 8..u32_(s, 8 + 4 * g))?;
+        p.starts_with(b"\x89PNG").then_some(p)
+    }
+
+    /// The glyphs a colorful glyph is made of, as Microsoft's emoji are, each with its color (if it has one).
+    pub fn layers(&self, g: usize) -> Vec<(usize, Option<[u8; 4]>)> {
+        let (t, colors) = (self.table(b"COLR"), self.table(b"CPAL"));
+        let base = u32_(t, 4);
+        let Some(e) = (0..u16_(t, 2)).map(|k| base + 6 * k).find(|e| u16_(t, *e) == g) else { return vec![] };
+        (0..u16_(t, e + 4)).map(|k| {
+            let l = u32_(t, 8) + 4 * (u16_(t, e + 2) + k);
+            let at = u32_(colors, 8) + 4 * (u16_(colors, 12) + u16_(t, l + 2));
+            (u16_(t, l), colors.get(at..at + 4).filter(|_| u16_(t, l + 2) < 0xffff).map(|c| [c[2], c[1], c[0], c[3]]))
+        }).collect()
+    }
+
     pub fn outline(&self, g: usize) -> Vec<Seg> {
         let k = 1.0 / self.upem;
         if let Some(c) = &self.cff {

@@ -362,6 +362,7 @@ pub struct Style {
     // passed on to children
     pub color: Color,
     pub size: f32,
+    pub fixed: bool, // the size was given in pixels, here or further up
     pub family: Rc<str>,
     pub weight: f32,
     pub italic: bool,
@@ -464,6 +465,7 @@ impl Style {
         Style {
             color: Color::BLACK,
             size: 16.0,
+            fixed: false,
             family: "serif".into(),
             weight: 400.0,
             italic: false,
@@ -581,10 +583,10 @@ impl Style {
             ($($n:pat => $($x:ident)+,)*) => { match p { $($n => { $(self.$x = f.$x.clone();)+ })* _ => {} } };
         }
         c! {
-            "inherited" => color size family weight italic line letter word align white breaks case visible marker inside gaps joined indent ruled line_gap svg vars rtl even apart tab glow,
+            "inherited" => color size fixed family weight italic line letter word align white breaks case visible marker inside gaps joined indent ruled line_gap svg vars rtl even apart tab glow,
             "color" | "-webkit-text-fill-color" => color,
-            "font-size" => size,
-            "font" => size family weight italic line,
+            "font-size" => size fixed,
+            "font" => size fixed family weight italic line,
             "font-family" => family,
             "font-weight" => weight,
             "font-style" => italic,
@@ -799,7 +801,10 @@ impl Style {
             "visibility" => self.visible = v == "visible",
             "opacity" => set!(self.opacity, css::num(v).map(|x| x.clamp(0.0, 1.0))),
             "color" | "-webkit-text-fill-color" => set!(self.color, css::color(v, if p == "color" { up.color } else { now })),
-            "font-size" => set!(self.size, Style::font_size(v, up.size, self.rem)),
+            "font-size" => {
+                set!(self.size, Style::font_size(v, up.size, self.rem));
+                self.fixed |= v.contains("px") || v.contains("pt");
+            }
             "font-family" => self.family = v.to_ascii_lowercase().into(),
             "font-style" => self.italic = v.starts_with("italic") || v.starts_with("oblique"),
             "font-weight" => match v {
@@ -822,6 +827,7 @@ impl Style {
                         self.weight = x;
                     } else if let Some(s) = Style::font_size(one, up.size, self.rem) {
                         self.size = s;
+                        self.fixed |= one.contains("px") || one.contains("pt");
                         let mut from = k;
                         if w.get(k + 1) == Some(&"/") {
                             from = k + 2;
