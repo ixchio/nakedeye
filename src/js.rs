@@ -41,6 +41,10 @@ struct Web {
     started: Cell<Instant>,
     files: Cell<usize>,
     bytes: Cell<usize>,
+    /// where the time went, for NAKEDEYE_DEBUG: downloading files, then answering the page's own requests
+    t_files: Cell<Duration>,
+    t_asks: Cell<Duration>,
+    asks: Cell<usize>,
 }
 
 impl Web {
@@ -68,6 +72,7 @@ impl Web {
         let t = Instant::now();
         let bodies = (self.prefetch)(missing.clone());
         self.deadline.set(self.deadline.get() + t.elapsed());
+        self.t_files.set(self.t_files.get() + t.elapsed());
         let mut got = self.got.borrow_mut();
         for (u, b) in missing.into_iter().zip(bodies) {
             if let Some(b) = b {
@@ -550,6 +555,7 @@ impl Session {
     /// Loads a page: builds the page model, runs its scripts in order, fires load events and
     /// lets timers play out for a few seconds of page time.
     pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, prefetch: Prefetch, cookie: Rc<dyn Fn(Option<String>) -> String>) -> Option<(Session, Outcome)> {
+        let begun = Instant::now();
         let rt = Runtime::new().ok()?;
         let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(4)));
         rt.set_memory_limit(256 << 20);
@@ -563,6 +569,9 @@ impl Session {
             started: Cell::new(Instant::now()),
             files: Cell::new(0),
             bytes: Cell::new(0),
+            t_files: Default::default(),
+            t_asks: Default::default(),
+            asks: Default::default(),
         });
         rt.set_loader(Names(web.clone()), Files(web.clone()));
         rt.set_max_stack_size(1 << 20);
@@ -598,6 +607,8 @@ impl Session {
                 let t = Instant::now();
                 let r = if w2.spent() { Err("this page has downloaded enough".into()) } else { f2(&m, &u, body, &h) };
                 w2.deadline.set(w2.deadline.get() + t.elapsed());
+                w2.t_asks.set(w2.t_asks.get() + t.elapsed());
+                w2.asks.set(w2.asks.get() + 1);
                 w2.files.set(w2.files.get() + 1);
                 match r {
                     Ok((fu, st, ct, b)) => {
@@ -693,6 +704,13 @@ impl Session {
             eprintln!("js errors: {}", e.chars().take(3000).collect::<String>());
         }
         let out = s.outcome(ran, failed, skipped);
+        if std::env::var("NAKEDEYE_DEBUG").is_ok() {
+            let w = &s.web;
+            eprintln!(
+                "time: scripts {} ms, of it {} ms on files and {} ms on {} requests; {} ran, {} failed, {} skipped",
+                begun.elapsed().as_millis(), w.t_files.get().as_millis(), w.t_asks.get().as_millis(), w.asks.get(), ran, failed, skipped
+            );
+        }
         Some((s, out))
     }
 

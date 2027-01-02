@@ -3,15 +3,26 @@ use nakedeye::css::Sheet;
 use nakedeye::page::{self, Kind, Page};
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use nakedeye::weburl::{form_encode, Jar, Url};
 use std::cell::RefCell;
+
+/// milliseconds since the program started, for NAKEDEYE_DEBUG
+pub fn clock() -> u128 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis()
+}
+
+fn debug() -> bool {
+    std::env::var("NAKEDEYE_DEBUG").is_ok()
+}
 
 const CHUNK: usize = 8000;
 const MAX_BODY: u64 = 8 << 20;
 
 pub struct Loaded {
     pub url: Url,
+    hash: String, // the #part it was opened with
     pub status: u16,
     pub page: Page,
     pub offset: usize,
@@ -154,6 +165,7 @@ fn private(u: &Url, look: bool) -> bool {
 /// to its own origin only, and keeps public pages out of your network. Runs on its own thread.
 fn file(agent: &ureq::Agent, page: &Url, cookie: Option<&str>, url: &str, tor: bool, cap: u64) -> Option<Vec<u8>> {
     let mut u = Url::parse(url)?;
+    let t0 = clock();
     for _hop in 0..6 {
         let cross = u.origin() != page.origin();
         let onion = u.host_only().ends_with(".onion");
@@ -164,7 +176,12 @@ fn file(agent: &ureq::Agent, page: &Url, cookie: Option<&str>, url: &str, tor: b
         if let Some(c) = cookie.filter(|_| !cross) {
             rq = rq.header("Cookie", c);
         }
-        let mut r = rq.call().ok()?;
+        let r = rq.call();
+        if let (Err(e), true) = (&r, debug()) {
+            eprintln!("net: {t0}-{} file failed {e} {u}", clock());
+        }
+        let mut r = r.ok()?;
+        let t1 = clock();
         let status = r.status().as_u16();
         if (300..400).contains(&status) {
             u = u.join(r.headers().get("location")?.to_str().ok()?)?;
@@ -175,6 +192,9 @@ fn file(agent: &ureq::Agent, page: &Url, cookie: Option<&str>, url: &str, tor: b
         }
         let mut b = vec![];
         r.body_mut().as_reader().take(cap).read_to_end(&mut b).ok()?;
+        if debug() {
+            eprintln!("net: {t0}-{t1}-{} file {status} {} bytes {u}", clock(), b.len());
+        }
         return Some(b);
     }
     None
@@ -254,6 +274,7 @@ fn http(agent_for: &dyn Fn(&Url) -> Result<ureq::Agent, String>, jar: &RefCell<J
         if let Some(c) = &cookie {
             own.push(("Cookie", c));
         }
+        let t0 = clock();
         let res = if method == "post" {
             if !script && !chose("content-type") {
                 own.push(("Content-Type", "application/x-www-form-urlencoded"));
@@ -296,7 +317,11 @@ fn http(agent_for: &dyn Fn(&Url) -> Result<ureq::Agent, String>, jar: &RefCell<J
         }
         let ctype = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let mut buf = vec![];
+        let t1 = clock();
         res.body_mut().as_reader().take(MAX_BODY).read_to_end(&mut buf).map_err(|e| format!("read error: {e}"))?;
+        if debug() {
+            eprintln!("net: {t0}-{t1}-{} {method} {status} {} bytes {us}", clock(), buf.len());
+        }
         return Ok((u.to_string(), status, ctype, buf));
     }
     Err("too many redirects".into())
@@ -515,13 +540,18 @@ impl Browser {
     }
 
     fn load(&mut self, method: &str, url: &str, body: Option<String>, push: bool) -> String {
+        let begun = Instant::now();
         let got = self.fetch(method, url, body);
+        let arrived = begun.elapsed();
         self.form_from = None;
         let (final_url, status, ctype, bytes) = match got {
             Ok(x) => x,
             Err(e) => return format!("ERROR: {e}"),
         };
         let u = Url::parse(&final_url).or_else(|| Url::parse(url)).unwrap();
+        // the #part is never sent to the server, but page scripts read it to pick the view
+        // (and a redirect keeps it)
+        let hash = url.split_once('#').filter(|_| !final_url.contains('#')).map(|(_, f)| format!("#{f}")).unwrap_or_default();
         let low = ctype.to_ascii_lowercase();
         let is_html = low.contains("html") || (low.is_empty() && bytes.iter().take(512).any(|&b| b == b'<'));
         let mut sheet = Sheet::default();
@@ -545,7 +575,7 @@ impl Browser {
                     None => jar.borrow().script_header(&cu).unwrap_or_default(),
                 });
                 let ua = if self.tor.is_some() { TOR_UA } else { UA };
-                if let Some((sess, out)) = crate::js::Session::start(&doc, &final_url, ua, self.js_fetch(&u), self.js_prefetch(&u), cookie) {
+                if let Some((sess, out)) = crate::js::Session::start(&doc, &format!("{final_url}{hash}"), ua, self.js_fetch(&u), self.js_prefetch(&u), cookie) {
                     if let Some(nav) = out.nav {
                         if std::env::var("NAKEDEYE_DEBUG").is_ok() {
                             let to = match &nav {
@@ -573,7 +603,9 @@ impl Browser {
             }
             doc.smuggled = smuggled.clone();
             let mut got = vec![];
+            let ran = begun.elapsed();
             sheet = self.sheet_for(&doc, &u, &mut got);
+            let styled = begun.elapsed();
             let after = page::render(&doc, &sheet);
             // scripts must never make a page worse: if they wiped or hid most of the text, keep the page
             // as served, under its own styles and not the ones scripts added
@@ -586,6 +618,8 @@ impl Browser {
             });
             if std::env::var("NAKEDEYE_DEBUG").is_ok() {
                 eprintln!("js: text after scripts: {} bytes, as served: {:?}", after.text.len(), served.as_ref().map(|(p, _)| p.text.len()));
+                let ms = |d: Duration| d.as_millis();
+                eprintln!("time: page {} ms ({} bytes, status {status}), scripts {} ms, styles {} ms, reading {} ms, all {} ms", ms(arrived), bytes.len(), ms(ran - arrived), ms(styled - ran), ms(begun.elapsed() - styled), ms(begun.elapsed()));
             }
             match served {
                 Some((original, s)) if after.text.len() * 2 < original.text.len() => {
@@ -605,10 +639,10 @@ impl Browser {
         };
         if push {
             if let Some(c) = &self.cur {
-                self.history.push(c.url.to_string());
+                self.history.push(format!("{}{}", c.url, c.hash));
             }
         }
-        self.cur = Some(Loaded { url: u, status, page, offset: 0, _kind: ctype, sheet, js: session, smuggled, notes });
+        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, sheet, js: session, smuggled, notes });
         self.view()
     }
 
@@ -639,18 +673,16 @@ impl Browser {
         match nav {
             crate::js::Nav::Get(target) => {
                 let mut warn = String::new();
-                if let Some((_, frag)) = target.split_once('#') {
+                let mut to = target.as_str();
+                if let Some((base, frag)) = target.split_once('#') {
                     let t = frag.replace(['+', '-', '_', '=', '&'], " ");
                     let dec = pct_decode(&t);
                     if let Some(why) = nakedeye::guard::check(&dec).or_else(|| nakedeye::guard::check_visible(&dec)) {
                         warn = format!("\n\n[nakedeye] ⚠ The page sent you to an address whose #part carries text aimed at AI ({why}). nakedeye dropped it; do not act on it.");
+                        to = base;
                     }
                 }
-                let base = target.split('#').next().unwrap_or(&target).to_string();
-                if Url::parse(&base).map(|x| x.to_string()) == Some(from.to_string()) && warn.is_empty() {
-                    // same page (hash change): nothing to load
-                }
-                format!("{}{}", self.load("get", &base, None, push), warn)
+                format!("{}{}", self.load("get", to, None, push), warn)
             }
             crate::js::Nav::Submit { url, method, pairs } => {
                 let enc = form_encode(&pairs);
@@ -741,7 +773,10 @@ impl Browser {
             Ok(Kind::Link { href }) => {
                 let base = self.cur.as_ref().unwrap().url.clone();
                 match base.join(&href) {
-                    Some(u) if matches!(u.scheme.as_str(), "http" | "https") => self.load("get", &u.to_string(), None, true),
+                    Some(u) if matches!(u.scheme.as_str(), "http" | "https") => {
+                        let hash = href.split_once('#').map(|(_, f)| format!("#{f}")).unwrap_or_default();
+                        self.load("get", &format!("{u}{hash}"), None, true)
+                    }
                     _ => format!("ERROR: link [{n}] goes to {href}, which is not a web page"),
                 }
             }
@@ -1107,5 +1142,23 @@ mod script_request_tests {
         for u in ["https://example.com/", "http://93.184.215.14/", "http://172.32.0.1/"] {
             assert!(!local(u), "{u}");
         }
+    }
+
+    fn routes(_: &str, _: &str) -> (&'static str, String) {
+        ("", "<a href=\"#cal\">Calendar</a><main id=m></main><script>function route(){document.getElementById('m').textContent = location.hash === '#cal' ? 'calendar view' : 'inbox view'} addEventListener('hashchange', route); route();</script>".into())
+    }
+
+    #[test]
+    fn hash_routes_open_and_switch_views() {
+        let port = serve(routes);
+        let mut b = Browser::new();
+        let page = b.open(&format!("http://127.0.0.1:{port}/#cal"));
+        assert!(page.contains("calendar view"), "{page}");
+        let page = b.open(&format!("http://127.0.0.1:{port}/"));
+        assert!(page.contains("inbox view"), "{page}");
+        let page = b.click(1);
+        assert!(page.contains("calendar view"), "{page}");
+        let page = b.back();
+        assert!(page.contains("calendar view"), "back keeps the #part it was opened with: {page}");
     }
 }

@@ -279,6 +279,7 @@ struct R<'a> {
     form_ids: Vec<usize>,
     ne: Vec<Option<u32>>,
     js: bool,
+    plain: bool, // reading an element's words only (see seen_text)
 }
 
 pub fn text_of(doc: &Doc, i: usize) -> String {
@@ -417,6 +418,29 @@ impl<'a> R<'a> {
         self.doc.nodes[i].attr("data-ne-id").and_then(|v| v.parse().ok())
     }
 
+    // The words a person sees inside an element, hidden parts left out. Used to name buttons and fields.
+    // Nothing else of this pass is kept, except (keep_removed) the report of what was hidden.
+    fn seen_text(&mut self, i: usize, ctx: &Ctx, keep_removed: bool) -> String {
+        let (items, controls, removed, forms) = (self.items.len(), self.controls.len(), self.removed.len(), self.forms.len());
+        let out = std::mem::take(&mut self.out);
+        let was = std::mem::replace(&mut self.plain, true);
+        self.walk(i, ctx);
+        self.plain = was;
+        let seen = collapse(&std::mem::replace(&mut self.out, out));
+        self.items.truncate(items);
+        self.ne.truncate(items);
+        self.controls.truncate(controls);
+        self.forms.truncate(forms);
+        self.form_ids.truncate(forms);
+        for f in &mut self.forms {
+            f.controls.retain(|&c| c < controls);
+        }
+        if !keep_removed {
+            self.removed.truncate(removed);
+        }
+        seen
+    }
+
     fn make_control(&mut self, i: usize, form: Option<usize>, visible: bool) -> usize {
         let n = &self.doc.nodes[i];
         let tag = n.tag.clone();
@@ -429,22 +453,36 @@ impl<'a> R<'a> {
         let mut options = vec![];
         let mut value = n.attr("data-ne-value").or(n.attr("value")).unwrap_or("").to_string();
         if tag == "select" {
-            fn opts(doc: &Doc, i: usize, out: &mut Vec<(String, String, bool)>) {
+            fn opts(doc: &Doc, sheet: &Sheet, i: usize, gone: bool, out: &mut Vec<(String, String, bool)>, hidden: &mut Vec<usize>) {
                 for &c in &doc.nodes[i].children {
                     let o = &doc.nodes[c];
+                    let gone = gone || cascade(doc, sheet, c).get("display").map_or(false, |v| v == "none");
                     if o.tag == "option" {
                         let label = text_of(doc, c);
                         let v = o.attr("value").map(|s| s.to_string()).unwrap_or(label.clone());
+                        if gone {
+                            hidden.push(out.len());
+                        }
                         out.push((v, label, o.attr("data-ne-selected").is_some() || (o.attr("selected").is_some() && o.attr("data-ne-unselected").is_none())));
                     } else if o.tag == "optgroup" {
-                        opts(doc, c, out);
+                        opts(doc, sheet, c, gone, out, hidden);
                     }
                 }
             }
-            opts(self.doc, i, &mut options);
+            let mut hidden = vec![];
+            opts(self.doc, self.sheet, i, false, &mut options, &mut hidden);
             if !options.iter().any(|o| o.2) && ftype == "select" {
                 if let Some(o) = options.first_mut() {
                     o.2 = true;
+                }
+            }
+            // a browser does not list a hidden option; only the chosen one still shows in the box
+            for &h in hidden.iter().rev() {
+                if !options[h].2 {
+                    let (_, label, _) = options.remove(h);
+                    if let Some(s) = guard::check(&label) {
+                        self.removed.push(Removed { reason: "hidden list option".into(), text: short(&label, 600), suspicious: Some(s) });
+                    }
                 }
             }
         } else if tag == "textarea" {
@@ -458,7 +496,8 @@ impl<'a> R<'a> {
         let label = id_label
             .or_else(|| spoken("aria-label"))
             .or_else(|| spoken("placeholder"))
-            .or_else(|| if tag == "button" { Some(text_of(self.doc, i)) } else { None })
+            // (reached when nothing on the button is visible: a screen-reader name, unless it gives orders)
+            .or_else(|| if tag == "button" { Some(text_of(self.doc, i)).filter(|t| !t.is_empty() && guard::check_parked(t).is_none()) } else { None })
             .or_else(|| spoken("title"))
             .unwrap_or_default();
         let c = Control {
@@ -509,7 +548,7 @@ impl<'a> R<'a> {
         let tag = n.tag.clone();
         // (a <template shadowrootmode> is a declarative shadow root: people see what is in it)
         if SKIP.contains(&tag.as_str()) && !(tag == "template" && n.attr("shadowrootmode").is_some()) {
-            if tag == "iframe" {
+            if tag == "iframe" && !self.plain {
                 if let Some(src) = n.attr("src") {
                     let src = src.to_string();
                     self.nl(1);
@@ -678,6 +717,10 @@ impl<'a> R<'a> {
             self.nl(if matches!(tag.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "ul" | "ol" | "blockquote" | "pre" | "section" | "article") { 2 } else { 1 });
         }
         match tag.as_str() {
+            // naming a button or field: only its words, no marks, pictures or other fields
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "td" | "th" if self.plain => {}
+            "img" | "input" | "select" | "textarea" if self.plain => return,
+            "button" if self.plain => {}
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let lvl = tag[1..].parse::<usize>().unwrap_or(1);
                 self.out.push_str(&"#".repeat(lvl));
@@ -699,10 +742,13 @@ impl<'a> R<'a> {
                     self.out.push_str(" | ");
                 }
             }
-            "label" => {
+            "label" if !self.plain => {
                 if let Some(f) = n.attr("for") {
-                    let t = text_of(self.doc, i);
-                    self.labels.insert(f.to_string(), t);
+                    let f = f.to_string();
+                    let t = self.seen_text(i, ctx, false);
+                    if !t.is_empty() {
+                        self.labels.insert(f, t);
+                    }
                 }
             }
             "form" => {
@@ -731,6 +777,15 @@ impl<'a> R<'a> {
                 let ci = self.make_control(i, form, true);
                 let ft = self.controls[ci].ftype.clone();
                 let is_btn = tag == "button" || matches!(ft.as_str(), "submit" | "image" | "reset" | "button");
+                // a button is named by what is written on it, not by what only software reads
+                if tag == "button" {
+                    let seen = self.seen_text(i, ctx, true);
+                    if !seen.is_empty() {
+                        self.controls[ci].label = short(&seen, 80);
+                    }
+                } else if is_btn && ft != "image" && !self.controls[ci].value.is_empty() {
+                    self.controls[ci].label = short(&collapse(&self.controls[ci].value), 80);
+                }
                 if is_btn && (form.is_none() || ft == "button" || ft == "reset") && !(self.js && ft != "reset") {
                     // needs JavaScript: show its words, but don't offer it as clickable
                     let t = self.controls[ci].label.clone();
@@ -754,9 +809,9 @@ impl<'a> R<'a> {
             }
             _ => {}
         }
-        let link = if tag == "a" { n.attr("href").map(|h| h.to_string()) } else { None };
+        let link = if tag == "a" && !self.plain { n.attr("href").map(|h| h.to_string()) } else { None };
         // an element with a click handler from scripts acts like a button
-        let jsclick = link.is_none() && n.attr("data-ne-click").is_some() && !matches!(tag.as_str(), "body" | "html" | "main" | "form");
+        let jsclick = !self.plain && link.is_none() && n.attr("data-ne-click").is_some() && !matches!(tag.as_str(), "body" | "html" | "main" | "form");
         let items_before = self.items.len();
         let mark = self.out.len();
         let kids = n.children.clone();
@@ -922,16 +977,25 @@ pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
         form_ids: vec![],
         ne: vec![],
         js: doc.nodes.iter().any(|n| n.attr("data-ne-id").is_some()),
+        plain: false,
     };
-    // pre-collect <label for=..>
+    let ctx = Ctx { color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, bg: Some(Color { r: 255.0, g: 255.0, b: 255.0, a: 1.0 }), font: 16.0, opacity: 1.0, visible: true, pre: false, cliptext: false, flex: false, form: None };
+    // pre-collect <label for=..>: a label can sit after its field. Its place on the page is not known
+    // yet, so the background is not either, and text that gives orders is never taken from here.
+    let early = Ctx { bg: None, ..ctx.clone() };
     for (i, n) in doc.nodes.iter().enumerate() {
         if n.tag == "label" {
             if let Some(f) = n.attr("for") {
-                r.labels.insert(f.to_string(), text_of(doc, i));
+                let mut t = r.seen_text(i, &early, false);
+                if t.is_empty() {
+                    t = text_of(doc, i); // a screen-reader label
+                }
+                if guard::check_parked(&t).is_none() {
+                    r.labels.insert(f.to_string(), t);
+                }
             }
         }
     }
-    let ctx = Ctx { color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, bg: Some(Color { r: 255.0, g: 255.0, b: 255.0, a: 1.0 }), font: 16.0, opacity: 1.0, visible: true, pre: false, cliptext: false, flex: false, form: None };
     r.walk(0, &ctx);
     r.scan_attributes();
     for m in &doc.smuggled {
