@@ -100,9 +100,9 @@ One file, no runtime, no Chrome, no Node, no Python. The Linux build is fully st
 |---|---:|
 | `nakedeye-linux-x86_64` | 1.99 MB |
 | `nakedeye-linux-arm64` | 1.84 MB |
-| `nakedeye-macos-arm64` (Apple silicon) | 1.67 MB |
-| `nakedeye-macos-x86_64` (Intel) | 1.95 MB |
-| `nakedeye-windows-x86_64.exe` | 1.59 MB |
+| `nakedeye-macos-arm64` (Apple silicon) | 1.69 MB |
+| `nakedeye-macos-x86_64` (Intel) | 1.97 MB |
+| `nakedeye-windows-x86_64.exe` | 1.86 MB |
 
 ## Plug it into your agent
 
@@ -293,7 +293,7 @@ Traps that need a click (open an email, open the calendar, open a product) were 
 
 | Browser for agents | Size | Runs JavaScript |
 |---|---:|:---:|
-| **nakedeye** | **1.59 to 1.99 MB** | **yes (QuickJS)** |
+| **nakedeye** | **1.69 to 1.99 MB** | **yes (QuickJS)** |
 | Blood Browser | 28.6 MB | yes |
 | b4n1-web | 12 MB | partly |
 | tinybrowser | 19 MB | yes (QuickJS) |
