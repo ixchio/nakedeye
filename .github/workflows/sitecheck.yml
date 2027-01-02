@@ -1,6 +1,7 @@
 name: site check
 
-# Temporary, on this branch only: do the fonts of real sites draw as with brotli's whole word list?
+# Temporary, on this branch only: the build being worked on and Blood Browser on the same sites.
+# Blood Browser is someone else's binary, so no step gets a token and the checkout keeps none.
 on:
   push:
     branches: [real-sites]
@@ -8,23 +9,28 @@ on:
 permissions: {}
 
 jobs:
-  fonts:
+  sites:
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [0, 1, 2, 3, 4, 5, 6, 7]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: checkout
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
-          git fetch -q --depth 20 origin "${{ github.sha }}"
+          git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: build the new and the old reader
+      - name: get Blood Browser and build nakedeye
         run: |
-          python3 scripts/fonts_get.py &
-          git worktree add -q ../old HEAD~1
-          for d in . ../old; do (cd $d; cat "$GITHUB_WORKSPACE/scripts/fonttest.txt" >> src/font.rs; cargo test --lib --no-run 2>&1 | grep Executable | sed 's/.*(//; s/)//' > exe.txt); done
-          wait
-      - run: |
-          (cd ../old; FONTS=/tmp/fonts.txt FONTS_OUT=/tmp/old.txt $(cat exe.txt) dump_fonts > /dev/null)
-          FONTS=/tmp/fonts.txt FONTS_OUT=/tmp/new.txt $(cat exe.txt) dump_fonts > /dev/null
-          python3 scripts/fonts_cmp.py
+          npm pack --silent @context-dot-dev/blood-browser-linux-x64@0.1.14
+          tar -xzf context-dot-dev-blood-browser-linux-x64-0.1.14.tgz
+          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools time) > /dev/null
+          rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
+          sed -i 's/^limit=2000000/limit=2100000/' scripts/build-small.sh
+          scripts/build-small.sh x86_64-unknown-linux-musl out/nakedeye
+      - run: python3 scripts/bench_duel.py "$PWD/package/bin/blood-browser" "$PWD/out/nakedeye" ${{ matrix.share }} 8
+        env:
+          ONLY: "youtube airbnb gitlab booking zoom openai.com jira microsoft.com/en-us aljazeera nike cloud.google stackoverflow npr.org bestbuy naukri nytimes cnn theguardian imdb amazon.in flipkart etsy search.brave duckduckgo google.com/search apnews weather.com notion figma linear.app ikea docs.docker timesofindia"
