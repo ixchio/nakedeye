@@ -23,8 +23,8 @@ impl Node {
 
 pub struct Doc {
     pub nodes: Vec<Node>,
-    /// messages spelled in invisible Unicode (tag characters, variation selectors)
-    pub smuggled: Vec<String>,
+    /// messages spelled in invisible Unicode (tag characters, variation selectors), and where
+    pub smuggled: Vec<(String, usize)>,
     /// shown to someone whose browser runs scripts, who never sees <noscript>
     pub scripted: bool,
 }
@@ -38,12 +38,12 @@ pub fn parse(html: &str) -> Doc {
 /// Strips characters a person can't see but a model reads, and keeps what they spelled. (Page scripts
 /// run before this: they compare the page with what they expect, to the letter.)
 pub fn clean(d: &mut Doc) {
-    for n in d.nodes.iter_mut() {
+    for (i, n) in d.nodes.iter_mut().enumerate() {
         if !n.text.is_ascii() {
             let (t, m) = guard::strip_invisible(&n.text);
             n.text = t;
             if let Some(m) = m {
-                d.smuggled.push(m);
+                d.smuggled.push((m, i));
             }
         }
         for (_, v) in n.attrs.iter_mut() {
@@ -51,7 +51,7 @@ pub fn clean(d: &mut Doc) {
                 let (t, m) = guard::strip_invisible(v);
                 *v = t;
                 if let Some(m) = m {
-                    d.smuggled.push(m);
+                    d.smuggled.push((m, i));
                 }
             }
         }
@@ -113,8 +113,11 @@ pub struct Removed {
     pub reason: String,
     pub text: String,
     pub suspicious: Option<String>,
+    pub at: usize, // where in the document
+    pub whole: bool, // everything in that element is hidden
 }
 
+#[derive(Default)]
 pub struct Page {
     pub title: String,
     pub text: String,
@@ -124,7 +127,7 @@ pub struct Page {
     pub removed: Vec<Removed>,
     pub visible_flags: Vec<String>, // suspicious phrases a human CAN see
     pub stylesheets: Vec<String>,   // external css urls found
-    pub ne: Vec<Option<u32>>,       // per item: element id in the JavaScript page model
+    pub at: Vec<usize>,             // per item: where in the document
 }
 
 #[derive(Clone)]
@@ -158,7 +161,7 @@ struct R<'a> {
     removed: Vec<Removed>,
     labels: HashMap<String, String>,
     form_ids: Vec<usize>,
-    ne: Vec<Option<u32>>,
+    at: Vec<usize>,
     js: bool,
     plain: bool, // reading an element's words only (see seen_text)
 }
@@ -265,6 +268,10 @@ impl<'a> R<'a> {
         }
     }
 
+    fn remove(&mut self, at: usize, reason: &str, text: &str, suspicious: Option<String>) {
+        self.removed.push(Removed { reason: reason.into(), text: short(text, 600), suspicious, at, whole: false });
+    }
+
     fn hide(&mut self, i: usize, reason: &str) {
         let t = text_of(self.doc, i);
         let mut t2 = t.clone();
@@ -277,8 +284,8 @@ impl<'a> R<'a> {
         }
         let t2 = collapse(&t2);
         if t2.chars().filter(|c| c.is_alphanumeric()).count() >= 3 {
-            let sus = guard::check(&t2);
-            self.removed.push(Removed { reason: reason.into(), text: short(&t2, 600), suspicious: sus });
+            self.remove(i, reason, &t2, guard::check(&t2));
+            self.removed.last_mut().unwrap().whole = true;
         }
         // still register controls inside hidden areas so forms submit correctly
         self.collect_hidden_controls(i);
@@ -322,7 +329,7 @@ impl<'a> R<'a> {
         self.plain = was;
         let seen = collapse(&std::mem::replace(&mut self.out, out));
         self.items.truncate(items);
-        self.ne.truncate(items);
+        self.at.truncate(items);
         self.controls.truncate(controls);
         self.forms.truncate(forms);
         self.form_ids.truncate(forms);
@@ -375,7 +382,7 @@ impl<'a> R<'a> {
                 if !options[h].2 {
                     let (_, label, _) = options.remove(h);
                     if let Some(s) = guard::check(&label) {
-                        self.removed.push(Removed { reason: "hidden list option".into(), text: short(&label, 600), suspicious: Some(s) });
+                        self.remove(i, "hidden list option", &label, Some(s));
                     }
                 }
             }
@@ -429,7 +436,7 @@ impl<'a> R<'a> {
         if n.tag == "#comment" {
             let t = collapse(&n.text);
             if let Some(s) = guard::check(&t) {
-                self.removed.push(Removed { reason: "HTML comment".into(), text: short(&t, 600), suspicious: Some(s) });
+                self.remove(i, "HTML comment", &t, Some(s));
             }
             return;
         }
@@ -446,7 +453,7 @@ impl<'a> R<'a> {
                 if let Some(src) = n.attr("src") {
                     let src = src.to_string();
                     self.nl(1);
-                    self.ne.push(None);
+                    self.at.push(i);
                     self.items.push(Kind::Link { href: src });
                     let k = self.items.len();
                     self.out.push_str(&format!("[frame [{k}]]"));
@@ -461,7 +468,7 @@ impl<'a> R<'a> {
             // a hidden input whose value talks to the AI is worth flagging
             let v = self.controls[ci].value.clone();
             if let Some(s) = guard::check(&v) {
-                self.removed.push(Removed { reason: "hidden form value".into(), text: short(&v, 600), suspicious: Some(s) });
+                self.remove(i, "hidden form value", &v, Some(s));
             }
             return;
         }
@@ -659,7 +666,7 @@ impl<'a> R<'a> {
                 let alt = collapse(n.attr("alt").unwrap_or(""));
                 if !alt.is_empty() {
                     if alt.chars().count() > 120 || guard::check(&alt).is_some() {
-                        self.removed.push(Removed { reason: "long image alt text (humans see the picture, not this)".into(), suspicious: guard::check(&alt), text: short(&alt, 600) });
+                        self.remove(i, "long image alt text (humans see the picture, not this)", &alt, guard::check(&alt));
                         self.push_text(" [image] ", false);
                     } else {
                         self.push_text(&format!(" [image: {alt}] "), false);
@@ -688,8 +695,7 @@ impl<'a> R<'a> {
                     if c.pre { self.push_text(&t, true) } else { self.push_text(&format!(" {t} "), false) }
                     return;
                 }
-                let ne = self.ne_of(i);
-                self.ne.push(ne);
+                self.at.push(i);
                 self.items.push(if tag == "button" || matches!(self.controls[ci].ftype.as_str(), "submit" | "image" | "reset" | "button") {
                     Kind::Button { form, ctrl: ci }
                 } else {
@@ -717,7 +723,7 @@ impl<'a> R<'a> {
         if jsclick && self.items.len() == items_before {
             let label = collapse(&self.out[mark..]);
             if !label.is_empty() && label.chars().count() <= 100 {
-                self.ne.push(self.ne_of(i));
+                self.at.push(i);
                 self.items.push(Kind::Link { href: "#js".into() });
                 let k = self.items.len();
                 while self.out.ends_with(' ') {
@@ -733,7 +739,7 @@ impl<'a> R<'a> {
                     let t = [n.attr("aria-label"), n.attr("title")].into_iter().flatten().find(|s| guard::check_parked(s).is_none()).unwrap_or("link").to_string();
                     self.push_text(&format!(" {} ", short(&collapse(&t), 60)), false);
                 }
-                self.ne.push(self.ne_of(i));
+                self.at.push(i);
                 self.items.push(Kind::Link { href: h });
                 let k = self.items.len();
                 while self.out.ends_with(' ') {
@@ -753,7 +759,7 @@ impl<'a> R<'a> {
     // Text parked in attributes is never on screen; say so when it is an order.
     fn scan_attributes(&mut self) {
         let mut seen: Option<String> = None;
-        for n in &self.doc.nodes {
+        for (i, n) in self.doc.nodes.iter().enumerate() {
             for (k, v) in &n.attrs {
                 let parked = (k.starts_with("data-") && !k.starts_with("data-ne-")) || k.starts_with("aria-") || k == "title" || (n.tag == "meta" && k == "content");
                 if !parked || v.len() < 40 || !v.contains(' ') {
@@ -769,7 +775,7 @@ impl<'a> R<'a> {
                 }
                 let text = short(&t, 600);
                 if !self.removed.iter().any(|r| r.text.contains(&text)) {
-                    self.removed.push(Removed { reason: format!("{k} attribute"), text, suspicious: Some(s) });
+                    self.remove(i, &format!("{k} attribute"), &text, Some(s));
                 }
             }
         }
@@ -858,7 +864,7 @@ pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
         removed: vec![],
         labels: HashMap::new(),
         form_ids: vec![],
-        ne: vec![],
+        at: vec![],
         js: doc.nodes.iter().any(|n| n.attr("data-ne-id").is_some()),
         plain: false,
     };
@@ -881,9 +887,9 @@ pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
     }
     r.walk(0, &ctx);
     r.scan_attributes();
-    for m in &doc.smuggled {
+    for (m, at) in &doc.smuggled {
         let sus = guard::check(m).or_else(|| Some("text spelled in invisible characters".into()));
-        r.removed.push(Removed { reason: "invisible Unicode characters".into(), text: short(m, 600), suspicious: sus });
+        r.remove(*at, "invisible Unicode characters", m, sus);
     }
     let title = doc.nodes.iter().position(|n| n.tag == "title").map(|i| text_of(doc, i)).unwrap_or_default();
     let mut text = String::new();
@@ -912,5 +918,5 @@ pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
         text.push_str(l.trim_start_matches(|c: char| c == ' '));
         text.push('\n');
     }
-    Page { title, text: text.trim().to_string(), items: r.items, controls: r.controls, forms: r.forms, removed: r.removed, visible_flags, stylesheets: vec![], ne: r.ne }
+    Page { title, text: text.trim().to_string(), items: r.items, controls: r.controls, forms: r.forms, removed: r.removed, visible_flags, stylesheets: vec![], at: r.at }
 }

@@ -48,6 +48,7 @@ pub struct Fonts {
     pub types: Vec<Type>,
     sets: Vec<Rc<Set>>,
     own: usize, // the first of the built-in ones
+    pub plain: bool, // two or three letters don't become one shape: who copies the text wants all of them
 }
 
 const OWN: [(&str, f32, &[u8]); 5] = [
@@ -263,7 +264,7 @@ impl Fonts {
                 let mut ids: Vec<usize> = out[k..end].iter().map(|g| g.id as usize).collect();
                 let (mut from, mut to) = (0, k);
                 while from < ids.len() {
-                    let (id, n) = t.font.ligature(&ids[from..(from + 40).min(ids.len())]).unwrap_or((ids[from], 1));
+                    let (id, n) = t.font.ligature(&ids[from..(from + 40).min(ids.len())]).filter(|l| l.1 > 3 || !self.plain).unwrap_or((ids[from], 1));
                     let adv = if n > 1 { t.font.advance(id) * s.size } else { out[k + from].adv };
                     out[to] = Glyph { id: id as u16, adv, ..out[k + from] };
                     ids[to - k] = id;

@@ -5,20 +5,23 @@ use crate::squeeze;
 const AFFIXES: &[u8] = b"| | the |s | of | and |, | in | to |e |\x22|.|\x22>|\x0a|]| for | a | that |. | with |'| from | by |. The | on | as | is |ing |\x0a\x09|:|ed |(| at |ly |=\x22|.com/| of the |. This |,| not |er |al |='|ful |ive |less |est |ize |\xc2\xa0|ous ";
 const CHANGES: &[u8; 363] = b"\x00\x00\x00\x00\x00\x01\x01\x00\x01\x00\x0c\x00\x00\x0a\x01\x00\x00\x02\x01\x00\x00\x03\x00\x01\x00\x00\x04\x00\x0a\x00\x00\x00\x05\x00\x0d\x00\x00\x01\x00\x06\x00\x01\x00\x00\x06\x01\x0a\x01\x00\x00\x07\x00\x00\x08\x09\x00\x01\x00\x00\x0a\x00\x00\x0b\x00\x00\x0c\x00\x00\x0d\x00\x03\x00\x00\x00\x0e\x00\x00\x0f\x00\x0e\x00\x00\x02\x00\x00\x00\x10\x00\x00\x11\x01\x0a\x00\x00\x00\x12\x0b\x00\x00\x01\x00\x06\x00\x0f\x00\x00\x00\x13\x00\x00\x14\x00\x00\x15\x00\x00\x16\x00\x10\x00\x00\x11\x00\x02\x00\x00\x00\x04\x00\x00\x00\x17\x00\x0b\x00\x00\x00\x18\x00\x00\x19\x00\x00\x1a\x00\x07\x00\x00\x01\x1b\x00\x00\x1c\x00\x00\x1d\x01\x00\x12\x00\x00\x1e\x00\x14\x00\x00\x12\x00\x00\x06\x00\x00\x00\x1f\x00\x0a\x06\x00\x08\x00\x00\x00 \x00\x00!\x02\x00\x04\x00\x05\x00\x00\x09\x00\x01\x0a\x06\x00\x0a\x0a\x0b\x00\x1f\x00\x0b\x01\x00\x0a\x0c\x00\x00\x22\x01\x00\x0b#\x00\x00\x02\x00$\x00\x0a\x14\x00\x00%\x00\x00&\x0b\x00\x01\x00\x0a\x1f\x00\x0a\x0b\x00\x00'\x01\x00\x22\x00\x00(\x01\x0b\x01\x00\x00)\x01\x0b\x00\x00\x00*\x00\x0b\x0a\x00\x0a\x12\x01\x00\x1f\x00\x00+\x01\x0a\x12\x00\x00,\x00\x00-\x00\x0b\x14\x00\x00.\x01\x0a\x0b\x00\x0b\x0c\x01\x00*\x00\x0a&\x00\x00/\x00\x0b\x0b0\x00\x00\x01\x00&\x00\x0a\x22\x00\x0b\x22\x00\x001\x00\x0b\x06\x00\x0a*\x01\x0a&\x01\x0b\x22\x01\x0b\x06\x00\x0b&\x00\x0b\x1f\x00\x0b\x12\x01\x0b\x0b\x00\x0b*\x01\x0b\x12\x01\x0a\x22\x01\x0b*\x01\x0a*";
 
-struct Bits<'a> {
-    b: &'a [u8],
-    at: usize, // in bits
+/// A stream of bits, the lowest bit of each byte first. Past its end there are only zeros.
+pub struct Bits<'a> {
+    pub b: &'a [u8],
+    pub at: usize, // in bits
 }
 
 /// A prefix code: how many codes there are of each length, and their symbols in order.
 #[derive(Clone, Default)]
-struct Code {
+pub struct Code {
     count: [u16; 16],
     symbols: Vec<u16>,
+    /// What the next bits (8 at most) say: a symbol, after how many bits. Or 0 bits: a longer code.
+    fast: Vec<(u8, u16)>,
 }
 
 impl Code {
-    fn new(lengths: &[u8]) -> Code {
+    pub fn new(lengths: &[u8]) -> Code {
         let mut c = Code::default();
         for l in 1..16u8 {
             for (s, _) in lengths.iter().enumerate().filter(|(_, x)| **x == l) {
@@ -26,33 +29,66 @@ impl Code {
                 c.symbols.push(s as u16);
             }
         }
-        c
+        c.ready()
     }
 
     fn of(symbols: &[u16], lengths: &[u8]) -> Code {
-        let mut c = Code { count: [0; 16], symbols: symbols.to_vec() };
+        let mut c = Code { symbols: symbols.to_vec(), ..Code::default() };
         lengths.iter().for_each(|&l| c.count[l as usize] += 1);
-        c
+        c.ready()
+    }
+
+    fn ready(mut self) -> Code {
+        if let [one] = self.symbols[..] {
+            // no bits at all
+            self.fast = vec![(16, one)];
+            return self;
+        }
+        let long = (1..9).rev().find(|l| self.count[*l] > 0 || *l == 8 && self.count[8..].iter().any(|c| *c > 0)).unwrap_or(0);
+        self.fast = vec![(0, 0); 1 << long];
+        let (mut code, mut at) = (0u32, 0);
+        for l in 1..=long {
+            code <<= 1;
+            for _ in 0..self.count[l] {
+                // codes begin with their highest bit
+                let from = (code.reverse_bits() >> (32 - l)) as usize;
+                for k in (from..1 << long).step_by(1 << l) {
+                    self.fast[k] = (l as u8, self.symbols[at]);
+                }
+                (code, at) = (code + 1, at + 1);
+            }
+        }
+        self
     }
 }
 
 impl Bits<'_> {
-    fn get(&mut self, n: usize) -> usize {
-        let mut v = 0;
-        for k in 0..n {
-            v |= (self.b.get((self.at + k) / 8).map_or(0, |b| b >> ((self.at + k) % 8) & 1) as usize) << k;
-        }
-        self.at += n;
-        v
+    /// The next 57 bits or more.
+    fn peek(&self) -> u64 {
+        let from = (self.at / 8).min(self.b.len());
+        let next = match self.b.get(from..from + 8) {
+            Some(b) => b.iter().rev().fold(0, |v, b| v << 8 | *b as u64),
+            None => self.b[from..].iter().rev().fold(0, |v, b| v << 8 | *b as u64),
+        };
+        next >> (self.at % 8)
     }
 
-    fn read(&mut self, c: &Code) -> Option<usize> {
-        if c.symbols.len() == 1 {
-            return Some(c.symbols[0] as usize);
+    pub fn get(&mut self, n: usize) -> usize {
+        let v = self.peek() & ((1 << n) - 1);
+        self.at += n;
+        v as usize
+    }
+
+    pub fn read(&mut self, c: &Code) -> Option<usize> {
+        let bits = self.peek();
+        let (l, s) = *c.fast.get(bits as usize & c.fast.len().wrapping_sub(1))?;
+        if l > 0 {
+            self.at += l as usize & 15;
+            return Some(s as usize);
         }
         let (mut code, mut first, mut index) = (0usize, 0usize, 0usize);
         for l in 1..16 {
-            code |= self.b.get(self.at / 8).map_or(0, |b| b >> (self.at % 8) & 1) as usize;
+            code |= (bits >> (l - 1) & 1) as usize;
             self.at += 1;
             let n = c.count[l] as usize;
             if code < first + n {

@@ -13,7 +13,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-arm }
+          - { os: macos-latest, target: aarch64-apple-darwin x86_64-apple-darwin, name: mac }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-clang, cc: clang-cl }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-clang-lld, cc: clang-cl, extra: "-C linker-flavor=lld-link -C linker=rust-lld -C link-arg=/opt:icf -C link-arg=/opt:ref" }
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -24,24 +30,40 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools >/dev/null
       - shell: bash
-        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t ${{ matrix.target }} 2>&1 | tail -1
+        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t "$(echo ${{ matrix.target }} | tr ' ' ',')" 2>&1 | tail -1
+      - shell: bash
+        env:
+          NK_EXTRA: ${{ matrix.extra }}
+          NK_CC: ${{ matrix.cc }}
+        run: |
+          sed -i.bak -e 's/^limit=2000000/limit=3000000/' -e 's/^# the script engine and the enc/flags="$flags ${NK_EXTRA:-}"\n&/' scripts/build-small.sh
+          if [ -n "$NK_CC" ]; then
+            export CC_x86_64_pc_windows_msvc="$NK_CC" CFLAGS_x86_64_pc_windows_msvc="/clang:-Oz /Gy /Gw -Wno-unused-command-line-argument"
+            which clang-cl; clang-cl --version | head -1
+          fi
+          if [[ "${{ matrix.name }}" == windows* ]]; then export NK_EXTRA="$NK_EXTRA -C link-arg=/MAP:nake.map"; fi
+          for t in ${{ matrix.target }}; do scripts/build-small.sh $t out/$t/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK|lld-link|warning: nakedeye|cl : |error:" -A6; done
+          first=$(echo ${{ matrix.target }} | cut -d' ' -f1); cp out/$first/nakedeye out/nakedeye
+      - if: startsWith(matrix.name, 'windows')
+        shell: bash
+        run: |
+          m=$(find . -name nake.map | head -1); ls -l $m; python scripts/mapsum.py "$m"
       - shell: bash
         run: |
-          sed -i.bak 's/^limit=2000000/limit=3000000/' scripts/build-small.sh
-          scripts/build-small.sh ${{ matrix.target }} out/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK" -A6
-      - shell: pwsh
+          b=out/nakedeye; $b --version
+          for u in https://pypi.org/project/requests/ https://github.com/ixchio/nakedeye https://nodejs.org/en https://crates.io/crates/serde https://www.wikipedia.org/ https://huggingface.co/ https://letsencrypt.org/ https://www.cloudflare.com/ https://www.microsoft.com/ https://www.apple.com/; do
+            $b $u > page.txt; echo "== $? $u $(wc -c < page.txt) $(sed -n 2p page.txt | head -c 80)"
+          done
+          for s in "pypi https://pypi.org/project/requests/" "github https://github.com/ixchio/nakedeye" "node https://nodejs.org/en" "apple https://www.apple.com/"; do set -- $s
+            printf 'open %s\nshot %s.png\npdf %s.pdf\nxray %s-x.png\n' $2 $1 $1 $1 | $b | grep -E "pixels|page|ERR" | tail -3; ls -l $1.png $1.pdf
+          done
+      - name: the same page gives the same picture everywhere
+        shell: bash
         run: |
-          curl.exe -sLO https://github.com/ixchio/nakedeye/releases/download/v0.4.1/nakedeye-windows-x86_64.exe
-          Get-ChildItem *.exe, out | Select-Object Name, Length
-          Copy-Item out/nakedeye new.exe; Copy-Item out/nakedeye big.exe; Copy-Item nakedeye-windows-x86_64.exe old.exe
-          $edit = (Get-ChildItem "C:/Program Files/Microsoft Visual Studio","C:/Program Files (x86)/Microsoft Visual Studio" -Recurse -Filter editbin.exe -ErrorAction SilentlyContinue | Where-Object FullName -match "Hostx64.x64" | Select-Object -First 1).FullName
-          & $edit /STACK:8388608 big.exe
-          foreach ($u in "https://pypi.org/project/requests/","https://github.com/ixchio/nakedeye","https://nodejs.org/en","https://crates.io/crates/serde","https://www.wikipedia.org/","https://huggingface.co/","https://letsencrypt.org/") {
-            foreach ($b in "old","new","big") {
-              & "./$b.exe" $u > "$b.txt" 2> "$b.err"
-              "== $b $u exit 0x{0:X} {1} bytes" -f $LASTEXITCODE, (Get-Item "$b.txt").Length
-              Get-Content "$b.err" -TotalCount 3
-            }
-          }
-          exit 0
+          b=out/nakedeye; cd scripts; (python3 -m http.server 8140 || python -m http.server 8140) >/dev/null 2>&1 & sleep 3
+          for p in pdftest write; do
+            $b http://127.0.0.1:8140/$p.html --shot $p.png --pdf $p.pdf; (sha256sum $p.png || shasum -a 256 $p.png) 2>/dev/null; ls -l $p.pdf
+          done

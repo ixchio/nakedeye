@@ -21,13 +21,20 @@ rquickjs = { version = "0.15", default-features = false, features = ["std", "loa
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 ring = { version = "0.17", default-features = false }
-webpki-roots = "1"
+
+# these C libraries would add 13 KB of tables for exp, log and pow; the same functions do without here
+[target.'cfg(target_env = "musl")'.dependencies]
+libm = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 native-tls = { version = "0.2", default-features = false }
 
 [build-dependencies]
 miniz_oxide = "0.9"
+webpki-roots = "1"
+
+[dev-dependencies]
+webpki-roots = "1"
 
 [profile.release]
 opt-level = "z"

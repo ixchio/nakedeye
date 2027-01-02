@@ -12,7 +12,7 @@ pub struct Album {
 }
 
 /// The most pixels a picture may have.
-const MOST: usize = 50_000_000;
+pub const MOST: usize = 50_000_000;
 
 impl Album {
     pub fn add(&mut self, url: &str, data: Vec<u8>) {
@@ -715,6 +715,19 @@ pub fn size(d: &[u8]) -> [Option<f32>; 3] {
         }),
         None => [None; 3],
     }
+}
+
+/// How many numbers each pixel of a JPEG picture has: 1 for gray, 3 for colors.
+pub fn parts(d: &[u8]) -> usize {
+    let mut at = 2;
+    while at + 9 < d.len() && d[at] == 255 {
+        match d[at + 1] {
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return d[at + 9] as usize,
+            0xff => at += 1,
+            _ => at += 2 + be(d, at + 2, 2).max(2),
+        }
+    }
+    0
 }
 
 /// The same for a drawing, from what its first tag says.

@@ -297,6 +297,13 @@ def crypto(folder):
     text, n = re.subn(r'target_arch = "x86_64",\s+(target_arch = "x86"\s+\)\)\]\s+DynKey::Simd\(c\))', r"\1", text)
     assert n == 2
     open(path, "w", encoding="utf-8", newline="\n").write(text)
+    # (with a field that has no value, the keys of those two can't be made, and what would use them goes)
+    for name in ["clmulavxmovbe", "vclmulavx2"]:
+        name = f"src/aead/gcm/{name}.rs"
+        edit(folder, name, ("pub struct Key {\n", "pub struct Key {\n    never: core::convert::Infallible,\n"))
+        path = os.path.join(folder, *name.split("/"))
+        text = open(path, encoding="utf-8").read()
+        open(path, "w", encoding="utf-8", newline="\n").write(rust_body(text, "pub(in super::super) fn new(", "unreachable!()"))
     edit(folder, "src/digest/sha2/sha2_32.rs", ("""            } else if let Some(cpu) = cpu.get_feature() {
                 sha2_32_ffi!(unsafe { Ssse3 => sha256_block_data_order_ssse3 }, state, data, cpu)
 """, ""))
