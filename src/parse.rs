@@ -274,15 +274,20 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
 
 /// A whole page.
 pub fn parse(html: &str) -> Doc {
-    read(html, true)
+    read(html, true, false)
 }
 
 /// A piece of a page, as scripts add them.
 pub fn piece(html: &str) -> Doc {
-    read(html, false)
+    read(html, false, false)
 }
 
-fn read(html: &str, whole: bool) -> Doc {
+/// XML, as scripts read it: every tag can close itself, and none is special.
+pub fn xml(text: &str) -> Doc {
+    read(text, false, true)
+}
+
+fn read(html: &str, whole: bool, xml: bool) -> Doc {
     let mut p = P { nodes: vec![], stack: vec![0], whole };
     add(&mut p.nodes, 0, "#doc".into(), vec![], String::new());
     let s = html;
@@ -307,6 +312,13 @@ fn read(html: &str, whole: bool) -> Doc {
             let c = s[(i + 4).min(end)..end].to_string();
             p.add("#comment".into(), vec![], c);
             i = (end + 3).min(b.len());
+            text_start = i;
+            continue;
+        }
+        if xml && let Some(c) = s[i..].strip_prefix("<![CDATA[") {
+            let end = c.find("]]>").unwrap_or(c.len());
+            p.text(&c[..end]);
+            i = (i + 9 + end + 3).min(b.len());
             text_start = i;
             continue;
         }
@@ -344,7 +356,7 @@ fn read(html: &str, whole: bool) -> Doc {
         text_start = i;
         if let Some(name) = inner.strip_prefix('/') {
             let tag: String = name.trim().split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("").to_ascii_lowercase();
-            if tag == "br" {
+            if tag == "br" && !xml {
                 p.ready("");
                 p.add("br".into(), vec![], String::new());
                 continue;
@@ -383,9 +395,27 @@ fn read(html: &str, whole: bool) -> Doc {
                 }
             }
         }
-        p.implied_close(&tag);
+        if !xml {
+            p.implied_close(&tag);
+            // (rows are always in a part of a table, and cells in a row)
+            let cell = tag == "td" || tag == "th";
+            if (cell || tag == "tr") && p.nodes[p.cur()].tag == "table" {
+                let n = p.add("tbody".into(), vec![], String::new());
+                p.stack.push(n);
+            }
+            if cell && matches!(p.nodes[p.cur()].tag.as_str(), "tbody" | "thead" | "tfoot") {
+                let n = p.add("tr".into(), vec![], String::new());
+                p.stack.push(n);
+            }
+        }
         p.ready(&tag);
         let id = p.add(tag.clone(), attrs, String::new());
+        if xml {
+            if !self_close {
+                p.stack.push(id);
+            }
+            continue;
+        }
         if VOID.contains(&tag.as_str()) || (self_close && (tag == "svg" || tag == "path" || p.stack.iter().any(|&n| p.nodes[n].tag == "svg"))) {
             continue;
         }
@@ -426,7 +456,7 @@ pub fn finish(mut nodes: Vec<Node>) -> Doc {
         }
         nodes[n].children = kids;
     }
-    Doc { nodes, smuggled: vec![], scripted: false }
+    Doc { nodes, smuggled: vec![], scripted: false, live: false, known: vec![] }
 }
 
 /// A new node under `parent`.

@@ -1,6 +1,7 @@
 // The browser session: load pages, click, type, submit, go back.
 use nakedeye::css::Sheet;
 use nakedeye::json::Json;
+use crate::js::{Act, Live, NODE, Nav, Outcome};
 use crate::net::{Files, Net, Via, private_ip};
 use nakedeye::page::{self, Kind, Page, Source};
 use nakedeye::css::WIDE;
@@ -47,6 +48,18 @@ pub fn debug() -> bool {
 const CHUNK: usize = 8000;
 const MAX_BODY: usize = 8 << 20;
 
+/// How much text a page has as it came to be shown before its scripts are done, and how long they get first.
+const ENOUGH: usize = 2500;
+const FIRST: u64 = 700;
+
+/// A page as it reads, and the styles that took.
+struct Look {
+    doc: page::Doc,
+    page: Page,
+    styles: Styles,
+    sheet: Sheet,
+}
+
 pub struct Loaded {
     pub url: Url,
     hash: String, // the #part it was opened with
@@ -57,11 +70,65 @@ pub struct Loaded {
     doc: page::Doc,
     styles: Styles,
     sheet: Sheet,
-    js: Option<crate::js::Session>,
+    js: Option<Live>,
+    /// it is the page as it came: its scripts were still at work when it was shown
+    early: bool,
+    /// the text as it was last shown, if it is another one by now
+    seen: Option<String>,
     smuggled: Vec<(String, usize)>,
     notes: Vec<String>,
     at_home: bool, // it is on this machine or this network
-    files: Option<Files>, // fonts and pictures, once a picture of it was taken
+    files: Option<Files>, // what was fetched for it: styles while it is early, fonts and pictures once a picture was taken
+}
+
+impl Loaded {
+    /// Shows something else from now on.
+    fn shows(&mut self, look: Look) {
+        let old = std::mem::take(&mut self.page.text);
+        if look.page.text != old && self.seen.is_none() {
+            self.seen = Some(old);
+        }
+        Look { doc: self.doc, page: self.page, styles: self.styles, sheet: self.sheet } = look;
+    }
+
+    /// The number of every item by its node, for the page that takes this one's place: what is still there
+    /// keeps its number. (Not if most of it is gone: then they start over.)
+    fn numbers(&self, next: &page::Doc) -> Vec<(u32, usize)> {
+        let id = |n: &page::Node| n.attr("data-ne-id")?.parse().ok();
+        let of = |i: usize| if self.early { Some(NODE + i as u32) } else { id(self.doc.nodes.get(i)?) };
+        let mut all: Vec<(u32, usize)> = self.page.at.iter().enumerate().filter_map(|(k, &i)| Some((of(i)?, k + 1))).collect();
+        all.sort_unstable();
+        let left = next.nodes.iter().filter_map(id).filter(|id| all.binary_search_by_key(id, |k| k.0).is_ok()).count();
+        if left * 2 < all.len() {
+            all.clear();
+        }
+        all
+    }
+}
+
+/// The lines a page has that it did not have before, if they are few and not much is gone.
+fn news(old: &str, new: &str) -> Option<String> {
+    let sorted = |s: &'_ str| {
+        let mut v: Vec<String> = s.lines().map(|l| l.trim().to_string()).collect();
+        v.sort_unstable();
+        v
+    };
+    let (had, has) = (sorted(old), sorted(new));
+    let gone = had.iter().filter(|l| has.binary_search(l).is_err()).count();
+    let (mut out, mut gap) = (String::new(), true);
+    for l in new.lines().filter(|l| !l.trim().is_empty()) {
+        if had.binary_search(&l.trim().to_string()).is_ok() {
+            gap = true;
+            continue;
+        }
+        if gap {
+            out.push_str("…\n");
+        }
+        gap = false;
+        out.push_str(l);
+        out.push('\n');
+    }
+    (!out.is_empty() && out.len() * 3 < new.len() && gone * 5 < had.len()).then_some(out)
 }
 
 pub struct Browser {
@@ -72,6 +139,8 @@ pub struct Browser {
     history: Vec<String>,
     pub css: bool,
     pub js: bool,
+    /// pages are always shown with their scripts done
+    pub wait: bool,
     jar: Arc<Mutex<Jar>>,
     hops: usize,
     /// set while a page's own form is being posted
@@ -261,7 +330,7 @@ fn links_of(doc: &page::Doc, u: &Url) -> Vec<String> {
     page::stylesheets(doc).iter().filter_map(|s| if let Source::Link(l) = s { Some(base.join(l)?.to_string()) } else { None }).take(MAX_SHEETS).collect()
 }
 
-const MAX_SHEETS: usize = 24;
+const MAX_SHEETS: usize = 100;
 
 /// The text of every style sheet of a page with the address it came from, in the order they count.
 pub type Styles = Vec<(Url, Rc<str>)>;
@@ -424,6 +493,8 @@ fn missing(other: &[(String, usize)], here: &[(String, usize)]) -> Vec<(String, 
     other.iter().filter(|x| !here.iter().any(|y| y.0 == x.0)).map(|x| (x.0.clone(), usize::MAX)).collect()
 }
 
+const WIPED: &str = "[nakedeye] this page's scripts removed most of its text, so you see it as the server sent it";
+
 fn dialog_notes(d: &[String]) -> Vec<String> {
     d.iter()
         .take(5)
@@ -466,7 +537,7 @@ pub fn fix_url(s: &str) -> String {
 
 impl Browser {
     pub fn new() -> Self {
-        Browser { net: Net::new(Via::from_env(), UA), tor: None, tor_nets: Default::default(), cur: None, history: vec![], css: true, js: true, jar: Default::default(), hops: 0, form_from: None }
+        Browser { net: Net::new(Via::from_env(), UA), tor: None, tor_nets: Default::default(), cur: None, history: vec![], css: true, js: true, wait: false, jar: Default::default(), hops: 0, form_from: None }
     }
 
     /// Tor mode. If Tor isn't up yet (say, Tor Browser opens later), it still points at
@@ -549,122 +620,159 @@ impl Browser {
         let hash = url.split_once('#').filter(|_| !final_url.contains('#')).map(|(_, f)| format!("#{f}")).unwrap_or_default();
         let low = ctype.to_ascii_lowercase();
         let is_html = low.contains("html") || (low.is_empty() && bytes.iter().take(512).any(|&b| b == b'<'));
-        let mut sheet = Sheet::default();
-        let mut styles = vec![];
-        let mut kept = page::parse("");
-        let mut session = None;
-        let mut smuggled = vec![];
-        let mut notes = vec![];
-        let page = if is_html {
+        let (mut live, mut early, mut notes, mut kept) = (None, false, vec![], None);
+        let plain = |text: String| Look { doc: page::parse(""), page: Page { text, ..Page::default() }, styles: vec![], sheet: Sheet::default() };
+        let mut look = if is_html {
             let Some(reach) = self.reach(&u, at_home) else { return format!("ERROR: {u} can not be opened") };
-            let r2 = reach.clone();
-            let files: crate::js::FileBox = std::rc::Rc::new(RefCell::new(Files::new(Arc::new(move |x: &str| r2.file(x)))));
-            let mut doc = nakedeye::parse::parse(&decode(&bytes, &ctype));
-            // the styles are needed in any case, so they can arrive while the scripts run
-            for x in if self.css { links_of(&doc, &u) } else { vec![] } {
-                files.borrow_mut().want(&x);
-            }
-            let mut before: Option<page::Doc> = None;
+            let html = decode(&bytes, &ctype);
+            let mut doc = nakedeye::parse::parse(&html);
             // run the page's scripts, then shield whatever they built
-            if self.js && crate::js::has_scripts(&doc) {
-                let (jar, cu) = (self.jar.clone(), u.clone());
-                let cookie: std::rc::Rc<dyn Fn(Option<String>) -> String> = std::rc::Rc::new(move |v: Option<String>| match v {
-                    Some(v) => {
-                        jar.lock().unwrap().script_store(&cu, &v);
-                        String::new()
-                    }
-                    None => jar.lock().unwrap().script_header(&cu).unwrap_or_default(),
-                });
-                let ua = if self.tor.is_some() { TOR_UA } else { UA };
-                let ask: crate::js::Fetch = Arc::new(move |m: &str, u: &str, body: Option<String>, wants: &str| reach.script(m, u, body, wants));
-                let patience = if self.tor.is_some() { 12 } else { 3 };
-                if let Some((sess, out)) = crate::js::Session::start(&doc, &format!("{final_url}{hash}"), ua, ask, files.clone(), cookie, patience) {
-                    if let Some(nav) = out.nav {
-                        if debug() {
-                            let to = match &nav {
-                                crate::js::Nav::Get(u) => u,
-                                crate::js::Nav::Submit { url, .. } => url,
-                            };
-                            eprintln!("js: the page sent us on to {to}");
-                        }
-                        if self.hops < 4 {
-                            self.hops += 1;
-                            let r = self.follow(nav, push, &u);
-                            self.hops = 0;
-                            return r;
-                        }
-                    }
-                    self.hops = 0;
-                    before = Some(std::mem::replace(&mut doc, out.doc));
-                    doc.scripted = true;
-                    notes = dialog_notes(&out.dialogs);
-                    if out.failed > 0 && debug() {
-                        notes.push(format!("[nakedeye] JavaScript: {} scripts ran, {} failed, {} skipped", out.ran, out.failed, out.skipped));
-                    }
-                    session = Some(sess);
-                }
-            }
-            let ran = begun.elapsed();
+            live = (self.js && crate::js::has_scripts(&doc)).then(|| self.scripts(html, format!("{final_url}{hash}"), &reach, &u));
             page::clean(&mut doc);
-            if let Some(b) = &mut before {
-                // what was smuggled in the page as served stays reported, even if scripts took it out
-                page::clean(b);
-                let more = missing(&b.smuggled, &doc.smuggled);
-                doc.smuggled.extend(more);
-                b.smuggled = doc.smuggled.clone();
-                // compare like with like: a big <noscript> would otherwise look like text the scripts removed
-                b.scripted = true;
-            }
-            smuggled = doc.smuggled.clone();
-            styles = self.styles_for(&doc, &u, &files);
-            sheet = sheet_of(&styles, base_of(&doc, &u), false);
-            let styled = begun.elapsed();
-            let after = page::render(&doc, &sheet);
-            // scripts must never make a page worse: if they wiped most of the text, or hid nearly all of it,
-            // keep the page as served, under its own styles and not the ones scripts added. Hiding a part
-            // is ordinary (menus and tabs fold up), so that alone is no reason.
-            let had = before.as_ref().map_or(0, page::words);
-            let (wiped, hid) = (page::words(&doc) * 2 < had, after.text.len() * 7 < had);
-            let served = before.filter(|_| wiped || hid).map(|b| {
-                let all = self.styles_for(&b, &u, &files);
-                let s = sheet_of(&all, base_of(&b, &u), false);
-                (page::render(&b, &s), s, all, b)
-            });
-            if debug() {
-                eprintln!("js: text after scripts: {} bytes, as served: {:?}", after.text.len(), served.as_ref().map(|s| s.0.text.len()));
-                let ms = |d: Duration| d.as_millis() as u64;
-                eprintln!("time: page {} ms ({} bytes, status {status}), scripts {} ms, styles {} ms, reading {} ms, all {} ms", ms(arrived), bytes.len(), ms(ran - arrived), ms(styled - ran), ms(begun.elapsed() - styled), ms(begun.elapsed()));
-            }
-            match served {
-                Some((original, s, all, b)) if after.text.len() * 2 < original.text.len() => {
-                    (sheet, styles, kept) = (s, all, b);
-                    session = None;
-                    notes.push("[nakedeye] this page's scripts removed most of its text, so you see it as the server sent it".into());
-                    original
+            let files = RefCell::new(Files::new(Arc::new(move |x: &str| reach.file(x))));
+            if let Some(l) = &live {
+                doc.scripted = true;
+                // the styles are needed in any case, so they can arrive while the scripts run
+                for x in if self.css { links_of(&doc, &u) } else { vec![] } {
+                    files.borrow_mut().want(&x);
                 }
-                _ => {
-                    kept = doc;
-                    after
+                // A page that says enough as it came is read right away. Unless its scripts are quick, that is
+                // what the agent gets, and they go on behind it. (Not if something on it talks to agents: a
+                // person may never get to see that, and then only the finished page tells.)
+                let mut at_once = None;
+                if !self.wait && page::words(&doc) > ENOUGH {
+                    doc.live = true;
+                    let l = self.look(std::mem::take(&mut doc), &u, &files);
+                    let calm = l.page.visible_flags.is_empty() && l.page.removed.iter().all(|r| r.suspicious.is_none());
+                    at_once = Some((l, calm));
                 }
+                if debug() {
+                    let (n, calm) = at_once.as_ref().map_or((0, true), |(l, calm)| (l.page.text.len(), *calm));
+                    eprintln!("as it came: {n} characters, calm: {}", calm as u8);
+                }
+                let first = Duration::from_millis(FIRST * if self.tor.is_some() { 4 } else { 1 });
+                let until = at_once.as_ref().filter(|(l, calm)| *calm && l.page.text.len() > ENOUGH).map(|_| begun + arrived + first);
+                let out = l.result(until);
+                let ran = begun.elapsed();
+                let was = at_once.map(|a| a.0);
+                let look = match out {
+                    None => {
+                        early = true;
+                        was.unwrap_or_else(|| plain(String::new()))
+                    }
+                    Some(None) => {
+                        live = None;
+                        let mut doc = was.map_or(doc, |l| l.doc);
+                        doc.live = false;
+                        self.look(doc, &u, &files)
+                    }
+                    Some(Some(out)) => {
+                        if let Some(nav) = out.nav {
+                            if debug() {
+                                let to = match &nav {
+                                    Nav::Get(u) => u,
+                                    Nav::Submit { url, .. } => url,
+                                };
+                                eprintln!("js: the page sent us on to {to}");
+                            }
+                            if self.hops < 4 {
+                                self.hops += 1;
+                                let r = self.follow(nav, push, &u);
+                                self.hops = 0;
+                                return r;
+                            }
+                        }
+                        self.hops = 0;
+                        if out.failed > 0 && debug() {
+                            notes.push(format!("[nakedeye] JavaScript: {} scripts ran, {} failed, {} skipped", out.ran, out.failed, out.skipped));
+                        }
+                        notes.extend(dialog_notes(&out.dialogs));
+                        let (look, fine) = self.settled(out.doc, was.map_or(doc, |l| l.doc), vec![], &u, &files);
+                        if !fine {
+                            live = None;
+                            notes.push(WIPED.into());
+                        }
+                        look
+                    }
+                };
+                if debug() {
+                    let ms = |d: Duration| d.as_millis() as u64;
+                    eprintln!("time: page {} ms ({} bytes, status {status}), scripts {} ms, reading {} ms, all {} ms, early: {}", ms(arrived), bytes.len(), ms(ran - arrived), ms(begun.elapsed() - ran), ms(begun.elapsed()), early as u8);
+                }
+                kept = early.then(|| files.into_inner());
+                look
+            } else {
+                self.look(doc, &u, &files)
             }
         } else if low.starts_with("text/") || low.contains("json") || low.contains("xml") || low.contains("javascript") {
-            let t = decode(&bytes, &ctype);
-            Page { text: t, ..Page::default() }
+            plain(decode(&bytes, &ctype))
         } else {
-            let t = format!("(This is a {} file, {} bytes. nakedeye only reads web pages and text.)", if ctype.is_empty() { "binary" } else { &ctype }, bytes.len());
-            Page { text: t, ..Page::default() }
+            plain(format!("(This is a {} file, {} bytes. nakedeye only reads web pages and text.)", if ctype.is_empty() { "binary" } else { &ctype }, bytes.len()))
         };
+        let smuggled = std::mem::take(&mut look.doc.smuggled);
         if push {
             if let Some(c) = &self.cur {
                 self.history.push(format!("{}{}", c.url, c.hash));
             }
         }
-        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, doc: kept, styles, sheet, js: session, smuggled, notes, at_home, files: None });
+        let Look { doc, page, styles, sheet } = look;
+        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, doc, styles, sheet, js: live, early, seen: None, smuggled, notes, at_home, files: kept });
         self.view()
+    }
+
+    /// Sets a page's scripts to work, in a thread of their own.
+    fn scripts(&self, html: String, url: String, reach: &Reach, u: &Url) -> Live {
+        let (jar, cu) = (self.jar.clone(), u.clone());
+        let cookie = Box::new(move |v: Option<String>| match v {
+            Some(v) => {
+                jar.lock().unwrap().script_store(&cu, &v);
+                String::new()
+            }
+            None => jar.lock().unwrap().script_header(&cu).unwrap_or_default(),
+        });
+        let (ua, patience) = if self.tor.is_some() { (TOR_UA, 12) } else { (UA, 3) };
+        let (ask, file) = (reach.clone(), reach.clone());
+        let ask: crate::js::Fetch = Arc::new(move |m: &str, u: &str, body: Option<String>, wants: &str| ask.script(m, u, body, wants));
+        Live::start(html, url, ua, ask, Arc::new(move |x: &str| file.file(x)), Default::default(), cookie, patience)
+    }
+
+    /// Reads a page under its styles.
+    fn look(&self, doc: page::Doc, u: &Url, files: &RefCell<Files>) -> Look {
+        let styles = self.styles_for(&doc, u, files);
+        let sheet = sheet_of(&styles, base_of(&doc, u), false);
+        Look { page: page::render(&doc, &sheet), doc, styles, sheet }
+    }
+
+    /// Reads a page its scripts are done with. `was` is the page as it came. False: that is what you get, as
+    /// scripts must never make a page worse: if they wiped most of the text, or hid nearly all of it, it is
+    /// shown as served, under its own styles and not the ones scripts added. Hiding a part is ordinary
+    /// (menus and tabs fold up), so that alone is no reason.
+    fn settled(&self, mut doc: page::Doc, mut was: page::Doc, known: Vec<(u32, usize)>, u: &Url, files: &RefCell<Files>) -> (Look, bool) {
+        page::clean(&mut doc);
+        // what was smuggled in the page as served stays reported, even if scripts took it out
+        let more = missing(&was.smuggled, &doc.smuggled);
+        doc.smuggled.extend(more);
+        (doc.scripted, doc.known) = (true, known);
+        let now = self.look(doc, u, files);
+        // (like with like: a big <noscript> would otherwise look like text the scripts removed)
+        let had = page::words(&was);
+        if page::words(&now.doc) * 2 < had || now.page.text.len() * 7 < had {
+            was.smuggled = now.doc.smuggled.clone();
+            (was.scripted, was.live) = (true, false);
+            let before = self.look(was, u, files);
+            if debug() {
+                eprintln!("js: text after scripts: {} bytes, as served: {}", now.page.text.len(), before.page.text.len());
+            }
+            if now.page.text.len() * 2 < before.page.text.len() {
+                return (before, false);
+            }
+        }
+        (now, true)
     }
 
     /// Lays the page out for a picture or for paper, with the files that takes.
     fn scene<T>(&mut self, paper: bool, then: impl FnOnce(&mut Scene, &Loaded) -> T) -> Result<T, String> {
+        self.finish();
         let wait = if self.tor.is_some() { 30 } else { 8 };
         let c = self.cur.as_ref().ok_or("ERROR: no page open")?;
         let reach = self.reach(&c.url, c.at_home).ok_or("ERROR: this page can not be drawn")?;
@@ -719,7 +827,7 @@ impl Browser {
     }
 
     /// The page's style sheets, each fetched once, with what they import.
-    fn styles_for(&self, doc: &page::Doc, u: &Url, files: &crate::js::FileBox) -> Styles {
+    fn styles_for(&self, doc: &page::Doc, u: &Url, files: &RefCell<Files>) -> Styles {
         let base = base_of(doc, u);
         let mut out = vec![];
         if self.css {
@@ -734,8 +842,8 @@ impl Browser {
         out
     }
 
-    fn fetch_sheet(&self, u: Url, files: &crate::js::FileBox, depth: u32, out: &mut Styles) {
-        if !self.css || depth > 3 || out.len() > MAX_SHEETS * 4 {
+    fn fetch_sheet(&self, u: Url, files: &RefCell<Files>, depth: u32, out: &mut Styles) {
+        if !self.css || depth > 3 || out.len() > MAX_SHEETS {
             return;
         }
         let name = u.to_string();
@@ -746,7 +854,7 @@ impl Browser {
         }
     }
 
-    fn add_sheet(&self, u: Url, text: Rc<str>, files: &crate::js::FileBox, depth: u32, out: &mut Styles) {
+    fn add_sheet(&self, u: Url, text: Rc<str>, files: &RefCell<Files>, depth: u32, out: &mut Styles) {
         for i in Sheet::imports(&text) {
             u.join(&i).into_iter().for_each(|x| self.fetch_sheet(x, files, depth + 1, out));
         }
@@ -754,9 +862,9 @@ impl Browser {
     }
 
     /// Where a script (or a scripted form) sent the page.
-    fn follow(&mut self, nav: crate::js::Nav, push: bool, from: &Url) -> String {
+    fn follow(&mut self, nav: Nav, push: bool, from: &Url) -> String {
         match nav {
-            crate::js::Nav::Get(target) => {
+            Nav::Get(target) => {
                 let mut warn = String::new();
                 let mut to = target.as_str();
                 if let Some((base, frag)) = target.split_once('#') {
@@ -769,7 +877,7 @@ impl Browser {
                 }
                 format!("{}{}", self.load("get", to, None, push), warn)
             }
-            crate::js::Nav::Submit { url, method, pairs } => {
+            Nav::Submit { url, method, pairs } => {
                 let enc = form_encode(&pairs);
                 let Some(t) = Url::parse(&url).or_else(|| from.join(&url)) else { return format!("ERROR: bad form address {url}") };
                 if method == "post" {
@@ -783,7 +891,7 @@ impl Browser {
     }
 
     /// After a click or typing on a scripted page: show what changed, or follow where it went.
-    fn apply(&mut self, out: crate::js::Outcome, what: &str) -> String {
+    fn apply(&mut self, out: Outcome, what: &str) -> String {
         if let Some(nav) = out.nav {
             let from = self.cur.as_ref().unwrap().url.clone();
             return self.follow(nav, true, &from);
@@ -794,7 +902,7 @@ impl Browser {
         let more = missing(&c.smuggled, &doc.smuggled);
         doc.smuggled.extend(more);
         c.smuggled = doc.smuggled.clone();
-        doc.scripted = true;
+        (doc.scripted, doc.known) = (true, c.numbers(&doc));
         // scripts may have added or changed <style>s; what was linked stays as it came
         let base = base_of(&doc, &c.url);
         let own: Styles = page::stylesheets(&doc).into_iter().filter_map(|s| if let Source::Text(t) = s { Some((base.clone(), t.into())) } else { None }).collect();
@@ -803,15 +911,60 @@ impl Browser {
             c.styles.extend(own);
             c.sheet = sheet_of(&c.styles, base, false);
         }
-        let old = std::mem::take(&mut c.page.text);
-        c.page = page::render(&doc, &c.sheet);
-        c.doc = doc;
+        let page = page::render(&doc, &c.sheet);
+        let (styles, sheet) = (std::mem::take(&mut c.styles), std::mem::take(&mut c.sheet));
+        c.shows(Look { page, doc, styles, sheet });
         c.notes = dialog_notes(&out.dialogs);
-        c.offset = 0;
-        if c.page.text == old && c.notes.is_empty() {
-            return format!("{what}. The page did not change.");
+        self.changed(what)
+    }
+
+    /// What became of the page since it was last shown: nothing, a few lines, or more than that.
+    fn changed(&mut self, what: &str) -> String {
+        let c = self.cur.as_mut().unwrap();
+        let old = c.seen.take();
+        let new = old.as_ref().map(|o| news(o, &c.page.text));
+        match new {
+            None if c.notes.is_empty() => format!("{what}. The page did not change."),
+            Some(Some(new)) => {
+                c.offset = c.page.text.len();
+                let notes: Vec<&str> = c.notes.iter().map(|n| &**n).collect();
+                [what, ". New on the page (view shows all of it):\n\n", &new, "\n\n", &notes.join("\n"), &shield_note(&c.page)].concat()
+            }
+            _ => {
+                c.offset = 0;
+                format!("{what}. The page changed:\n\n{}", self.view())
+            }
         }
-        format!("{what}. The page changed:\n\n{}", self.view())
+    }
+
+    /// Waits for the page's scripts if it was shown before they were done. Everything that is still there keeps
+    /// its number. Some: they led to another page, and this is what it says.
+    fn finish(&mut self) -> Option<String> {
+        let c = self.cur.as_mut().filter(|c| c.early)?;
+        let out = c.js.as_ref().and_then(|l| l.result(None)).flatten();
+        let known = out.as_ref().map(|o| c.numbers(&o.doc)).unwrap_or_default();
+        c.early = false;
+        let Some(out) = out else {
+            c.js = None;
+            return None;
+        };
+        if let Some(nav) = out.nav {
+            let from = c.url.clone();
+            return Some(self.follow(nav, false, &from));
+        }
+        let (was, files) = (std::mem::take(&mut c.doc), c.files.take());
+        let (u, smuggled) = (c.url.clone(), c.smuggled.clone());
+        let files = RefCell::new(files.unwrap_or_else(|| Files::new(Arc::new(|_: &str| None))));
+        let (look, fine) = self.settled(out.doc, page::Doc { smuggled, ..was }, known, &u, &files);
+        let c = self.cur.as_mut()?;
+        c.notes = dialog_notes(&out.dialogs);
+        if !fine {
+            c.js = None;
+            c.notes.push(WIPED.into());
+        }
+        c.smuggled = look.doc.smuggled.clone();
+        c.shows(look);
+        None
     }
 
     pub fn open(&mut self, url: &str) -> String {
@@ -836,16 +989,20 @@ impl Browser {
 
     pub fn more(&mut self) -> String {
         let Some(c) = &mut self.cur else { return "ERROR: no page open".into() };
-        if c.offset + CHUNK >= c.page.text.len() {
+        if c.offset + CHUNK < c.page.text.len() {
+            c.offset += CHUNK;
+            return self.view();
+        }
+        if !c.early {
             return "(end of page)".into();
         }
-        c.offset += CHUNK;
-        self.view()
+        self.finish().unwrap_or_else(|| self.changed("The page's scripts are done"))
     }
 
     fn item(&self, n: usize) -> Result<Kind, String> {
         let c = self.cur.as_ref().ok_or("no page open")?;
-        c.page.items.get(n.wrapping_sub(1)).cloned().ok_or_else(|| format!("there is no item [{n}] on this page"))
+        let there = c.page.at.get(n.wrapping_sub(1)).filter(|&&i| i != usize::MAX);
+        there.map(|_| c.page.items[n - 1].clone()).ok_or_else(|| format!("there is no item [{n}] on this page"))
     }
 
     fn ne(&self, n: usize) -> Option<u32> {
@@ -856,11 +1013,23 @@ impl Browser {
         el.attr("data-ne-id").filter(|_| el.tag != "iframe")?.parse().ok()
     }
 
+    /// Whether an item only leads to another page, which takes no scripts.
+    fn leads(&self, n: usize) -> bool {
+        let c = self.cur.as_ref().unwrap();
+        let own = || c.doc.nodes.get(*c.page.at.get(n.wrapping_sub(1))?)?.attr("onclick");
+        matches!(self.item(n), Ok(Kind::Link { href }) if !href.starts_with('#') && !href.starts_with("javascript:") && !href.is_empty()) && own().is_none()
+    }
+
     pub fn click(&mut self, n: usize) -> String {
+        if self.cur.as_ref().is_some_and(|c| c.early) && self.item(n).is_ok() && !self.leads(n) {
+            if let Some(now) = self.finish() {
+                return format!("The page's scripts led to another page before [{n}] could be clicked:\n\n{now}");
+            }
+        }
         if let Some(id) = self.ne(n) {
             let is_text = matches!(self.item(n), Ok(Kind::Field { ctrl, .. }) if !matches!(self.cur.as_ref().unwrap().page.controls[ctrl].ftype.as_str(), "checkbox" | "radio"));
             if !is_text {
-                let out = self.cur.as_ref().unwrap().js.as_ref().unwrap().click(id);
+                let out = self.cur.as_ref().unwrap().js.as_ref().unwrap().act(Act::Click(id));
                 if let Some(out) = out {
                     return self.apply(out, &format!("Clicked [{n}]"));
                 }
@@ -910,6 +1079,9 @@ impl Browser {
     }
 
     pub fn type_(&mut self, n: usize, text: &str) -> String {
+        if let Some(now) = self.finish() {
+            return format!("The page's scripts led to another page before [{n}] could be filled:\n\n{now}");
+        }
         let msg = self.type_plain(n, text);
         if msg.starts_with("ERROR") {
             return msg;
@@ -922,7 +1094,7 @@ impl Browser {
                 "select" | "select-multiple" => (x.options.iter().find(|o| o.2).map(|o| o.0.clone()).unwrap_or_default(), false),
                 _ => (x.value.clone(), false),
             };
-            if let Some(out) = c.js.as_ref().unwrap().set(id, &v, check) {
+            if let Some(out) = c.js.as_ref().unwrap().act(Act::Set(id, v, check)) {
                 let r = self.apply(out, &msg);
                 return r.replace(". The page did not change.", "");
             }
@@ -968,6 +1140,9 @@ impl Browser {
     }
 
     pub fn submit(&mut self, n: Option<usize>) -> String {
+        if let Some(now) = self.finish() {
+            return format!("The page's scripts led to another page before the form could be sent:\n\n{now}");
+        }
         let Some(c) = &self.cur else { return "ERROR: no page open".into() };
         let form = match n {
             Some(n) => match self.item(n) {
@@ -988,7 +1163,7 @@ impl Browser {
         let sub = c.page.forms[form].controls.iter().cloned().find(|&x| matches!(c.page.controls[x].ftype.as_str(), "submit" | "image") && c.page.controls[x].visible);
         if let (Some(fne), Some(js)) = (c.page.forms[form].ne, c.js.as_ref()) {
             let sne = sub.and_then(|x| c.page.controls[x].num).and_then(|k| self.ne(k));
-            if let Some(out) = js.submit(fne, sne) {
+            if let Some(out) = js.act(Act::Submit(fne, sne)) {
                 return self.apply(out, "Submitted the form");
             }
         }
@@ -1040,7 +1215,7 @@ impl Browser {
         let Some(c) = &self.cur else { return "ERROR: no page open".into() };
         let mut s = String::new();
         for (i, it) in c.page.items.iter().enumerate() {
-            if let Kind::Link { href } = it {
+            if let (Kind::Link { href }, true) = (it, c.page.at[i] != usize::MAX) {
                 let full = c.url.join(href).map(|u| u.to_string()).unwrap_or(href.clone());
                 s.push_str(&format!("[{}] {}\n", i + 1, full));
             }
@@ -1048,7 +1223,10 @@ impl Browser {
         if s.is_empty() { "(no links)".into() } else { s }
     }
 
-    pub fn hidden(&self) -> String {
+    pub fn hidden(&mut self) -> String {
+        if let Some(now) = self.finish() {
+            return now;
+        }
         let Some(c) = &self.cur else { return "ERROR: no page open".into() };
         if c.page.removed.is_empty() {
             return "nakedeye removed nothing on this page: everything here is visible to a human.".into();
@@ -1066,7 +1244,18 @@ impl Browser {
         s
     }
 
-    pub fn view(&self) -> String {
+    /// The page from its start, with its scripts done.
+    pub fn whole(&mut self) -> String {
+        if let Some(now) = self.finish() {
+            return now;
+        }
+        if let Some(c) = &mut self.cur {
+            (c.offset, c.seen) = (0, None);
+        }
+        self.view()
+    }
+
+    fn view(&self) -> String {
         let Some(c) = &self.cur else { return "No page open. Use open with an address.".into() };
         let p = &c.page;
         let mut s = format!("URL: {}\n", c.url);
@@ -1094,6 +1283,9 @@ impl Browser {
         for n in &c.notes {
             s.push_str(n);
             s.push('\n');
+        }
+        if c.early {
+            s.push_str("[nakedeye] This is the page as it came: its scripts are still at work. At its end, more shows what they changed.\n");
         }
         s.push_str(&shield_note(p));
         s

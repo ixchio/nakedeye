@@ -59,7 +59,7 @@ fn run_cmd(b: &mut Browser, line: &str) -> Option<String> {
         "more" | "m" => b.more(),
         "links" | "l" => b.links(),
         "hidden" | "h" => b.hidden(),
-        "view" | "v" => b.view(),
+        "view" | "v" => b.whole(),
         "shot" | "xray" | "pdf" => save(b, cmd, rest),
         "torcheck" => b.tor_check(),
         "newid" => b.new_identity(),
@@ -231,6 +231,7 @@ fn main() {
     if is_mcp {
         return mcp(b);
     }
+    b.wait = flag("--wait") || flag("--hidden") || files.iter().any(|f| f.1.is_some());
     if flag("--no-css") {
         b.css = false;
     }

@@ -3,9 +3,11 @@
 
 QuickJS, the script engine: everything in nakedeye is compiled for size, but a few dozen small
 functions of the engine take 80% of the time a page's scripts need. Just those are marked to be
-compiled for speed: pages run 12 to 30% faster for 12 KB. Besides, three functions that pages don't
-rely on yet are left out with the bytecode reader that only they need, and its messages are put
-together by 60 lines here instead of the C library's printf.
+compiled for speed: pages run 12 to 30% faster for 12 KB. Functions in long scripts are read when
+something calls them (lazy.c, next to this file): most never are, so that scripts load three times
+faster. Besides, three functions that pages don't rely on yet are left out with the bytecode reader
+that only they need, and its messages are put together by 60 lines here instead of the C library's
+printf.
 
 ring, the cryptography: it holds 176 KB of multiples of two fixed points, ready to add up, so that a
 server can make thousands of keys a second. nakedeye makes one or two for each connection. They are
@@ -192,6 +194,7 @@ def engine(folder):
     for name in ["js_call_function", "js_getOwnPropertyKeys", "js_hasOwnEnumProperty", "js_bytecode_eval"]:
         a, b = definition(text, name)
         text = text[:a] + text[b:]
+    text = lazy(text)
     # numbers in JSON are read the way those in scripts are
     old = "s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));"
     assert text.count(old) == 1
@@ -214,6 +217,142 @@ def engine(folder):
     if "apple" in target:
         text = text.replace(start, start + "\n    builder.opt_level(2);")
     open(path, "w", encoding="utf-8", newline="\n").write(text)
+
+
+def lazy(text):
+    """Puts the parts of lazy.c where they belong, and has the rest of the engine use them."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lazy.c"), encoding="utf-8") as f:
+        parts = dict(part.split("\n", 1) for part in re.split("^//@ ", f.read(), flags=re.M)[1:])
+
+    def before(text, name, part):
+        a, _ = definition(text, name)
+        return text[:a] + parts[part].rstrip("\n") + "\n\n" + text[a:]
+
+    text = swap(text, "quickjs.c", (
+        "typedef struct JSFunctionBytecode {",
+        parts["types"] + "typedef struct JSFunctionBytecode {"
+    ), (
+        "    /* XXX: 5 bits available */\n    uint8_t *byte_code_buf;",
+        "    uint8_t in_module : 1;\n    uint8_t func_type : 4;\n"
+        "    uint32_t asleep; /* not read yet: where its parameters begin in its source, plus one */\n"
+        "    JSScript *script;\n    uint8_t *byte_code_buf;"
+    ), (
+        "static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);",
+        "static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);\n"
+        "static JSFunctionBytecode *js_wake(JSObject *p);\n"
+        "static void js_free_script(JSRuntime *rt, JSScript *script);"
+    ), (
+        "    char *source;  /* raw source, utf-8 encoded */",
+        "    uint32_t asleep;\n    bool in_module;\n    JSScript *script;\n    char *source;  /* in the script */"
+    ), (
+        "    bool is_module; /* parsing a module */\n",
+        "    bool is_module; /* parsing a module */\n    bool lazy; /* functions may be put off */\n"
+        "    bool waking; /* the next one was */\n    JSScript *script;\n"
+    ), (    # a script's text is kept once, not again for each function in it
+        "    js_free_rt(rt, b->source);\n", "    js_free_script(rt, b->script);\n"
+    ), (
+        "    js_free(ctx, fd->source);\n", "    js_free_script(ctx->rt, fd->script);\n"
+    ), (
+        "    js_free(ctx, ctor_fd->source);\n", ""
+    ), (
+        "    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);\n"
+        "    if (!ctor_fd->source)\n        goto fail;\n",
+        "    ctor_fd->source = js_hold(s, class_start_ptr, ctor_fd);\n"
+    ), (
+        "            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);\n"
+        "            if (!fd->source)\n                goto fail;\n",
+        "            fd->source = js_hold(s, ptr, fd);\n"
+    ), (
+        "        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);\n"
+        "        if (!fd->source)\n            goto fail;\n",
+        "        fd->source = js_hold(s, ptr, fd);\n"
+    ), (
+        "    b->source = fd->source;\n",
+        "    b->source = fd->source;\n    b->script = fd->script;\n    b->asleep = fd->asleep;\n"
+        "    b->in_module = fd->in_module;\n    b->func_type = fd->func_type;\n"
+        "    b->defined_arg_count = fd->defined_arg_count;\n"
+    ), (
+        "    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,\n",
+        "    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->asleep ? 0 : fd->byte_code.size,\n"
+    ), (
+        "    fd->filename = JS_NewAtom(ctx, filename);\n    fd->line_num = line_num;",
+        "    fd->filename = parent ? JS_DupAtom(ctx, parent->filename) : JS_NewAtom(ctx, filename);\n"
+        "    fd->line_num = line_num;"
+    ), (    # looking ahead tells = from ==
+        "            if (*p == '>')\n                return TOK_ARROW;\n            break;\n"
+        "        default:\n            if (lre_js_is_ident_first(c)) {",
+        "            if (*p == '>')\n                return TOK_ARROW;\n"
+        "            if (*p == '=')\n                return TOK_EQ;\n            break;\n"
+        "        default:\n            if (lre_js_is_ident_first(c)) {"
+    ), (    # a function is put off, or read because its time has come
+        "    bool create_func_var = false;\n\n"
+        "    is_expr = (func_type != JS_PARSE_FUNC_STATEMENT &&\n               func_type != JS_PARSE_FUNC_VAR);\n",
+        "    bool create_func_var = false;\n    bool waking = s->waking;\n\n"
+        "    is_expr = (func_type != JS_PARSE_FUNC_STATEMENT &&\n               func_type != JS_PARSE_FUNC_VAR);\n"
+        "    s->waking = false;\n    if (waking) {\n        func_name = JS_DupAtom(ctx, func_name);\n"
+        "        goto waking;\n    }\n"
+    ), (
+        "    fd = js_new_function_def(ctx, fd, false, is_expr, s->filename,\n"
+        "                             function_line_num, function_col_num);\n",
+        "waking:\n    fd = js_new_function_def(ctx, fd, false, is_expr, s->filename,\n"
+        "                             function_line_num, function_col_num);\n"
+    ), (
+        "    /* parse arguments */\n    fd->has_simple_parameter_list = true;\n",
+        "    if (!waking && js_put_off(s, fd, ptr)) {\n        if (next_token(s))\n            goto fail;\n"
+        "        goto done;\n    }\n\n"
+        "    /* parse arguments */\n    fd->has_simple_parameter_list = true;\n"
+    ), (
+        "done:\n    s->cur_func = fd->parent;\n",
+        "done:\n    s->cur_func = fd->parent;\n    if (waking)\n        return 0;\n"
+    ), (
+        "    /* recompute scope linkage */\n",
+        "    if (fd->asleep) {\n        js_look_up_names(ctx, fd);\n        if (fd->has_compile_error)\n"
+        "            goto fail;\n        stack_size = 0;\n        goto asleep;\n    }\n\n"
+        "    /* recompute scope linkage */\n"
+    ), (
+        "    if (compute_stack_size(ctx, fd, &stack_size) < 0)\n        goto fail;\n",
+        "    if (compute_stack_size(ctx, fd, &stack_size) < 0)\n        goto fail;\nasleep:\n"
+    ), (    # what is inside a 'with' is found by name only while it runs, as is what an eval defines
+        "    case TOK_WITH:\n        if (s->cur_func->is_strict_mode) {",
+        "    case TOK_WITH:\n        s->lazy = false;\n        if (s->cur_func->is_strict_mode) {"
+    ), (    # before its first call
+        "    b = p->u.func.function_bytecode;\n\n    if (unlikely(argc < b->arg_count",
+        "    b = p->u.func.function_bytecode;\n    if (unlikely(b->asleep) && !(b = js_wake(p)))\n"
+        "        return JS_EXCEPTION;\n\n    if (unlikely(argc < b->arg_count"
+    ), (
+        "    b = p->u.func.function_bytecode;\n    sf->is_strict_mode = b->is_strict_mode;\n    sf->is_constructor = false;",
+        "    b = p->u.func.function_bytecode;\n    if (b->asleep && !(b = js_wake(p)))\n        return -1;\n"
+        "    sf->is_strict_mode = b->is_strict_mode;\n    sf->is_constructor = false;"
+    ), (    # the text is the script's own from the start
+        "    bool is_strict_mode;\n\n    js_parse_init(ctx, s, input, input_len, filename, line);\n",
+        "    JSScript *script;\n    bool is_strict_mode;\n\n"
+        "    script = js_malloc(ctx, sizeof(*script) + input_len + 1);\n    if (!script)\n        return JS_EXCEPTION;\n"
+        "    script->ref_count = 1;\n    script->len = input_len;\n    memcpy(script->text, input, input_len);\n"
+        "    script->text[input_len] = '\\0';\n"
+        "    js_parse_init(ctx, s, (const char *)script->text, input_len, filename, line);\n"
+        "    s->script = script;\n    s->lazy = input_len > LAZY_SCRIPT;\n"
+    ), (
+        "            if (module_name == JS_ATOM_NULL)\n                return JS_EXCEPTION;\n            m = js_new_module_def(ctx, module_name);\n"
+        "            if (!m)\n                return JS_EXCEPTION;\n            is_strict_mode = true;",
+        "            if (module_name == JS_ATOM_NULL)\n                goto fail1;\n            m = js_new_module_def(ctx, module_name);\n"
+        "            if (!m)\n                goto fail1;\n            is_strict_mode = true;"
+    ), (
+        "    if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {\n        ret_val = fun_obj;",
+        "    js_free_script(ctx->rt, script);\n    if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {\n        ret_val = fun_obj;"
+    ), (
+        "    return ret_val;\n fail1:\n    if (m) {",
+        "    return ret_val;\n fail1:\n    js_free_script(ctx->rt, script);\n    if (m) {"
+    ))
+    call = "                    fd->has_eval_call = true;\n"
+    assert text.count(call) == 2
+    text = text.replace(call, call + "                    s->lazy = false;\n")
+    # the parser's own way to look ahead, which made every name on the way an atom, goes
+    a, _ = definition(text, "is_regexp_allowed")
+    _, b = definition(text, "js_parse_skip_parens_token")
+    text = text[:a] + parts["skip"] + text[b:]
+    for name, part in [("js_create_function", "names"), ("js_parse_function_decl2", "put off"), ("JS_EvalFunctionInternal", "wake")]:
+        text = before(text, name, part)
+    return text
 
 
 def replace_body(text, name, body):
@@ -327,14 +466,18 @@ def crypto(folder):
     open(path, "w", encoding="utf-8", newline="\n").write(text)
 
 
-def edit(folder, name, *changes):
+def swap(text, name, *changes):
     """Puts new text in place of old, and stops if the library isn't the one this was written for."""
-    path = os.path.join(folder, *name.split("/"))
-    text = open(path, encoding="utf-8").read()
     for old, new in changes:
         if text.count(old) != 1:
             sys.exit(f"tune.py: {name} is not as it was: {text.count(old)} times {old[:70]!r}")
         text = text.replace(old, new)
+    return text
+
+
+def edit(folder, name, *changes):
+    path = os.path.join(folder, *name.split("/"))
+    text = swap(open(path, encoding="utf-8").read(), name, *changes)
     open(path, "w", encoding="utf-8", newline="\n").write(text)
 
 

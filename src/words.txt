@@ -30,6 +30,7 @@ ltri:25c3 loz:25ca cir:25cb starf:2605 star:2606 phone:260e spades:2660 clubs:26
 // the style properties that reading a page looks at,
 display visibility opacity font-size font color background background-color background-image position left top right bottom text-indent clip
 clip-path width height max-height max-width overflow transform content-visibility margin-left margin-top -webkit-text-fill-color filter z-index
+grid-area grid-row
 line-height background-clip -webkit-background-clip animation animation-name animation-fill-mode
 
 [DRAW]
@@ -47,7 +48,7 @@ border-bottom-left-radius border-start-start-radius border-start-end-radius bord
 border-spacing min-width min-height inline-size block-size max-inline-size max-block-size min-inline-size min-block-size box-sizing float clear flex
 flex-direction flex-wrap flex-flow flex-grow flex-shrink flex-basis justify-content justify-items justify-self align-items align-self align-content
 place-items place-content place-self order gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid grid-template grid-template-columns
-grid-template-rows grid-template-areas grid-auto-flow grid-auto-rows grid-auto-columns grid-area grid-row grid-column grid-row-start grid-row-end
+grid-template-rows grid-template-areas grid-auto-flow grid-auto-rows grid-auto-columns grid-column grid-row-start grid-row-end
 grid-column-start grid-column-end font-family font-weight font-style letter-spacing word-spacing text-align text-transform text-decoration
 text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness text-underline-offset white-space white-space-collapse
 text-wrap text-wrap-mode word-break overflow-wrap word-wrap vertical-align list-style list-style-type list-style-position list-style-image overflow-x

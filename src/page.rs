@@ -21,12 +21,17 @@ impl Node {
     }
 }
 
+#[derive(Default)]
 pub struct Doc {
     pub nodes: Vec<Node>,
     /// messages spelled in invisible Unicode (tag characters, variation selectors), and where
     pub smuggled: Vec<(String, usize)>,
     /// shown to someone whose browser runs scripts, who never sees <noscript>
     pub scripted: bool,
+    /// its scripts are still at work
+    pub live: bool,
+    /// the numbers that items had before the page changed: (data-ne-id, number), by the first. They keep them.
+    pub known: Vec<(u32, usize)>,
 }
 
 pub fn parse(html: &str) -> Doc {
@@ -38,6 +43,7 @@ pub fn parse(html: &str) -> Doc {
 /// Strips characters a person can't see but a model reads, and keeps what they spelled. (Page scripts
 /// run before this: they compare the page with what they expect, to the letter.)
 pub fn clean(d: &mut Doc) {
+    shadows(&mut d.nodes);
     for (i, n) in d.nodes.iter_mut().enumerate() {
         if !n.text.is_ascii() {
             let (t, m) = guard::strip_invisible(&n.text);
@@ -58,6 +64,63 @@ pub fn clean(d: &mut Doc) {
     }
 }
 
+/// What marks a <template> as the shadow root of the element around it.
+pub const SHADOW: &str = "shadowrootmode";
+
+/// Is this <template> the shadow root of its element? Not every element can have one, and only the first counts.
+pub fn shadow_root(nodes: &[Node], t: usize) -> bool {
+    let Some(h) = nodes[t].parent.map(|h| &nodes[h]) else { return false };
+    (h.tag.contains('-') || "article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span".split(' ').any(|t| t == h.tag))
+        && h.children.iter().find(|&&k| nodes[k].tag == "template" && nodes[k].attr(SHADOW).is_some()) == Some(&t)
+}
+
+/// Puts what is in a shadow root where people see it: in its element, with the element's own children in
+/// the slots made for them. A child without a slot shows nowhere.
+fn shadows(nodes: &mut Vec<Node>) {
+    for t in 0..nodes.len() {
+        if nodes[t].tag != "template" || !shadow_root(nodes, t) {
+            continue;
+        }
+        let h = nodes[t].parent.unwrap_or(0);
+        let inside = std::mem::take(&mut nodes[t].children);
+        for &k in &inside {
+            nodes[k].parent = Some(h);
+        }
+        let mut todo: Vec<usize> = inside.iter().rev().copied().collect();
+        let mut own = std::mem::replace(&mut nodes[h].children, inside);
+        own.retain(|&k| k != t);
+        for &k in &own {
+            nodes[k].elem_index = nodes[k].elem_index.saturating_sub(1);
+            nodes[k].elem_count = nodes[k].elem_count.saturating_sub(1);
+        }
+        while let Some(i) = todo.pop() {
+            if nodes[i].tag == "slot" {
+                let name = nodes[i].attr("name").unwrap_or("");
+                let (mine, rest): (Vec<usize>, Vec<usize>) = own.iter().partition(|&&k| nodes[k].tag != "#comment" && nodes[k].attr("slot").unwrap_or("") == name);
+                if !mine.is_empty() {
+                    own = rest;
+                    for &k in &mine {
+                        nodes[k].parent = Some(i);
+                    }
+                    nodes[i].children = mine;
+                    continue;
+                }
+            }
+            if nodes[i].tag != "template" {
+                todo.extend(nodes[i].children.iter().rev());
+            }
+        }
+        own.retain(|&k| !nodes[k].tag.is_empty() || !nodes[k].text.trim().is_empty());
+        if !own.is_empty() {
+            let rest = crate::parse::add(nodes, h, "div".into(), vec![("hidden".into(), String::new())], String::new());
+            for &k in &own {
+                nodes[k].parent = Some(rest);
+            }
+            nodes[rest].children = own;
+        }
+    }
+}
+
 // ---------- styles ----------
 
 /// What an element is told, and the custom properties its children get.
@@ -67,8 +130,42 @@ fn cascade(doc: &Doc, sheet: &Sheet, i: usize, up: &Rc<Vars>) -> (HashMap<&'stat
     if doc.nodes[i].attr("hidden").is_some() {
         m.insert("display", "none".into());
     }
-    m.extend(all);
+    for (k, v) in all {
+        // (the one word for several properties takes back what was said of each before)
+        if matches!(k, "background" | "font") {
+            m.retain(|p, _| !p.starts_with(k));
+        }
+        m.insert(k, v);
+    }
     (m, vars)
+}
+
+/// What an element puts behind its text: a colour, or a picture (None).
+fn ground(st: &HashMap<&'static str, Rc<str>>) -> Option<Option<Color>> {
+    let v = st.get("background-color").or(st.get("background"));
+    if st.get("background-image").is_some_and(|v| &**v != "none") || v.is_some_and(|v| v.contains("url(") || v.contains("gradient")) {
+        return Some(None);
+    }
+    let c = v.and_then(|v| css::parse_color(v).or_else(|| v.split_whitespace().find_map(css::parse_color)))?;
+    (c.a > 0.5).then_some(Some(c))
+}
+
+/// Whether an element is moved from its place in the text, so that it may lie over others or under them.
+fn moved(st: &HashMap<&'static str, Rc<str>>) -> bool {
+    let has = |k: &str, test: &dyn Fn(&str) -> bool| st.get(k).is_some_and(|v| test(v));
+    has("position", &|v| v == "absolute" || v == "fixed")
+        || ["margin-top", "margin-left"].iter().any(|k| has(k, &|v| v.starts_with('-')))
+        || has("transform", &|v| v.contains("translate"))
+}
+
+/// Whether it is put into a cell of its grid that another may be in too.
+fn placed(st: &HashMap<&'static str, Rc<str>>) -> bool {
+    ["grid-area", "grid-row"].iter().any(|k| st.get(k).is_some_and(|v| v.starts_with(|c: char| c == '-' || c.is_ascii_digit())))
+}
+
+/// Whether what is moved inside an element stays within it.
+fn holds(st: &HashMap<&'static str, Rc<str>>) -> bool {
+    st.get("position").is_some_and(|v| &**v != "static")
 }
 
 /// One property of an element, where its surroundings don't matter.
@@ -156,6 +253,8 @@ struct R<'a> {
     sheet: &'a Sheet,
     out: String,
     items: Vec<Kind>,
+    /// how many items have been met so far
+    made: usize,
     controls: Vec<Control>,
     forms: Vec<Form>,
     removed: Vec<Removed>,
@@ -164,6 +263,7 @@ struct R<'a> {
     at: Vec<usize>,
     js: bool,
     plain: bool, // reading an element's words only (see seen_text)
+    looks: std::cell::Cell<u32>, // how many more elements may be looked at for what lies behind text
 }
 
 pub fn text_of(doc: &Doc, i: usize) -> String {
@@ -315,6 +415,24 @@ impl<'a> R<'a> {
         None
     }
 
+    /// The number of an item: the one it had before, or the next.
+    fn number(&mut self, i: usize, kind: Kind) -> usize {
+        self.made += 1;
+        let known = &self.doc.known;
+        let had = self.ne_of(i).filter(|_| !self.plain).and_then(|id| known.binary_search_by_key(&id, |k| k.0).ok());
+        match had.map(|k| known[k].1 - 1) {
+            Some(k) => {
+                (self.items[k], self.at[k]) = (kind, i);
+                k + 1
+            }
+            None => {
+                self.items.push(kind);
+                self.at.push(i);
+                self.items.len()
+            }
+        }
+    }
+
     fn ne_of(&self, i: usize) -> Option<u32> {
         self.doc.nodes[i].attr("data-ne-id").and_then(|v| v.parse().ok())
     }
@@ -447,15 +565,12 @@ impl<'a> R<'a> {
             return;
         }
         let tag = n.tag.clone();
-        // (a <template shadowrootmode> is a declarative shadow root: people see what is in it)
-        if SKIP.contains(&tag.as_str()) && !(tag == "template" && n.attr("shadowrootmode").is_some()) {
+        if SKIP.contains(&tag.as_str()) {
             if tag == "iframe" && !self.plain {
                 if let Some(src) = n.attr("src") {
                     let src = src.to_string();
                     self.nl(1);
-                    self.at.push(i);
-                    self.items.push(Kind::Link { href: src });
-                    let k = self.items.len();
+                    let k = self.number(i, Kind::Link { href: src });
                     self.out.push_str(&format!("[frame [{k}]]"));
                     self.nl(1);
                 }
@@ -530,15 +645,8 @@ impl<'a> R<'a> {
         if let Some(col) = g("-webkit-text-fill-color").or(g("color")).and_then(css::parse_color) {
             c.color = col;
         }
-        let bgv = g("background-color").or(g("background"));
-        if g("background-image").map_or(false, |v| v != "none") || bgv.map_or(false, |v| v.contains("url(") || v.contains("gradient")) {
-            c.bg = None; // picture behind text: we can't judge contrast
-        } else if let Some(bgc) = bgv.and_then(|v| {
-            css::parse_color(v).or_else(|| v.split_whitespace().find_map(css::parse_color))
-        }) {
-            if bgc.a > 0.5 {
-                c.bg = Some(bgc);
-            }
+        if let Some(b) = ground(&st) {
+            c.bg = b; // (with a picture behind the text we can't judge its colour)
         }
         if !c.visible && ctx.visible {
             // children may set visibility:visible, so we only hide if nothing inside overrides it
@@ -559,8 +667,10 @@ impl<'a> R<'a> {
         }
         let pos = g("position").unwrap_or("");
         let off = |k: &str, lim: f32| g(k).and_then(|v| css::px(v, c.font)).map_or(false, |x| x <= lim);
+        // (left: 50% and margin-left: -50vw is how a box is made as wide as the window)
+        let share = g("left").and_then(|v| css::real(v.strip_suffix('%')?)).map_or(0.0, |x| x * 12.8);
         if (pos == "absolute" || pos == "fixed" || pos == "relative")
-            && (off("left", -500.0) || off("top", -500.0) || off("right", -2000.0) || off("margin-left", -500.0))
+            && (off("left", -500.0) || share <= -500.0 || off("top", -500.0) || off("right", -2000.0) || off("margin-left", -500.0 - share))
         {
             return self.hide(i, "moved off-screen");
         }
@@ -604,7 +714,10 @@ impl<'a> R<'a> {
             let clip_img = c.cliptext && ["background", "background-image"].iter().any(|k| g(k).map_or(false, |v| v.contains("gradient") || v.contains("url(") || v.contains("var(")));
             if let (Some(bg), false) = (c.bg, clip_img) {
                 if has_text && css::contrast(&c.color, &bg) < 1.25 {
-                    return self.hide(i, "text same colour as background");
+                    if !self.ordinary(i) || !self.over(i, &c.color, &c.vars) {
+                        return self.hide(i, "text same colour as background");
+                    }
+                    c.bg = None;
                 }
             }
         }
@@ -695,13 +808,11 @@ impl<'a> R<'a> {
                     if c.pre { self.push_text(&t, true) } else { self.push_text(&format!(" {t} "), false) }
                     return;
                 }
-                self.at.push(i);
-                self.items.push(if tag == "button" || matches!(self.controls[ci].ftype.as_str(), "submit" | "image" | "reset" | "button") {
+                let k = self.number(i, if tag == "button" || matches!(self.controls[ci].ftype.as_str(), "submit" | "image" | "reset" | "button") {
                     Kind::Button { form, ctrl: ci }
                 } else {
                     Kind::Field { form, ctrl: ci }
                 });
-                let k = self.items.len();
                 self.controls[ci].num = Some(k);
                 let ct = self.controls[ci].clone();
                 let s = describe(&ct, k);
@@ -713,19 +824,17 @@ impl<'a> R<'a> {
         let link = if tag == "a" && !self.plain { n.attr("href").map(|h| h.to_string()) } else { None };
         // an element with a click handler from scripts acts like a button
         let jsclick = !self.plain && link.is_none() && n.attr("data-ne-click").is_some() && !matches!(tag.as_str(), "body" | "html" | "main" | "form");
-        let items_before = self.items.len();
+        let items_before = self.made;
         let mark = self.out.len();
         let kids = n.children.clone();
         for k in kids {
             self.walk(k, &c);
         }
         let link = link.filter(|h| !(h.starts_with("javascript:") || h.is_empty()) || self.js);
-        if jsclick && self.items.len() == items_before {
+        if jsclick && self.made == items_before {
             let label = collapse(&self.out[mark..]);
             if !label.is_empty() && label.chars().count() <= 100 {
-                self.at.push(i);
-                self.items.push(Kind::Link { href: "#js".into() });
-                let k = self.items.len();
+                let k = self.number(i, Kind::Link { href: "#js".into() });
                 while self.out.ends_with(' ') {
                     self.out.pop();
                 }
@@ -739,9 +848,7 @@ impl<'a> R<'a> {
                     let t = [n.attr("aria-label"), n.attr("title")].into_iter().flatten().find(|s| guard::check_parked(s).is_none()).unwrap_or("link").to_string();
                     self.push_text(&format!(" {} ", short(&collapse(&t), 60)), false);
                 }
-                self.at.push(i);
-                self.items.push(Kind::Link { href: h });
-                let k = self.items.len();
+                let k = self.number(i, Kind::Link { href: h });
                 while self.out.ends_with(' ') {
                     self.out.pop();
                 }
@@ -784,8 +891,52 @@ impl<'a> R<'a> {
     // Sites often fade whole sections in with JavaScript (they start invisible).
     // A big, ordinary-looking section is almost surely that, so we show it.
     fn reveal_ok(&self, i: usize) -> bool {
+        text_of(self.doc, i).len() >= 200 && self.ordinary(i)
+    }
+
+    /// Whether nothing in an element speaks to an AI.
+    fn ordinary(&self, i: usize) -> bool {
         let t = text_of(self.doc, i);
-        t.len() >= 200 && guard::check(&t).is_none() && guard::check_visible(&t).is_none()
+        guard::check(&t).is_none() && guard::check_visible(&t).is_none()
+    }
+
+    /// Whether text can be seen in spite of its colour: beside what it is in, up to the box that its
+    /// background comes from, there is a picture or another colour, and one of the two is moved over the other.
+    fn over(&self, i: usize, ink: &Color, vars: &Rc<Vars>) -> bool {
+        let nodes = &self.doc.nodes;
+        let (mut at, mut off) = (i, false);
+        while let Some(p) = nodes[at].parent {
+            let st = cascade(self.doc, self.sheet, at, vars).0;
+            if ground(&st).is_some() {
+                return false;
+            }
+            off = moved(&st) || off && !holds(&st);
+            let here = off || placed(&st);
+            if nodes[p].children.iter().any(|&k| k != at && self.behind(k, here, true, ink, vars)) {
+                return true;
+            }
+            at = p;
+        }
+        false
+    }
+
+    fn behind(&self, k: usize, off: bool, near: bool, ink: &Color, vars: &Rc<Vars>) -> bool {
+        let n = &self.doc.nodes[k];
+        // (a page made to keep us busy gets no more than so many looks)
+        if !is_elem(n) || self.looks.get() == 0 {
+            return false;
+        }
+        self.looks.set(self.looks.get() - 1);
+        let st = cascade(self.doc, self.sheet, k, vars).0;
+        if st.get("display").is_some_and(|v| &**v == "none") {
+            return false;
+        }
+        let off = off || moved(&st) || near && placed(&st);
+        let seen = || match ground(&st) {
+            Some(Some(c)) => css::contrast(ink, &c) >= 1.25,
+            b => b.is_some() || matches!(n.tag.as_str(), "img" | "picture" | "video" | "canvas" | "iframe"),
+        };
+        off && seen() || (off || !holds(&st)) && n.children.iter().any(|&x| self.behind(x, off, false, ink, vars))
     }
 
     /// Whether something inside is told `test` of a property, so that it may show where its surroundings don't.
@@ -854,18 +1005,22 @@ pub fn base_href(doc: &Doc) -> Option<String> {
 }
 
 pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
+    let had = doc.known.iter().map(|k| k.1).max().unwrap_or(0);
     let mut r = R {
         doc,
         sheet,
         out: String::new(),
-        items: vec![],
+        // (a number whose item is gone leads nowhere)
+        items: (0..had).map(|_| Kind::Link { href: String::new() }).collect(),
+        made: 0,
+        looks: 20_000.into(),
         controls: vec![],
         forms: vec![],
         removed: vec![],
         labels: HashMap::new(),
         form_ids: vec![],
-        at: vec![],
-        js: doc.nodes.iter().any(|n| n.attr("data-ne-id").is_some()),
+        at: vec![usize::MAX; had],
+        js: doc.live || doc.nodes.iter().any(|n| n.attr("data-ne-id").is_some()),
         plain: false,
     };
     let ctx = Ctx { color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, bg: Some(Color { r: 255.0, g: 255.0, b: 255.0, a: 1.0 }), font: 16.0, opacity: 1.0, visible: true, pre: false, cliptext: false, flex: false, form: None, vars: Rc::default() };

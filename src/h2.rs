@@ -4,7 +4,6 @@
 // server that wants HTTP/1.1 after all) is told to the caller, who then asks the old way.
 use crate::net::{Reply, bad, gunzip, late, tls};
 use nakedeye::goods;
-use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, Thread};
@@ -30,7 +29,7 @@ struct Talk {
     block: Vec<u8>,
     last: bool, // the answer whose head is in `block` has no body
     words: Words,
-    asks: HashMap<u32, Ask>,
+    asks: Vec<Ask>,
     next: u32,
     room: usize,   // how many requests the server takes at once,
     window: usize, // and how many bytes of them, over all
@@ -41,6 +40,7 @@ struct Talk {
 }
 
 struct Ask {
+    id: u32,
     who: Thread,
     status: u16,
     head: Vec<(String, String)>,
@@ -91,11 +91,11 @@ impl Multi {
         wire.write_all(HELLO)?;
         wire.flush()?;
         let s = tls::socket(&mut wire);
-        s.2 = Some(VecDeque::new());
+        s.2 = Some(vec![]);
         let mut ear = s.0.try_clone()?;
         ear.set_read_timeout(Some(IDLE + IDLE))?;
         let talk = Talk {
-            wire, buf: vec![], block: vec![], last: false, words: Words { new: VecDeque::new(), size: 0, max: 4096 }, asks: HashMap::new(), next: 1,
+            wire, buf: vec![], block: vec![], last: false, words: Words { new: vec![], size: 0, max: 4096 }, asks: vec![], next: 1,
             room: 100, window: 65535, each: 65535, used: 0, seen: Instant::now(), closed: false,
         };
         let m = Arc::new(Multi { talk: Mutex::new(talk), local });
@@ -105,8 +105,8 @@ impl Multi {
             let mut n = 1;
             while me.talk.lock().unwrap().listen(n > 0) {
                 n = ear.read(&mut b).unwrap_or(0);
-                if let Some(q) = &mut tls::socket(&mut me.talk.lock().unwrap().wire).2 {
-                    q.extend(&b[..n]);
+                if let Some(heard) = &mut tls::socket(&mut me.talk.lock().unwrap().wire).2 {
+                    heard.extend_from_slice(&b[..n]);
                 }
             }
         });
@@ -142,7 +142,7 @@ impl Multi {
         t.next += 2;
         t.closed = t.next > 1 << 30;
         t.window -= body.len();
-        t.asks.insert(id, Ask { who: thread::current(), status: 0, head: vec![], body: vec![], cap, end: End::Open });
+        t.asks.push(Ask { id, who: thread::current(), status: 0, head: vec![], body: vec![], cap, end: End::Open });
         let mut m = vec![];
         frame(&mut m, 1, 4 | body.is_empty() as u8, id, head);
         let mut left = body.chunks(MOST).peekable();
@@ -152,10 +152,11 @@ impl Multi {
         t.send(&m);
         loop {
             let over = Instant::now() >= end;
-            if over || t.asks[&id].end != End::Open {
-                let Some(a) = t.asks.remove(&id) else { return Ok(None) };
+            let at = t.asks.iter().position(|a| a.id == id).filter(|&at| over || t.asks[at].end != End::Open);
+            if let Some(at) = at {
+                let a = t.asks.swap_remove(at);
                 return match a.end {
-                    End::Done => {
+                    End::Done if a.status > 0 => {
                         let mut r = Reply { status: a.status, head: a.head, body: a.body, local: self.local };
                         if r.get("content-encoding").contains("gzip") {
                             r.body = gunzip(&r.body, cap).unwrap_or(r.body);
@@ -196,7 +197,7 @@ impl Talk {
 
     /// Ends the requests that are meant, and wakes those who wait for them.
     fn over(&mut self, meant: impl Fn(u32) -> bool, how: End) {
-        for (_, a) in self.asks.iter_mut().filter(|(id, a)| a.end == End::Open && meant(**id)) {
+        for a in self.asks.iter_mut().filter(|a| a.end == End::Open && meant(a.id)) {
             a.end = how;
             a.who.unpark();
         }
@@ -220,7 +221,7 @@ impl Talk {
             self.over(|_| true, End::Broken);
             self.closed = true;
         }
-        !(self.closed && self.asks.values().all(|a| a.end != End::Open))
+        !(self.closed && self.asks.iter().all(|a| a.end != End::Open))
     }
 
     /// Takes the frames that are complete apart. None: this is not how the protocol goes.
@@ -262,7 +263,7 @@ impl Talk {
             // a piece of a body
             0 => {
                 let mut full = false;
-                if let Some(a) = self.asks.get_mut(&id).filter(|a| a.end == End::Open) {
+                if let Some(a) = self.asks.iter_mut().find(|a| a.id == id && a.end == End::Open) {
                     let some = b.len().min(a.cap - a.body.len());
                     a.body.extend_from_slice(&b[..some]);
                     full = some < b.len();
@@ -289,7 +290,7 @@ impl Talk {
                     let head = self.words.read(&self.block)?;
                     let status = head.iter().find(|(k, _)| k == ":status").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
                     // (what comes before the answer itself has a number below 200, what comes after the body has none)
-                    if let Some(a) = self.asks.get_mut(&id).filter(|a| a.status == 0 && status >= 200) {
+                    if let Some(a) = self.asks.iter_mut().find(|a| a.id == id && a.status == 0 && status >= 200) {
                         a.status = status;
                         a.head = head;
                     }
@@ -335,9 +336,9 @@ impl Talk {
 }
 
 /// What a server calls fields of its answers by number (HPACK, RFC 7541): those everybody knows,
-/// then the ones it has sent on this connection, the newest first.
+/// then the ones it has sent on this connection, the newest last.
 struct Words {
-    new: VecDeque<(String, String)>,
+    new: Vec<(String, String)>,
     size: usize,
     max: usize,
 }
@@ -345,7 +346,7 @@ struct Words {
 impl Words {
     fn word(&self, i: usize) -> Option<(String, String)> {
         if i > 61 {
-            return self.new.get(i - 62).cloned();
+            return self.new.iter().nth_back(i - 62).cloned();
         }
         let w = goods::text(goods::HPACK).split('^').nth(i.checked_sub(1)?)?;
         let (k, v) = w.split_once(' ').unwrap_or((w, ""));
@@ -354,7 +355,7 @@ impl Words {
 
     fn fit(&mut self) {
         while self.size > self.max {
-            let Some((k, v)) = self.new.pop_back() else { break };
+            let (k, v) = self.new.remove(0);
             self.size -= k.len() + v.len() + 32;
         }
     }
@@ -373,7 +374,7 @@ impl Words {
                 w.1 = string(&mut b)?;
                 if c > 63 {
                     self.size += w.0.len() + w.1.len() + 32;
-                    self.new.push_front(w.clone());
+                    self.new.push(w.clone());
                     self.fit();
                 }
             }
@@ -447,7 +448,7 @@ mod tests {
         let packed = ["488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
             "4883640effc1c0bf", "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007"];
         for three in [plain, packed] {
-            let mut w = Words { new: VecDeque::new(), size: 0, max: 256 };
+            let mut w = Words { new: vec![], size: 0, max: 256 };
             let all: Vec<_> = three.iter().map(|h| w.read(&hex(h)).unwrap()).collect();
             let line = |k: usize| all[k].iter().map(|(a, b)| format!("{a}={b}")).collect::<Vec<_>>().join("|");
             assert_eq!(line(0), ":status=302|cache-control=private|date=Mon, 21 Oct 2013 20:13:21 GMT|location=https://www.example.com");
@@ -469,12 +470,12 @@ mod tests {
                 b[(x >> 8) as usize % n] = (x >> 16) as u8;
             }
             b.truncate((x >> 20) as usize % (b.len() + 1));
-            let mut w = Words { new: VecDeque::new(), size: 0, max: 100 };
+            let mut w = Words { new: vec![], size: 0, max: 100 };
             let _ = w.read(&b);
             assert!(w.size <= 4096);
         }
         let mut m = vec![];
         field(&mut m, "x-long", &"y".repeat(5000));
-        assert_eq!(Words { new: VecDeque::new(), size: 0, max: 0 }.read(&m).unwrap(), [("x-long".to_string(), "y".repeat(5000))]);
+        assert_eq!(Words { new: vec![], size: 0, max: 0 }.read(&m).unwrap(), [("x-long".to_string(), "y".repeat(5000))]);
     }
 }

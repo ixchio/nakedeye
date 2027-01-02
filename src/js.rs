@@ -2,12 +2,12 @@
 // the resulting HTML back to the normal shield. Scripts get no files, no network except
 // through nakedeye's own HTTP (same cookies, same Tor circuit), and a hard time budget.
 use crate::browser::{Got, debug};
-use crate::net::{Files as Downloads, Gate};
+use crate::net::{Files as Downloads, Gate, Load};
 use crate::nodes;
 use nakedeye::goods;
 use nakedeye::json::{Json, Quoted};
-use nakedeye::page::{Doc, Node};
-use nakedeye::weburl::Url;
+use nakedeye::page::{Doc, Node, SHADOW};
+use nakedeye::weburl::{Url, clean_hash};
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::{Declared, Module};
@@ -15,13 +15,17 @@ use rquickjs::{Array, Atom, Coerced, Context, Ctx, FromJs, Function, Object, Run
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Fetches a URL for a script: (method, url, body, headers and credentials mode as JSON)
 pub type Fetch = Arc<dyn Fn(&str, &str, Option<String>, &str) -> Result<Got, String> + Send + Sync>;
 /// The page's files, downloading in the background
-pub type FileBox = Rc<RefCell<Downloads>>;
+type FileBox = Rc<RefCell<Downloads>>;
+
+/// The number of a page's first node; the others follow in the order they came in.
+pub const NODE: u32 = 1000;
 
 // what one page (or one click on it) may download
 const MAX_FILES: usize = 1000;
@@ -64,6 +68,7 @@ struct Web {
     /// seconds without any answer after which the page is read as it is
     patience: u64,
     deadline: Rc<Cell<Instant>>,
+    desk: Arc<Desk>,
     started: Cell<Instant>,
     files: Cell<usize>,
     bytes: Cell<usize>,
@@ -81,7 +86,7 @@ impl Web {
     }
 
     fn spent(&self) -> bool {
-        self.files.get() >= MAX_FILES || self.bytes.get() >= MAX_BYTES || self.started.get().elapsed() >= MAX_TIME
+        self.desk.left() || self.files.get() >= MAX_FILES || self.bytes.get() >= MAX_BYTES || self.started.get().elapsed() >= MAX_TIME
     }
 
     /// Starts downloading what is not here yet. Nothing waits for it until it is taken.
@@ -238,6 +243,98 @@ pub enum Nav {
     Submit { url: String, method: String, pairs: Vec<(String, String)> },
 }
 
+/// What a page is asked to do once its scripts have run.
+pub enum Act {
+    Click(u32),
+    Set(u32, String, bool),
+    Submit(u32, Option<u32>),
+}
+
+/// Where a page's scripts, in a thread of their own, and whoever reads the page leave things for each other.
+#[derive(Default)]
+pub struct Desk {
+    /// what to do next, and what came of the last thing (None in it: the page was not up to it)
+    on: Mutex<(Option<Act>, Option<Option<Outcome>>)>,
+    bell: Condvar,
+    /// nobody reads this page any more
+    left: AtomicBool,
+}
+
+impl Desk {
+    fn left(&self) -> bool {
+        self.left.load(Relaxed)
+    }
+
+    fn tell(&self, out: Option<Outcome>) {
+        self.on.lock().unwrap().1 = Some(out);
+        self.bell.notify_all();
+    }
+
+    fn next(&self) -> Option<Act> {
+        let mut on = self.on.lock().unwrap();
+        while on.0.is_none() && !self.left() {
+            on = self.bell.wait(on).unwrap();
+        }
+        on.0.take()
+    }
+}
+
+/// A page's scripts at work. They can go on while the page is being read.
+pub struct Live(Arc<Desk>);
+
+impl Live {
+    pub fn start(html: String, url: String, ua: &'static str, fetch: Fetch, load: Load, gate: Arc<Gate>, cookie: Box<dyn Fn(Option<String>) -> String + Send>, patience: u64) -> Live {
+        let desk = Arc::new(Desk::default());
+        let d = desk.clone();
+        let work = move || {
+            let mut files = Downloads::new(load);
+            files.gate = gate;
+            let doc = nakedeye::parse::parse(&html);
+            let Some((page, out)) = Session::start(&doc, &url, ua, fetch, Rc::new(RefCell::new(files)), cookie, patience, d.clone()) else { return d.tell(None) };
+            d.tell(Some(out));
+            while let Some(act) = d.next() {
+                d.tell(match act {
+                    Act::Click(id) => page.click(id),
+                    Act::Set(id, v, check) => page.set(id, &v, check),
+                    Act::Submit(form, by) => page.submit(form, by),
+                });
+            }
+        };
+        // (scripts nest deep: a page of elements in elements takes more than the usual 2 MB)
+        if std::thread::Builder::new().stack_size(8 << 20).spawn(work).is_err() {
+            desk.tell(None);
+        }
+        Live(desk)
+    }
+
+    /// What came of the scripts, or of the last thing they were asked. None: they are still at it.
+    pub fn result(&self, until: Option<Instant>) -> Option<Option<Outcome>> {
+        let mut on = self.0.on.lock().unwrap();
+        while on.1.is_none() {
+            let left = until.map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return None;
+            }
+            on = self.0.bell.wait_timeout(on, left).unwrap().0;
+        }
+        on.1.take()
+    }
+
+    pub fn act(&self, act: Act) -> Option<Outcome> {
+        self.0.on.lock().unwrap().0 = Some(act);
+        self.0.bell.notify_all();
+        self.result(None)?
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _on = self.0.on.lock();
+        self.0.left.store(true, Relaxed);
+        self.0.bell.notify_all();
+    }
+}
+
 pub fn has_scripts(doc: &Doc) -> bool {
     doc.nodes.iter().any(|n| {
         n.tag == "script" && {
@@ -251,12 +348,12 @@ pub fn has_scripts(doc: &Doc) -> bool {
 /// (Nothing for what is no address.)
 fn parts(u: &str) -> String {
     let (base, hash) = u.split_at(u.find('#').unwrap_or(u.len()));
-    let hash = if hash == "#" { "" } else { hash };
+    let hash = if hash == "#" { String::new() } else { clean_hash(hash) };
     let Some(p) = Url::parse(base) else {
         // about:blank, data:, mailto: and the like
         return match base.split_once(':') {
             Some((s, rest)) if s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && !matches!(s, "http" | "https" | "ws" | "wss" | "ftp") => {
-                [s, ":\n\n\n", &rest.replace('\n', ""), "\n\n", hash, "\nnull"].concat()
+                [s, ":\n\n\n", &rest.replace('\n', ""), "\n\n", &hash, "\nnull"].concat()
             }
             _ => String::new(),
         };
@@ -266,7 +363,7 @@ fn parts(u: &str) -> String {
         _ => (&p.host[..], ""),
     };
     let query = p.query.as_deref().unwrap_or("");
-    [&p.scheme[..], ":\n", host, "\n", port, "\n", &p.path, "\n", if query.is_empty() { "" } else { "?" }, query, "\n", hash, "\n", &p.scheme, "://", &p.host].concat()
+    [&p.scheme[..], ":\n", host, "\n", port, "\n", &p.path, "\n", if query.is_empty() { "" } else { "?" }, query, "\n", &hash, "\n", &p.scheme, "://", &p.host].concat()
 }
 
 pub fn join(base: &str, rel: &str) -> String {
@@ -370,6 +467,7 @@ struct Names<'js> {
     tag: Atom<'js>,
     attrs: Atom<'js>,
     kids: Atom<'js>,
+    root: Atom<'js>,
     marks: Function<'js>,
     inside: Function<'js>,
 }
@@ -377,7 +475,7 @@ struct Names<'js> {
 impl<'js> Names<'js> {
     fn new(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
         let a = |s: &str| Atom::from_str(ctx.clone(), s);
-        Ok(Names { kind: a("nodeType")?, data: a("data")?, tag: a("localName")?, attrs: a("_a")?, kids: a("childNodes")?, marks: ctx.globals().get("__marks")?, inside: ctx.globals().get("__inside")? })
+        Ok(Names { kind: a("nodeType")?, data: a("data")?, tag: a("localName")?, attrs: a("_a")?, kids: a("childNodes")?, root: a("_sr")?, marks: ctx.globals().get("__marks")?, inside: ctx.globals().get("__inside")? })
     }
 }
 
@@ -404,7 +502,17 @@ fn read_node<'js>(n: &Names<'js>, o: Object<'js>, nodes: &mut Vec<Node>, parent:
     for k in 0..marks.len() / 2 {
         attrs.push((marks.get::<Txt>(2 * k)?.0, marks.get::<Txt>(2 * k + 1)?.0));
     }
+    // (only real shadow roots show, and those are added here)
+    if tag == "template" {
+        attrs.retain(|a| a.0 != SHADOW);
+    }
     let id = nakedeye::parse::add(nodes, parent, tag, attrs, String::new());
+    if let Some(root) = o.get::<_, Option<Object>>(n.root.clone())? {
+        let t = nakedeye::parse::add(nodes, id, "template".into(), vec![(SHADOW.into(), String::new())], String::new());
+        for c in root.get::<_, Array>(n.kids.clone())?.iter::<Object>() {
+            read_node(n, c?, nodes, t, depth + 1)?;
+        }
+    }
     // a template's children are kept apart, and rules added by script are not in a <style>'s text
     let special = matches!(nodes[id].tag.as_str(), "template" | "style" | "link" | "head");
     let (mut from, mut more) = (o.clone(), None);
@@ -573,6 +681,39 @@ impl Session {
         });
     }
 
+    /// The address of a script that is a file.
+    fn file(&self, script: &Json) -> Option<String> {
+        script.at(1).str().map(|s| join(&self.web.page, s))
+    }
+
+    /// Runs one script and tells its element how that went. None: left out, as it only watches people.
+    fn run_one(&self, script: &Json, name: &str) -> Option<bool> {
+        let (id, module, file) = (script.at(0).whole().unwrap_or(0) as u32, script.at(3).yes(), self.file(script));
+        self.host("__begin", id, None);
+        let (mut came, mut ok) = (true, None);
+        match file {
+            Some(url) if tracker(&url) => came = false,
+            Some(url) if module => {
+                came = self.import(&url);
+                ok = Some(came);
+            }
+            Some(url) => {
+                let code = self.web.take(&url);
+                came = code.is_some();
+                ok = Some(code.is_some_and(|code| self.eval(code, &url, false)));
+            }
+            None => {
+                let code = script.at(2).str().unwrap_or("").to_string();
+                if module {
+                    self.web.ahead(name, &code);
+                }
+                ok = Some(self.eval(code, name, module));
+            }
+        }
+        self.host("__loaded", id, Some(came));
+        ok
+    }
+
     /// Runs the script files that scripts have added since last time. True if there were any.
     fn run_added(&self) -> bool {
         let list: String = self.ctx.with(|ctx| ctx.globals().get::<_, Function>("__injected").ok().and_then(|f| f.call::<_, Txt>(()).ok()).map(|t| t.0).unwrap_or_default());
@@ -581,25 +722,9 @@ impl Session {
         }
         let added = Json::read(&list).unwrap_or(Json::Null);
         let added = added.list();
-        let src = |a: &Json| a.at(1).str().map(|s| join(&self.web.page, s));
-        self.web.want(&added.iter().filter_map(src).collect::<Vec<_>>());
+        self.web.want(&added.iter().filter_map(|a| self.file(a)).collect::<Vec<_>>());
         for a in added {
-            let id = a.at(0).whole().unwrap_or(0) as u32;
-            let module = a.at(3).yes();
-            self.host("__begin", id, None);
-            let ok = match src(a) {
-                Some(url) if tracker(&url) => false,
-                Some(url) if module => self.import(&url),
-                Some(url) => match self.web.take(&url) {
-                    Some(code) => {
-                        self.eval(code, &url, false);
-                        true
-                    }
-                    None => false,
-                },
-                None => self.eval(a.at(2).str().unwrap_or("").to_string(), &format!("{}#added-{id}", self.web.page), module),
-            };
-            self.host("__loaded", id, Some(ok));
+            self.run_one(a, &format!("{}#added-{}", self.web.page, a.at(0).whole().unwrap_or(0)));
             self.jobs();
             self.deliver(Duration::ZERO);
         }
@@ -645,7 +770,7 @@ impl Session {
 
     /// Loads a page: builds the page model, runs its scripts in order, fires load events and
     /// lets timers play out for a few seconds of page time.
-    pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, store: FileBox, cookie: Rc<dyn Fn(Option<String>) -> String>, patience: u64) -> Option<(Session, Outcome)> {
+    pub fn start(doc: &Doc, url: &str, ua: &str, fetch: Fetch, store: FileBox, cookie: Box<dyn Fn(Option<String>) -> String>, patience: u64, desk: Arc<Desk>) -> Option<(Session, Outcome)> {
         let begun = Instant::now();
         let rt = Runtime::new().ok()?;
         let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(4)));
@@ -664,6 +789,7 @@ impl Session {
             door: mpsc::channel(),
             patience,
             deadline: deadline.clone(),
+            desk: desk.clone(),
             started: Cell::new(Instant::now()),
             files: Cell::new(0),
             bytes: Cell::new(0),
@@ -674,7 +800,7 @@ impl Session {
         rt.set_loader(Points(web.clone()), Files(web.clone()));
         rt.set_max_stack_size(1 << 20);
         let d2 = deadline.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > d2.get())));
+        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > d2.get() || desk.left())));
         if debug() {
             rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, _p, reason, handled| {
                 if !handled {
@@ -697,7 +823,9 @@ impl Session {
             g.set("__dec", Function::new(ctx.clone(), dec)?)?;
             g.set("__cut", Function::new(ctx.clone(), cut)?)?;
             g.set("__parse", Function::new(ctx.clone(), |ctx: Ctx<'_>, h: Txt, piece: i32, kit: Array<'_>, ids: i32, out: Array<'_>| {
-                nodes::grow(&ctx, &if piece == 1 { nakedeye::parse::piece(&h.0) } else { nakedeye::parse::parse(&h.0) }, piece == 1, &kit, ids, &out)
+                // (0: a page, 1: a piece of one, 2: xml, 3: a piece of a drawing)
+                let read = [nakedeye::parse::parse, nakedeye::parse::piece, nakedeye::parse::xml][if piece == 3 { 1 } else { piece.clamp(0, 2) as usize }];
+                nodes::grow(&ctx, &read(&h.0), piece > 0, piece == 3, &kit, ids, &out)
             })?)?;
             g.set("__join", Function::new(ctx.clone(), |b: Txt, r: Txt| join(&b.0, &r.0))?)?;
             g.set("__urlparts", Function::new(ctx.clone(), |u: Txt| parts(&u.0))?)?;
@@ -718,13 +846,12 @@ impl Session {
             g.set("__forget", Function::new(ctx.clone(), move |id: u32| {
                 w.open.borrow_mut().remove(&id);
             })?)?;
-            let ck = cookie.clone();
-            g.set("__cookie", Function::new(ctx.clone(), move |v: Option<Txt>| ck(v.map(|v| v.0)))?)?;
+            g.set("__cookie", Function::new(ctx.clone(), move |v: Option<Txt>| cookie(v.map(|v| v.0)))?)?;
             nodes::install(&ctx);
             ctx.eval_with_options::<(), _>(goods::text(goods::DOM), opts(true))?;
             let top = Array::new(ctx.clone())?;
             // (the page model made a few nodes of its own before)
-            let ids = nodes::grow(&ctx, doc, false, &g.get("__kit")?, 1000, &top);
+            let ids = nodes::grow(&ctx, doc, false, false, &g.get("__kit")?, NODE as i32, &top);
             g.get::<_, Function>("__load")?.call::<_, ()>((top, ids))?;
             Ok(())
         });
@@ -747,32 +874,11 @@ impl Session {
         wanted.extend(preload.filter_map(|n| n.attr("href")).map(|h| join(url, h)));
         web.want(&wanted);
         for (i, sc) in scripts.iter().take(400).enumerate() {
-            let id = sc.at(0).whole().unwrap_or(0) as u32;
-            let module = sc.at(3).yes();
-            s.host("__begin", id, None);
-            let ok = match src(sc) {
-                Some(full) if tracker(&full) => {
-                    skipped += 1;
-                    continue;
-                }
-                Some(full) if module => s.import(&full),
-                Some(full) => match web.take(&full) {
-                    Some(code) => s.eval(code, &full, false),
-                    None => false,
-                },
-                None => {
-                    let code = sc.at(2).str().unwrap_or("").to_string();
-                    let name = if module { format!("{url}#module-{i}") } else { url.to_string() };
-                    if module {
-                        web.ahead(&name, &code);
-                    }
-                    s.eval(code, &name, module)
-                }
-            };
-            if ok {
-                ran += 1;
-            } else {
-                failed += 1;
+            let name = if sc.at(3).yes() { format!("{url}#module-{i}") } else { url.to_string() };
+            match s.run_one(sc, &name) {
+                Some(true) => ran += 1,
+                Some(false) => failed += 1,
+                None => skipped += 1,
             }
             s.deliver(Duration::ZERO);
         }
@@ -899,14 +1005,14 @@ mod tests {
         });
         let store = Rc::new(RefCell::new(Downloads::new(Arc::new(files))));
         let jar = Rc::new(RefCell::new(String::new()));
-        let cookie: Rc<dyn Fn(Option<String>) -> String> = Rc::new(move |v: Option<String>| match v {
+        let cookie = Box::new(move |v: Option<String>| match v {
             Some(v) => {
                 *jar.borrow_mut() = v;
                 String::new()
             }
             None => jar.borrow().clone(),
         });
-        Session::start(&doc, "http://shop.test/p", "test", fetch, store, cookie, 3).expect("js starts")
+        Session::start(&doc, "http://shop.test/p", "test", fetch, store, cookie, 3, Default::default()).expect("js starts")
     }
 
     #[test]
@@ -941,7 +1047,7 @@ mod tests {
         </script>"#);
         for want in [
             "child=1", "not=4", "has=a||a", "or=2,3,b", "attr=333", "nth=1,2,4|2", "sib=23|4", "class=10truefalse", "never=null", "defined=1", "live=3i3i", "moved=p,section,i", "ring=HierarchyRequestErrortrue", "renamed=a", "bare=0", "list=ntrue", "fragment=0US",
-            "url=https://site.com:8080/x/p?a=1%202&b=x#h|site.com:8080|1 2|https://site.com:8080", "url2=https://site.com:8080/x/p?a=1%202&b=y%20z#new", "url3=https://site.com:8080/x/p?c=3#new3", "odd=me@x.orgmailto:me@x.orgfalsenull", "b64=aOlsbG8=|true|YWI=YWJjabc",
+            "url=https://site.com:8080/x/p?a=1%202&b=x#h|site.com:8080|1 2|https://site.com:8080", "url2=https://site.com:8080/x/p?a=1+2&b=y+z#new", "url3=https://site.com:8080/x/p?c=3#new3", "odd=me@x.orgmailto:me@x.orgfalsenull", "b64=aOlsbG8=|true|YWI=YWJjabc",
         ] {
             assert!(o.html().replace("&amp;", "&").contains(&format!("{want};")) || o.html().contains(&format!("{want}</title>")), "{want}: {}", o.html());
         }
@@ -1094,6 +1200,58 @@ mod tests {
         for want in ["query=a=1&b=2:2", "inner-connected", "shadow=true", "sheets=2", "kids=4", "idb=true", "data=é"] {
             assert!(o.html().contains(want), "{want}: {}", o.html());
         }
+    }
+
+    #[test]
+    fn shadow_roots_stay_apart_from_children() {
+        let (_, mut o) = run(r#"<x-card><template shadowrootmode="open"><p>Head: <slot name="title">none</slot></p><p>Body: <slot>none</slot></p></template><span slot="title">Title</span>text<em slot="nowhere">UNSEEN</em></x-card>
+        <div id=h></div><script>
+        var log = [];
+        customElements.define('x-b', class extends HTMLElement { connectedCallback() { log.push('b in ' + this.getRootNode().host.localName); this.textContent = 'inner'; } });
+        customElements.define('x-a', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<x-b></x-b><slot></slot>'; } connectedCallback() { log.push('a'); } });
+        var a = document.createElement('x-a'); a.textContent = 'slotted'; log.push(a.childNodes.length + ' child'); document.body.append(a);
+        var h = document.getElementById('h'), s = h.attachShadow({ mode: 'closed' }); s.innerHTML = '<i>closed</i>'; h.append('UNSEEN'); log.push(String(h.shadowRoot));
+        var c = document.querySelector('x-card'); log.push(c.children.length, c.shadowRoot instanceof ShadowRoot, c.shadowRoot.querySelectorAll('slot').length, document.querySelectorAll('slot').length);
+        var t = document.createElement('div'); t.innerHTML = '<div><template shadowrootmode="open">UNSEEN</template>plain</div>'; document.body.append(t); log.push(t.firstChild.firstChild.localName);
+        document.body.append(log.join(' | '));
+        </script>"#);
+        nakedeye::page::clean(&mut o.doc);
+        let t = nakedeye::page::render(&o.doc, &nakedeye::css::Sheet::default()).text;
+        for want in ["Head: Title", "Body: text", "innerslotted", "closed", "plain", "1 child | a | b in x-a | null | 2 | true | 2 | 0 | template"] {
+            assert!(t.contains(want), "{want}: {t}");
+        }
+        assert!(!t.contains("UNSEEN"), "{t}");
+    }
+
+    #[test]
+    fn every_kind_of_element_has_its_own() {
+        let (_, o) = run(r#"<table><tr><td>1<td colspan=3>2<tr><th>3</table><form><input name=i value=5 required><select><option>One<option selected> Two  b</select></form><svg><g><foreignObject><p></p></foreignObject></g></svg><script>
+        var q = (s) => document.querySelector(s), t = q('table'), i = q('input'), s = q('select'), x = (e) => Object.prototype.toString.call(e).slice(8, -1), log = [];
+        log.push([x(t), x(q('svg')), x(q('g')), x(q('svg p')), q('g').tagName, q('p').tagName, x(document.createElementNS('http://www.w3.org/2000/svg', 'path')), x(document.createElement('b'))]);
+        log.push(['value' in i, 'value' in t, 'href' in t, 'offsetWidth' in q('g'), 'ownerSVGElement' in t, t instanceof SVGElement, q('p') instanceof HTMLParagraphElement, q('p') instanceof HTMLDivElement]);
+        log.push([t.rows.length, t.tBodies.length, t.rows[0].cells[1].colSpan, t.rows[0].cells[0].colSpan, t.rows[1].rowIndex, i.required, i.type, i.maxLength, s.type, s.value, s.options[1].text, s.form.length]);
+        // a page's own functions in place of ours are for the page to call, not for us
+        var e = document.createElement('div'), put = e.appendChild.bind(e), n = 0;
+        e.insertBefore = () => n++; e.appendChild = (c) => { n++; return put(c); };
+        e.appendChild(document.createElement('hr')); e.append('x'); log.push([n, e.innerHTML]);
+        document.body.append(log.map((l) => l.join()).join(' ; '));
+        </script>"#);
+        let want = "HTMLTableElement,SVGSVGElement,SVGGElement,HTMLParagraphElement,g,P,SVGPathElement,HTMLElement ; true,false,false,false,false,false,true,false ; 2,1,3,1,1,true,text,-1,select-one,Two b,Two b,2 ; 1,<hr>x";
+        assert!(o.html().contains(want), "{}", o.html());
+    }
+
+    #[test]
+    fn dates_and_numbers_come_out_as_in_chrome() {
+        let (_, o) = run(r#"<script>
+        var d = new Date(Date.UTC(2027, 6, 4, 0, 5, 9)), z = { timeZone: 'America/New_York' }, f = (o, l) => new Intl.DateTimeFormat(l || 'en-US', Object.assign({}, z, o)).format(d);
+        class Day extends Date { twice() { return 2; } }
+        document.body.append([(3085).toLocaleString(), (1234567.891).toLocaleString('en-IN'), (12.5).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' }), new Intl.NumberFormat('en', { notation: 'compact' }).format(15500),
+            d.toLocaleDateString('en-US', z), d.toLocaleString('en-US', z), d.toLocaleString('sv-SE', { timeZone: 'UTC' }), d.toLocaleDateString('en-GB', z), f({ dateStyle: 'long', timeStyle: 'short' }), f({ hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }),
+            f({ weekday: 'short', month: 'short', day: 'numeric' }), f({ hour: 'numeric', timeZone: 'Asia/Kolkata', timeZoneName: 'short' }), new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day'), new Intl.ListFormat('en').format(['a', 'b', 'c']),
+            ['b', 'a', 'B', 'A', 'é', 'z', '_', '2', '10'].sort((a, b) => a.localeCompare(b)).join(''), ['a10', 'a2'].sort(new Intl.Collator('en', { numeric: true }).compare), new Day(0).twice(), new Day(0) instanceof Date, d.constructor === Date].join(' ; '));
+        </script>"#);
+        let want = "3,085 ; 12,34,567.891 ; 12,50\u{a0}€ ; 16K ; 7/3/2027 ; 7/3/2027, 8:05:09 PM ; 2027-07-04 00:05:09 ; 03/07/2027 ; July 3, 2027 at 8:05 PM ; 8:05 PM EDT ; Sat, Jul 3 ; 5 AM GMT+5:30 ; yesterday ; a, b, and c ; _102aAbBéz ; a2,a10 ; 2 ; true ; true";
+        assert!(o.html().contains(want), "{}", o.html());
     }
 
     #[test]

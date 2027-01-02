@@ -316,7 +316,8 @@ pub fn strip_invisible(s: &str) -> (String, Option<String>) {
     let mut tags = String::new();
     let mut vs: Vec<u8> = vec![];
     let mut vs_msgs = String::new();
-    let mut zw = 0usize;
+    // (one here and there is ordinary: a place to break a long word. Messages are spelled in rows of them)
+    let (mut zw, mut row) = (0usize, 0usize);
     let mut prev_emoji = false;
     let flush_vs = |vs: &mut Vec<u8>, msgs: &mut String| {
         if vs.len() >= 4 {
@@ -352,8 +353,12 @@ pub fn strip_invisible(s: &str) -> (String, Option<String>) {
                     tags.push(char::from_u32(u - 0xE0000).unwrap_or(' '));
                 }
             }
-            0x200B | 0x200E | 0x200F | 0x2060..=0x2064 | 0xFEFF | 0x180E | 0x202A..=0x202E | 0x2066..=0x2069 | 0x00AD | 0x034F | 0x115F | 0x1160 | 0x3164 | 0xFFA0 => zw += 1,
+            0x200B | 0x200E | 0x200F | 0x2060..=0x2064 | 0xFEFF | 0x180E | 0x202A..=0x202E | 0x2066..=0x2069 | 0x00AD | 0x034F | 0x115F | 0x1160 | 0x3164 | 0xFFA0 => {
+                row += 1;
+                zw += if row == 4 { 4 } else { (row > 4) as usize };
+            }
             _ => {
+                row = 0;
                 out.push(c);
                 prev_emoji = u >= 0x2190 && !(0xE0000..=0xE01EF).contains(&u);
             }
