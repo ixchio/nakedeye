@@ -376,7 +376,7 @@
       }
       if (!this.dispatchEvent(e)) return;
       var a = this.closest("a[href]");
-      if (a) { var h = a.getAttribute("href"); if (h && !/^javascript:/i.test(h) && h[0] !== "#" && !framed(a.getAttribute("target"))) navTo = __join(location.href, h); return; }
+      if (a) { var h = a.getAttribute("href"); if (h && !/^javascript:/i.test(h) && !framed(a.getAttribute("target"))) visit(__join(location.href, h)); return; }
       if ((this.localName === "button" && t === "submit") || (this.localName === "input" && (t === "submit" || t === "image"))) { var fm = this.form; if (fm) submitForm(fm, this, true); }
     }
   }
@@ -1028,13 +1028,25 @@
   // ---------------- window ----------------
   var loc = { href: __url };
   function parts() { return JSON.parse(__urlparts(loc.href)); }
+  // A move to another #part of the same address stays on the page: scripts are told, nothing is
+  // loaded. That is how hash-routed apps change views.
+  function visit(url) {
+    var old = loc.href;
+    if (url.indexOf("#") < 0 || url.split("#")[0] !== old.split("#")[0]) { navTo = url; return; }
+    if (url === old) return;
+    loc.href = url;
+    later(function () {
+      var p = new Event("popstate"); p.state = null; G.dispatchEvent(p);
+      var h = new Event("hashchange"); h.oldURL = old; h.newURL = url; G.dispatchEvent(h);
+    });
+  }
   var location = {
-    get href() { return loc.href; }, set href(v) { navTo = __join(loc.href, String(v)); },
-    assign: function (v) { navTo = __join(loc.href, String(v)); }, replace: function (v) { navTo = __join(loc.href, String(v)); },
+    get href() { return loc.href; }, set href(v) { visit(__join(loc.href, String(v))); },
+    assign: function (v) { visit(__join(loc.href, String(v))); }, replace: function (v) { visit(__join(loc.href, String(v))); },
     reload: function () {}, toString: function () { return loc.href; },
     get protocol() { return parts().protocol; }, get host() { return parts().host; }, get hostname() { return parts().hostname; },
     get port() { return parts().port; }, get pathname() { return parts().pathname; }, get search() { return parts().search; },
-    get hash() { return parts().hash; }, set hash(v) { loc.href = loc.href.split("#")[0] + "#" + String(v).replace(/^#/, ""); },
+    get hash() { return parts().hash; }, set hash(v) { visit(loc.href.split("#")[0] + "#" + String(v).replace(/^#/, "")); },
     get origin() { return parts().origin; },
   };
   function Storage() { var d = {}; return { getItem: function (k) { return k in d ? d[k] : null; }, setItem: function (k, v) { d[k] = String(v); }, removeItem: function (k) { delete d[k]; }, clear: function () { d = {}; }, key: function (i) { return Object.keys(d)[i] || null; }, get length() { return Object.keys(d).length; } }; }
