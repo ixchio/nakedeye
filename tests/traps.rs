@@ -16,6 +16,12 @@ fn has_word(text: &str, w: &str) -> bool {
 }
 
 #[test]
+fn all_takes_back_what_was_said_before() {
+    let page = shield_html("<style>.gone{display:none}</style><p class=gone style='all:unset'>OK1</p><p style='all:unset;display:none'>BAD1</p><p hidden style='all:revert'>BAD2</p><p class=gone style='all:initial'>OK2</p>", "");
+    assert_eq!(page.text.split_whitespace().collect::<Vec<_>>(), ["OK1", "OK2"]);
+}
+
+#[test]
 fn hidden_and_visible_suite() {
     let html = include_str!("pages/suite.html");
     let css = include_str!("pages/ext.css"); // the linked stylesheet, as the CLI would fetch it

@@ -244,17 +244,23 @@ impl Build<'_> {
         for r in style::rules(self.doc, &self.ua, i).iter().filter(|r| r.sel.pseudo == which) {
             all.extend(r.decls.iter().map(|d| (d.prop, d.value.clone())));
         }
+        let own = all.len();
         if which == Pseudo::None {
             self.hints(i, &mut all);
         }
         all.extend(values);
+        // (`all` takes back what was said before it; to `revert` is to keep what the browser itself says)
+        if let Some(k) = all.iter().rposition(|(p, _)| *p == "all") {
+            let back = all[k].1.starts_with("revert");
+            all.drain(if back { own..k + 1 } else { 0..k });
+        }
         if all.is_empty() && which != Pseudo::None {
             return None;
         }
         let mut s = up.child();
         s.vars = vars;
         // what the others are measured against goes first
-        let first = |p: &str| p.starts_with("font") || p == "color";
+        let first = |p: &str| p.starts_with("font") || p == "color" || p == "all";
         let font = all.iter().rposition(|(p, _)| *p == "font").unwrap_or(0);
         for (p, v) in all.iter().filter(|(p, _)| first(p)) {
             s.apply(p, v, up);

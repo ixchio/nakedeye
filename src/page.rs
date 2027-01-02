@@ -129,10 +129,17 @@ fn cascade(doc: &Doc, sheet: &Sheet, i: usize, up: &Rc<Vars>) -> (HashMap<&'stat
     let mut m: HashMap<&'static str, Rc<str>> = HashMap::new();
     let n = &doc.nodes[i];
     // (a pop-up box is closed until a script or a button opens it)
-    if n.attr("hidden").is_some() || n.attr("popover").is_some() && n.attr("data-ne-open").is_none() {
+    let shut = n.attr("hidden").is_some() || n.attr("popover").is_some() && n.attr("data-ne-open").is_none();
+    if shut {
         m.insert("display", "none".into());
     }
     for (k, v) in all {
+        if k == "all" {
+            m.clear();
+            if shut && v.starts_with("revert") {
+                m.insert("display", "none".into());
+            }
+        }
         // (the one word for several properties takes back what was said of each before)
         if matches!(k, "background" | "font") {
             m.retain(|p, _| !p.starts_with(k));

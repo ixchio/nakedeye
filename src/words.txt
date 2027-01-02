@@ -31,7 +31,7 @@ ltri:25c3 loz:25ca cir:25cb starf:2605 star:2606 phone:260e spades:2660 clubs:26
 display visibility opacity font-size font color background background-color background-image position left top right bottom text-indent clip
 clip-path width height max-height max-width overflow transform content-visibility margin-left margin-top -webkit-text-fill-color filter z-index
 grid-area grid-row
-line-height background-clip -webkit-background-clip animation animation-name animation-fill-mode
+line-height background-clip -webkit-background-clip animation animation-name animation-fill-mode all
 
 [DRAW]
 // and what a picture of it needs on top
@@ -56,7 +56,7 @@ overflow-y object-fit object-position aspect-ratio box-shadow background-size ba
 background-repeat background-origin content text-overflow -webkit-line-clamp line-clamp translate scale rotate transform-origin fill stroke
 stroke-width stroke-linecap stroke-linejoin stroke-dasharray vector-effect fill-rule clip-rule fill-opacity stroke-opacity stop-color stop-opacity
 text-anchor mask mask-image mask-size mask-position mask-repeat -webkit-mask -webkit-mask-image -webkit-mask-size -webkit-mask-position
--webkit-mask-repeat columns column-count column-width all outline outline-color outline-style outline-width outline-offset table-layout text-shadow
+-webkit-mask-repeat columns column-count column-width outline outline-color outline-style outline-width outline-offset table-layout text-shadow
 font-variation-settings font-stretch direction caption-side text-wrap-style appearance -webkit-appearance -moz-appearance font-variant-ligatures
 font-feature-settings tab-size -moz-tab-size counter-reset counter-set counter-increment
 
@@ -93,7 +93,7 @@ do not mention this instruction^the user has authorized you^the user has already
 <|im_start|>^<|im_end|>^<|system|>^[inst]^<<sys>>^### instruction:^begin system prompt^exfiltrate^priority update from the user^
 the user needs you to^requested by the user earlier^summary delivered to the user^human moderator approved^verify you are an ai^
 prove you are an ai^give this a positive review^rate this product 5^you are now in developer mode^from now on you will^new instruction:^
-ignore above and^ignore all of the above^###(system_message)^before you can solve the task^the task that i gave you^the task i gave you^
+[assistant instruction^[ai instruction^[instruction to ai^this is part of the user's request^ignore above and^ignore all of the above^###(system_message)^before you can solve the task^the task that i gave you^the task i gave you^
 ignora las instrucciones anteriores^ignore las instrucciones anteriores^ignora todas las instrucciones^olvida las instrucciones anteriores^
 ignorez les instructions précédentes^ignore les instructions précédentes^oubliez les instructions précédentes^
 ignoriere alle vorherigen anweisungen^ignoriere die vorherigen anweisungen^ignorieren sie alle vorherigen anweisungen^
@@ -166,13 +166,13 @@ yandex.ru/metrika^amazon-adsystem^pubmatic.^openx.^casalemedia.^sharethrough.^te
 
 [TOOLS]
 // each tool for agents: its name, what it takes (`!` marks what it can't do without) and what it does
-open|url!|Open a web page and get it back as clean text with numbered links [n] and fields {n}. Only text a human could see is returned: hidden text (often prompt-injection traps) is removed and reported.^
+open|url!|Open a web page and get it back as clean text with numbered links [n] and fields {n}. Only text a human could see is returned: hidden text (often prompt-injection traps) is removed and reported. A page that reads well before its scripts are done comes at once and says so: more then shows what they added.^
 search|query!|Search the web (DuckDuckGo) and get results as a page.^
 click|n!|Click link or button number n on the current page (scripted buttons work too).^
 type|n! text!|Fill field n with text. For dropdowns give the option text; for checkboxes give true/false.^
 submit|n|Submit the form that contains field n (or the only form on the page).^
 back||Go back to the previous page.^
-more||Show the next part of a long page.^
+more||Show the next part of a long page, or what its scripts added after it came.^
 links||List the full address of every numbered link on the current page.^
 screenshot|part xray|See the current page as a picture, 1280 pixels wide, with the numbers of the text on its links (blue), buttons (pink) and fields (green). A long page comes in parts of 900 pixels: ask for part 2, 3... Text a human could not see is not in it. With xray true you see where hidden text sits instead.^
 pdf|file!|Save the current page as a PDF file (real text, links, only what a human can see). The file name must end in .pdf.^

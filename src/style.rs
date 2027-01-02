@@ -691,9 +691,9 @@ impl Style {
         if matches!(v, "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
             let plain = Style::root();
             if p == "all" {
-                let rem = self.rem;
+                let (rem, vars) = (self.rem, self.vars.clone());
                 *self = if v == "initial" { plain } else { up.child() };
-                self.rem = rem;
+                (self.rem, self.vars) = (rem, vars);
                 return;
             }
             let passed_on = matches!(p, "color" | "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "line-height" | "letter-spacing" | "text-align" | "white-space" | "text-transform" | "visibility" | "list-style" | "list-style-type" | "text-indent");
