@@ -4,11 +4,16 @@ pub mod font;
 pub mod guard;
 pub mod image;
 pub mod layout;
+pub mod pack;
 pub mod page;
+pub mod paint;
 pub mod parse;
+pub mod raster;
 mod squeeze;
 pub mod style;
+pub mod svg;
 pub mod text;
+mod webp;
 pub mod weburl;
 
 /// Run the shield on raw HTML (plus any extra CSS) and return what an agent should read.

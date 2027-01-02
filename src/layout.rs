@@ -64,6 +64,7 @@ type Tracks = (Vec<f32>, f32);
 pub struct Run {
     pub style: Rc<Style>,
     pub node: usize,
+    pub up: usize, // the box it is in
     pub glyphs: Vec<Glyph>,
 }
 
@@ -209,6 +210,7 @@ struct Build<'a> {
     ua: Sheet,
     t: Tree,
     depth: u32,
+    counts: Vec<(String, i32, u32)>, // each with how deep it was started
 }
 
 pub fn build(doc: &Doc, sheet: &Sheet) -> Tree {
@@ -216,7 +218,7 @@ pub fn build(doc: &Doc, sheet: &Sheet) -> Tree {
     ua.full = true;
     ua.add_css(include_str!("ua.css"));
     let t = Tree { all: vec![], runs: vec![], fonts: Fonts::new(&sheet.faces), hidden: vec![], height: 0.0 };
-    let mut b = Build { doc, sheet, ua, t, depth: 0 };
+    let mut b = Build { doc, sheet, ua, t, depth: 0, counts: vec![] };
     let mut root = Style { display: K::Block, ..Style::root() };
     root.settle();
     let root = Rc::new(root);
@@ -316,6 +318,7 @@ impl Build<'_> {
                 "nowrap" => set("white-space", Some("nowrap".into())),
                 "cellspacing" => set("border-spacing", size(v)),
                 "border" if tag == "table" && v != "0" => set("border", Some(format!("{} outset gray", size(v).unwrap_or("1px".into())).into())),
+                _ if tag == "svg" => out.extend(crate::svg::look(k, v)),
                 "type" if matches!(tag, "ol" | "li") => {
                     let kind = [("a", "lower-alpha"), ("A", "upper-alpha"), ("i", "lower-roman"), ("I", "upper-roman")];
                     set("list-style-type", kind.iter().find(|x| x.0 == v).map(|x| x.1.into()));
@@ -351,6 +354,7 @@ impl Build<'_> {
             self.t.hidden.push((i, up, at));
             return;
         }
+        self.count(&s);
         if flexy(self.t.all[up].style.display) && !s.out_of_flow() && s.display != K::Contents {
             (s.display, s.float) = (blockish(s.display), K::None);
         }
@@ -545,6 +549,36 @@ impl Build<'_> {
         }
         self.pseudo(i, b, s, rules, Pseudo::After);
         self.depth -= 1;
+        self.counts.retain(|c| c.2 <= self.depth);
+    }
+
+    /// Starts counters and moves them on.
+    fn count(&mut self, s: &Style) {
+        for (k, v) in s.counts.iter().enumerate().filter(|x| !x.1.is_empty() && &**x.1 != "none") {
+            let mut w = css::words(v).into_iter().peekable();
+            while let Some(name) = w.next() {
+                let by = w.next_if(|n| n.parse::<i32>().is_ok()).and_then(|n| n.parse().ok());
+                let at = self.counts.iter().rposition(|c| c.0 == name && (k == 1 || c.2 == self.depth));
+                let at = at.unwrap_or_else(|| {
+                    self.counts.push((name.into(), 0, self.depth));
+                    self.counts.len() - 1
+                });
+                let c = &mut self.counts[at].1;
+                *c = if k == 1 { c.wrapping_add(by.unwrap_or(1)) } else { by.unwrap_or(0) };
+            }
+        }
+    }
+
+    /// `counter(name)`, or all of that name with something in between.
+    fn counted(&self, args: &str, all: bool) -> String {
+        let a = css::split(args, b',');
+        let kind = a.get(1 + all as usize).and_then(|k| style::kw(k.trim())).unwrap_or(K::Decimal);
+        let of = self.counts.iter().filter(|c| a.first().is_some_and(|n| n.trim() == c.0)).map(|c| numeral(kind, c.1).trim_end_matches('.').to_string());
+        let mut of: Vec<String> = of.collect();
+        if of.is_empty() {
+            of.push(numeral(kind, 0).trim_end_matches('.').into());
+        }
+        if all { of.join(&a.get(1).map_or(String::new(), |s| css::unquote(s))) } else { of.pop().unwrap_or_default() }
     }
 
     /// Text that the style sheet adds.
@@ -554,6 +588,7 @@ impl Build<'_> {
         }
         let Some(mut s) = self.look(i, ps, which, rules) else { return };
         let (Some(content), true) = (s.content.clone(), s.display != K::None) else { return };
+        self.count(&s);
         if flexy(self.t.all[up].style.display) && !s.out_of_flow() {
             (s.display, s.float) = (blockish(s.display), K::None);
         }
@@ -569,6 +604,10 @@ impl Build<'_> {
             } else if let Some(a) = arg("attr(") {
                 let v = self.doc.nodes[i].attr(a.split([',', ' ']).next().unwrap_or("")).unwrap_or("").to_string();
                 self.words(NONE, b, &s, &v);
+            } else if let Some(a) = arg("counter(") {
+                self.words(NONE, b, &s, &self.counted(a, false));
+            } else if let Some(a) = arg("counters(") {
+                self.words(NONE, b, &s, &self.counted(a, true));
             } else if let Some(u) = arg("url(") {
                 let inner = s.plain(K::InlineBlock);
                 self.t.add(NONE, b, Kind::Pic(Pic::Url(css::unquote(u).into())), Rc::new(inner));
@@ -809,12 +848,12 @@ impl Tree {
     }
 
     /// A box of its own rather than a stretch of text.
-    fn boxy(&self, b: usize) -> bool {
+    pub fn boxy(&self, b: usize) -> bool {
         matches!(self.all[b].kind, Kind::Block | Kind::Pic(_))
     }
 
     /// Whether it stands on its own line.
-    fn blocky(&self, b: usize) -> bool {
+    pub fn blocky(&self, b: usize) -> bool {
         let s = &self.all[b].style;
         let inline = matches!(s.display, K::Inline | K::InlineBlock | K::InlineFlex | K::InlineGrid | K::InlineTable | K::InlineBox);
         self.boxy(b) && !inline && !self.away(b)
@@ -994,7 +1033,7 @@ impl Tree {
             out.push(Item::Word { run, from, to, end, w: sum(from, to), gap: sum(to, end), cut });
             from = end;
         }
-        self.runs.push(Run { style: s.clone(), node: self.all[k].node, glyphs: g });
+        self.runs.push(Run { style: s.clone(), node: self.all[k].node, up: self.all[k].up, glyphs: g });
     }
 
     fn adv(&self, run: usize, from: usize, to: usize) -> f32 {
@@ -1910,7 +1949,7 @@ impl Tree {
         }
         let run = self.runs.len();
         let to = glyphs.len();
-        self.runs.push(Run { style: s.clone(), node: NONE, glyphs });
+        self.runs.push(Run { style: s.clone(), node: NONE, up: NONE, glyphs });
         line.push((Frag { x, y: 0.0, w: wide, h: 0.0, what: What::Text { run, from: 0, to, wider: 0.0 } }, 0.0, 0.0, 0.0));
         x + wide
     }
@@ -3053,18 +3092,23 @@ impl Tree {
         (x, y)
     }
 
-    fn absolute(&mut self, b: usize, s: &Rc<Style>) {
-        // what it counts from: the page, or the nearest box that holds such things
-        let holds = |s: &Style| !s.moves.is_empty() || s.moved.iter().any(|m| m.is_some()) || s.filter.is_some();
+    /// What a box placed by hand counts from: the nearest one that holds such things, or the page.
+    pub fn holder(&self, b: usize) -> usize {
+        let fixed = self.all[b].style.position == K::Fixed;
         let mut p = self.all[b].up;
         while p != 0 && p != NONE {
-            let ps = &self.all[p].style;
-            if holds(ps) || (ps.position != K::Static && s.position != K::Fixed) {
-                break;
+            let s = &self.all[p].style;
+            if !s.moves.is_empty() || s.moved.iter().any(|m| m.is_some()) || s.filter.is_some() || (s.position != K::Static && !fixed) {
+                return p;
             }
             p = self.all[p].up;
         }
-        let (bx, by, bw, bh) = if p == 0 || p == NONE {
+        NONE
+    }
+
+    fn absolute(&mut self, b: usize, s: &Rc<Style>) {
+        let p = self.holder(b);
+        let (bx, by, bw, bh) = if p == NONE {
             (0.0, 0.0, VIEW_W, VIEW_H)
         } else {
             let (x, y) = self.at(p);

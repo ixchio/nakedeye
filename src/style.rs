@@ -330,6 +330,15 @@ pub enum Move {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct Ruling {
+    pub lines: u8,
+    pub color: Color,
+    pub kind: K,
+    pub w: Option<f32>,
+    pub gap: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Edge {
     pub w: f32,
     pub kind: K,
@@ -359,10 +368,7 @@ pub struct Style {
     pub gaps: (f32, f32), // between table cells
     pub joined: bool,
     pub indent: Len,
-    pub lines: u8, // 1 under, 2 through, 4 over
-    pub line_color: Option<Color>,
-    pub line_kind: K,
-    pub line_w: Option<f32>,
+    pub ruled: Rc<Vec<Ruling>>, // the lines under, through and over the text
     pub line_gap: Option<f32>,
     pub svg: Rc<Values>,
     pub vars: Rc<Vars>,
@@ -370,7 +376,12 @@ pub struct Style {
     pub even: bool, // lines of about the same length
     pub apart: bool, // letters never join
     pub tab: f32,
+    pub glow: Rc<Vec<Shadow>>, // shadows of the letters
     // its own
+    pub lines: u8, // 1 under, 2 through, 4 over
+    pub line_color: Option<Color>,
+    pub line_kind: K,
+    pub line_w: Option<f32>,
     pub display: K,
     pub position: K,
     pub float: K,
@@ -429,6 +440,7 @@ pub struct Style {
     pub columns: (usize, Option<f32>),
     pub fixed_table: bool,
     pub bare: bool, // a form field without the looks a browser gives it
+    pub counts: [Rc<str>; 2], // counters that start here, and those that go up
     pub rem: f32,
 }
 
@@ -458,17 +470,19 @@ impl Style {
             gaps: (0.0, 0.0),
             joined: false,
             indent: Len::ZERO,
+            ruled: Rc::default(),
+            line_gap: None,
             lines: 0,
             line_color: None,
             line_kind: K::Solid,
             line_w: None,
-            line_gap: None,
             svg: Rc::default(),
             vars: Rc::default(),
             rtl: false,
             even: false,
             apart: false,
             tab: 8.0,
+            glow: Rc::default(),
             display: K::Inline,
             position: K::Static,
             float: K::None,
@@ -515,7 +529,7 @@ impl Style {
             auto_cols: none.clone(),
             auto_rows: none.clone(),
             auto_flow: none.clone(),
-            place: [none.clone(), none.clone(), none.clone(), none],
+            place: std::array::from_fn(|_| none.clone()),
             fit: K::Fill,
             fit_at: half(),
             ratio: None,
@@ -527,6 +541,7 @@ impl Style {
             columns: (0, None),
             fixed_table: false,
             bare: false,
+            counts: std::array::from_fn(|_| none.clone()),
             rem: 16.0,
         }
     }
@@ -536,8 +551,6 @@ impl Style {
         let mut s = Style::root();
         s.copy("inherited", self);
         s.rem = self.rem;
-        // (an underline runs on under everything inside)
-        s.lines = self.lines;
         s
     }
 
@@ -554,7 +567,7 @@ impl Style {
             ($($n:pat => $($x:ident)+,)*) => { match p { $($n => { $(self.$x = f.$x.clone();)+ })* _ => {} } };
         }
         c! {
-            "inherited" => color size family weight italic line letter word align white breaks case visible marker inside gaps joined indent line_color line_kind line_w line_gap svg vars rtl even apart tab,
+            "inherited" => color size family weight italic line letter word align white breaks case visible marker inside gaps joined indent ruled line_gap svg vars rtl even apart tab glow,
             "color" | "-webkit-text-fill-color" => color,
             "font-size" => size,
             "font" => size family weight italic line,
@@ -947,8 +960,8 @@ impl Style {
                 }
             }
             "-webkit-background-clip" => self.apply("background-clip", v, up),
-            "box-shadow" => {
-                self.shadows = css::split(v, b',').into_iter().filter_map(|one| {
+            "box-shadow" | "text-shadow" => {
+                let all = css::split(v, b',').into_iter().filter_map(|one| {
                     let mut s = Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: now, inset: false };
                     let mut n = vec![];
                     for w in css::words(one) {
@@ -965,6 +978,7 @@ impl Style {
                     s.spread = n.get(3).copied().unwrap_or(0.0);
                     Some(s)
                 }).collect();
+                if p == "text-shadow" { self.glow = Rc::new(all) } else { self.shadows = all }
             }
             "outline" => self.outline = edge(v, &px, &color),
             "outline-width" => set!(self.outline.w, thick(v, &px)),
@@ -1123,6 +1137,7 @@ impl Style {
                 }
             }
             "table-layout" => self.fixed_table = v == "fixed",
+            "counter-reset" | "counter-set" | "counter-increment" => self.counts[(p == "counter-increment") as usize] = v.into(),
             "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "fill-rule" | "fill-opacity" | "stroke-opacity" | "stop-color" | "stop-opacity" | "text-anchor" => {
                 let mut all = (*self.svg).clone();
                 all.retain(|(k, _)| *k != p);
@@ -1145,6 +1160,14 @@ impl Style {
                 self.float = K::None;
             }
             self.display = blockish(self.display);
+        }
+        // (an underline runs on under everything inside, except what stands apart)
+        if self.out_of_flow() || self.float != K::None || matches!(self.display, K::InlineBlock | K::InlineFlex | K::InlineGrid | K::InlineTable) {
+            self.ruled = Rc::default();
+        }
+        if self.lines != 0 {
+            let r = Ruling { lines: self.lines, color: self.line_color.unwrap_or(self.color), kind: self.line_kind, w: self.line_w, gap: self.line_gap.unwrap_or(0.0) };
+            Rc::make_mut(&mut self.ruled).push(r);
         }
         // one clipped direction clips the other too, unless it is asked for by name
         if self.over.0 == K::Visible && !matches!(self.over.1, K::Visible | K::Clip) {
@@ -1236,7 +1259,7 @@ fn edge_place(v: &str, len: Lens) -> Option<Len> {
 }
 
 /// `center`, `left 10px`, `right 4px top 50%`…
-fn place(v: &str, len: Lens) -> Option<(Len, Len)> {
+pub fn place(v: &str, len: Lens) -> Option<(Len, Len)> {
     let w = css::words(v);
     let mut at: [Option<Len>; 2] = [None, None];
     let mut k = 0;
