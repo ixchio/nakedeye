@@ -127,7 +127,9 @@ fn shadows(nodes: &mut Vec<Node>) {
 fn cascade(doc: &Doc, sheet: &Sheet, i: usize, up: &Rc<Vars>) -> (HashMap<&'static str, Rc<str>>, Rc<Vars>) {
     let (all, vars) = style::declared(doc, sheet, i, Pseudo::None, &style::rules(doc, sheet, i), up);
     let mut m: HashMap<&'static str, Rc<str>> = HashMap::new();
-    if doc.nodes[i].attr("hidden").is_some() {
+    let n = &doc.nodes[i];
+    // (a pop-up box is closed until a script or a button opens it)
+    if n.attr("hidden").is_some() || n.attr("popover").is_some() && n.attr("data-ne-open").is_none() {
         m.insert("display", "none".into());
     }
     for (k, v) in all {

@@ -745,6 +745,8 @@ impl Session {
     }
 
     fn outcome(&self, ran: usize, failed: usize, skipped: usize) -> Outcome {
+        // (a page that used up its time is read all the same, and to the end)
+        self.budget(3000);
         let doc = self.page();
         self.ctx.with(|ctx| {
             let g = ctx.globals();
@@ -774,7 +776,7 @@ impl Session {
         let begun = Instant::now();
         let rt = Runtime::new().ok()?;
         let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(4)));
-        rt.set_memory_limit(256 << 20);
+        rt.set_memory_limit(640 << 20);
         rt.set_gc_threshold(8 << 20);
         let gate = store.borrow().gate.clone();
         let web = Rc::new(Web {

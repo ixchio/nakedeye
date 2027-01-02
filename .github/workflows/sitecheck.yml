@@ -1,6 +1,6 @@
 name: site check
 
-# Temporary, on this branch only: writes down what the browser fetches for some public pages, to look at it later.
+# Temporary, on this branch only: which words of brotli's list do web fonts need?
 on:
   push:
     branches: [real-sites]
@@ -8,13 +8,9 @@ on:
 permissions: {}
 
 jobs:
-  sites:
-    strategy:
-      fail-fast: false
-      matrix:
-        share: [0, 1, 2, 3, 4, 5]
+  fonts:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - name: checkout
         run: |
@@ -22,11 +18,5 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: build
-        run: |
-          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools time) > /dev/null
-          rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
-          python3 scripts/rec_patch.py
-          sed -i 's/^limit=2000000/limit=2100000/' scripts/build-small.sh
-          scripts/build-small.sh x86_64-unknown-linux-musl out/nakedeye
-      - run: python3 scripts/rec_sites.py "$PWD/out/nakedeye" ${{ matrix.share }} 6
+      - run: cd scripts/wofft && cargo build 2>&1 | tail -1
+      - run: timeout 600 python3 scripts/fonts_run.py
