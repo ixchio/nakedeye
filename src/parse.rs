@@ -77,11 +77,7 @@ impl P {
     }
     fn add(&mut self, tag: String, attrs: Vec<(String, String)>, text: String) -> usize {
         let parent = self.cur();
-        let classes = attrs.iter().find(|(k, _)| k == "class").map(|(_, v)| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
-        let id = self.nodes.len();
-        self.nodes.push(Node { tag, attrs, text, parent: Some(parent), children: vec![], classes, elem_index: 0, elem_count: 0 });
-        self.nodes[parent].children.push(id);
-        id
+        add(&mut self.nodes, parent, tag, attrs, text)
     }
     fn text(&mut self, t: &str) {
         if t.is_empty() {
@@ -222,7 +218,8 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
                 val = decode_entities(&s[vs..i]);
             }
         }
-        if !out.iter().any(|(k, _)| *k == name) {
+        // (data-ne-* are our own marks: a page can't set them)
+        if !name.starts_with("data-ne-") && !out.iter().any(|(k, _)| *k == name) {
             out.push((name, val));
         }
     }
@@ -249,7 +246,7 @@ fn find_ci(hay: &str, needle: &str) -> Option<usize> {
 
 pub fn parse(html: &str) -> Doc {
     let mut p = P { nodes: vec![], stack: vec![0] };
-    p.nodes.push(Node { tag: "#doc".into(), attrs: vec![], text: String::new(), parent: None, children: vec![], classes: vec![], elem_index: 0, elem_count: 0 });
+    add(&mut p.nodes, 0, "#doc".into(), vec![], String::new());
     let s = html;
     let b = s.as_bytes();
     let mut i = 0;
@@ -369,14 +366,31 @@ pub fn parse(html: &str) -> Doc {
     }
     let t = decode_entities(&s[text_start..]);
     p.text(&t);
-    // sibling positions for :first-child / :last-child
-    for n in 0..p.nodes.len() {
-        let elems: Vec<usize> = p.nodes[n].children.iter().cloned().filter(|&k| !p.nodes[k].tag.is_empty() && !p.nodes[k].tag.starts_with('#')).collect();
-        let c = elems.len();
-        for (ix, e) in elems.into_iter().enumerate() {
-            p.nodes[e].elem_index = ix;
-            p.nodes[e].elem_count = c;
+    finish(p.nodes)
+}
+
+/// A document from its nodes, with the sibling positions for :first-child / :last-child filled in.
+pub fn finish(mut nodes: Vec<Node>) -> Doc {
+    for n in 0..nodes.len() {
+        let kids = std::mem::take(&mut nodes[n].children);
+        let elem = |k: &&usize| !nodes[**k].tag.is_empty() && !nodes[**k].tag.starts_with('#');
+        let elems: Vec<usize> = kids.iter().filter(elem).copied().collect();
+        for (ix, &e) in elems.iter().enumerate() {
+            nodes[e].elem_index = ix;
+            nodes[e].elem_count = elems.len();
         }
+        nodes[n].children = kids;
     }
-    Doc { nodes: p.nodes, smuggled: vec![], scripted: false }
+    Doc { nodes, smuggled: vec![], scripted: false }
+}
+
+/// A new node under `parent`.
+pub fn add(nodes: &mut Vec<Node>, parent: usize, tag: String, attrs: Vec<(String, String)>, text: String) -> usize {
+    let classes = attrs.iter().find(|(k, _)| k == "class").map(|(_, v)| v.split_whitespace().map(|s| s.to_string()).collect()).unwrap_or_default();
+    let id = nodes.len();
+    nodes.push(Node { tag, attrs, text, parent: (id > 0).then_some(parent), children: vec![], classes, elem_index: 0, elem_count: 0 });
+    if id > 0 {
+        nodes[parent].children.push(id);
+    }
+    id
 }

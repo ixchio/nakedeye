@@ -1,6 +1,6 @@
 mod browser;
 mod js;
-
+mod net;
 
 use browser::Browser;
 use serde_json::{json, Value};
@@ -223,7 +223,7 @@ fn main() {
         if flag("--hidden") {
             println!("\n{}", b.hidden());
         }
-        return;
+        std::process::exit(0); // taking a big page apart again costs time and helps nobody
     }
     println!("{NAME} {VERSION}{}. Type a web address, or help.", if b.tor.is_some() { " (Tor mode)" } else { "" });
     let stdin = io::stdin();
