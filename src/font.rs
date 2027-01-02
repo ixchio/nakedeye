@@ -276,7 +276,7 @@ impl Font {
             if data.len() < b && &tag > b"maxp" && &tag != b"sbix" {
                 continue;
             }
-            if data.len() < b || gaps.iter().any(|g| g.0 < b && g.1 > from) {
+            if data.len() < b || from < b && gaps.iter().any(|g| g.0 < b && g.1 > from) {
                 return None;
             }
             match &tag {
