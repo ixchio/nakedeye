@@ -19,7 +19,8 @@ case "$target" in
     export "CC_${tv}=${CC_MUSL:-gcc}"
     export "CFLAGS_${tv}=-Oz -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-asynchronous-unwind-tables -fno-stack-protector -ffunction-sections -fdata-sections"
     ;;
-  *windows-msvc) flags="$flags -C target-feature=+crt-static" ;;
+  # the C library is part of Windows (10 and later), so only what starts a program is put in: 200 KB less
+  *windows-msvc) flags="$flags -C target-feature=+crt-static -C link-arg=/NODEFAULTLIB:libucrt.lib -C link-arg=/DEFAULTLIB:ucrt.lib" ;;
 esac
 # the script engine and the encryption library, each with what nakedeye never uses taken out
 tuned=$("$(command -v python3 || command -v python)" scripts/tune.py "$target" target/tuned)
