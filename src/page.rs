@@ -38,6 +38,7 @@ pub fn parse(html: &str) -> Doc {
 /// Strips characters a person can't see but a model reads, and keeps what they spelled. (Page scripts
 /// run before this: they compare the page with what they expect, to the letter.)
 pub fn clean(d: &mut Doc) {
+    shadows(&mut d.nodes);
     for (i, n) in d.nodes.iter_mut().enumerate() {
         if !n.text.is_ascii() {
             let (t, m) = guard::strip_invisible(&n.text);
@@ -54,6 +55,63 @@ pub fn clean(d: &mut Doc) {
                     d.smuggled.push((m, i));
                 }
             }
+        }
+    }
+}
+
+/// What marks a <template> as the shadow root of the element around it.
+pub const SHADOW: &str = "shadowrootmode";
+
+/// Is this <template> the shadow root of its element? Not every element can have one, and only the first counts.
+pub fn shadow_root(nodes: &[Node], t: usize) -> bool {
+    let Some(h) = nodes[t].parent.map(|h| &nodes[h]) else { return false };
+    (h.tag.contains('-') || "article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span".split(' ').any(|t| t == h.tag))
+        && h.children.iter().find(|&&k| nodes[k].tag == "template" && nodes[k].attr(SHADOW).is_some()) == Some(&t)
+}
+
+/// Puts what is in a shadow root where people see it: in its element, with the element's own children in
+/// the slots made for them. A child without a slot shows nowhere.
+fn shadows(nodes: &mut Vec<Node>) {
+    for t in 0..nodes.len() {
+        if nodes[t].tag != "template" || !shadow_root(nodes, t) {
+            continue;
+        }
+        let h = nodes[t].parent.unwrap_or(0);
+        let inside = std::mem::take(&mut nodes[t].children);
+        for &k in &inside {
+            nodes[k].parent = Some(h);
+        }
+        let mut todo: Vec<usize> = inside.iter().rev().copied().collect();
+        let mut own = std::mem::replace(&mut nodes[h].children, inside);
+        own.retain(|&k| k != t);
+        for &k in &own {
+            nodes[k].elem_index = nodes[k].elem_index.saturating_sub(1);
+            nodes[k].elem_count = nodes[k].elem_count.saturating_sub(1);
+        }
+        while let Some(i) = todo.pop() {
+            if nodes[i].tag == "slot" {
+                let name = nodes[i].attr("name").unwrap_or("");
+                let (mine, rest): (Vec<usize>, Vec<usize>) = own.iter().partition(|&&k| nodes[k].tag != "#comment" && nodes[k].attr("slot").unwrap_or("") == name);
+                if !mine.is_empty() {
+                    own = rest;
+                    for &k in &mine {
+                        nodes[k].parent = Some(i);
+                    }
+                    nodes[i].children = mine;
+                    continue;
+                }
+            }
+            if nodes[i].tag != "template" {
+                todo.extend(nodes[i].children.iter().rev());
+            }
+        }
+        own.retain(|&k| !nodes[k].tag.is_empty() || !nodes[k].text.trim().is_empty());
+        if !own.is_empty() {
+            let rest = crate::parse::add(nodes, h, "div".into(), vec![("hidden".into(), String::new())], String::new());
+            for &k in &own {
+                nodes[k].parent = Some(rest);
+            }
+            nodes[rest].children = own;
         }
     }
 }
@@ -447,8 +505,7 @@ impl<'a> R<'a> {
             return;
         }
         let tag = n.tag.clone();
-        // (a <template shadowrootmode> is a declarative shadow root: people see what is in it)
-        if SKIP.contains(&tag.as_str()) && !(tag == "template" && n.attr("shadowrootmode").is_some()) {
+        if SKIP.contains(&tag.as_str()) {
             if tag == "iframe" && !self.plain {
                 if let Some(src) = n.attr("src") {
                     let src = src.to_string();

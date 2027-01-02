@@ -6,7 +6,7 @@ use crate::net::{Files as Downloads, Gate};
 use crate::nodes;
 use nakedeye::goods;
 use nakedeye::json::{Json, Quoted};
-use nakedeye::page::{Doc, Node};
+use nakedeye::page::{Doc, Node, SHADOW};
 use nakedeye::weburl::Url;
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -370,6 +370,7 @@ struct Names<'js> {
     tag: Atom<'js>,
     attrs: Atom<'js>,
     kids: Atom<'js>,
+    root: Atom<'js>,
     marks: Function<'js>,
     inside: Function<'js>,
 }
@@ -377,7 +378,7 @@ struct Names<'js> {
 impl<'js> Names<'js> {
     fn new(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
         let a = |s: &str| Atom::from_str(ctx.clone(), s);
-        Ok(Names { kind: a("nodeType")?, data: a("data")?, tag: a("localName")?, attrs: a("_a")?, kids: a("childNodes")?, marks: ctx.globals().get("__marks")?, inside: ctx.globals().get("__inside")? })
+        Ok(Names { kind: a("nodeType")?, data: a("data")?, tag: a("localName")?, attrs: a("_a")?, kids: a("childNodes")?, root: a("_sr")?, marks: ctx.globals().get("__marks")?, inside: ctx.globals().get("__inside")? })
     }
 }
 
@@ -404,7 +405,17 @@ fn read_node<'js>(n: &Names<'js>, o: Object<'js>, nodes: &mut Vec<Node>, parent:
     for k in 0..marks.len() / 2 {
         attrs.push((marks.get::<Txt>(2 * k)?.0, marks.get::<Txt>(2 * k + 1)?.0));
     }
+    // (only real shadow roots show, and those are added here)
+    if tag == "template" {
+        attrs.retain(|a| a.0 != SHADOW);
+    }
     let id = nakedeye::parse::add(nodes, parent, tag, attrs, String::new());
+    if let Some(root) = o.get::<_, Option<Object>>(n.root.clone())? {
+        let t = nakedeye::parse::add(nodes, id, "template".into(), vec![(SHADOW.into(), String::new())], String::new());
+        for c in root.get::<_, Array>(n.kids.clone())?.iter::<Object>() {
+            read_node(n, c?, nodes, t, depth + 1)?;
+        }
+    }
     // a template's children are kept apart, and rules added by script are not in a <style>'s text
     let special = matches!(nodes[id].tag.as_str(), "template" | "style" | "link" | "head");
     let (mut from, mut more) = (o.clone(), None);
@@ -1094,6 +1105,41 @@ mod tests {
         for want in ["query=a=1&b=2:2", "inner-connected", "shadow=true", "sheets=2", "kids=4", "idb=true", "data=é"] {
             assert!(o.html().contains(want), "{want}: {}", o.html());
         }
+    }
+
+    #[test]
+    fn shadow_roots_stay_apart_from_children() {
+        let (_, mut o) = run(r#"<x-card><template shadowrootmode="open"><p>Head: <slot name="title">none</slot></p><p>Body: <slot>none</slot></p></template><span slot="title">Title</span>text<em slot="nowhere">UNSEEN</em></x-card>
+        <div id=h></div><script>
+        var log = [];
+        customElements.define('x-b', class extends HTMLElement { connectedCallback() { log.push('b in ' + this.getRootNode().host.localName); this.textContent = 'inner'; } });
+        customElements.define('x-a', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<x-b></x-b><slot></slot>'; } connectedCallback() { log.push('a'); } });
+        var a = document.createElement('x-a'); a.textContent = 'slotted'; log.push(a.childNodes.length + ' child'); document.body.append(a);
+        var h = document.getElementById('h'), s = h.attachShadow({ mode: 'closed' }); s.innerHTML = '<i>closed</i>'; h.append('UNSEEN'); log.push(String(h.shadowRoot));
+        var c = document.querySelector('x-card'); log.push(c.children.length, c.shadowRoot instanceof ShadowRoot, c.shadowRoot.querySelectorAll('slot').length, document.querySelectorAll('slot').length);
+        var t = document.createElement('div'); t.innerHTML = '<div><template shadowrootmode="open">UNSEEN</template>plain</div>'; document.body.append(t); log.push(t.firstChild.firstChild.localName);
+        document.body.append(log.join(' | '));
+        </script>"#);
+        nakedeye::page::clean(&mut o.doc);
+        let t = nakedeye::page::render(&o.doc, &nakedeye::css::Sheet::default()).text;
+        for want in ["Head: Title", "Body: text", "innerslotted", "closed", "plain", "1 child | a | b in x-a | null | 2 | true | 2 | 0 | template"] {
+            assert!(t.contains(want), "{want}: {t}");
+        }
+        assert!(!t.contains("UNSEEN"), "{t}");
+    }
+
+    #[test]
+    fn dates_and_numbers_come_out_as_in_chrome() {
+        let (_, o) = run(r#"<script>
+        var d = new Date(Date.UTC(2027, 6, 4, 0, 5, 9)), z = { timeZone: 'America/New_York' }, f = (o, l) => new Intl.DateTimeFormat(l || 'en-US', Object.assign({}, z, o)).format(d);
+        class Day extends Date { twice() { return 2; } }
+        document.body.append([(3085).toLocaleString(), (1234567.891).toLocaleString('en-IN'), (12.5).toLocaleString('de-DE', { style: 'currency', currency: 'EUR' }), new Intl.NumberFormat('en', { notation: 'compact' }).format(15500),
+            d.toLocaleDateString('en-US', z), d.toLocaleString('en-US', z), d.toLocaleString('sv-SE', { timeZone: 'UTC' }), d.toLocaleDateString('en-GB', z), f({ dateStyle: 'long', timeStyle: 'short' }), f({ hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }),
+            f({ weekday: 'short', month: 'short', day: 'numeric' }), f({ hour: 'numeric', timeZone: 'Asia/Kolkata', timeZoneName: 'short' }), new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(-1, 'day'), new Intl.ListFormat('en').format(['a', 'b', 'c']),
+            ['b', 'a', 'B', 'A', 'é', 'z', '_', '2', '10'].sort((a, b) => a.localeCompare(b)).join(''), ['a10', 'a2'].sort(new Intl.Collator('en', { numeric: true }).compare), new Day(0).twice(), new Day(0) instanceof Date, d.constructor === Date].join(' ; '));
+        </script>"#);
+        let want = "3,085 ; 12,34,567.891 ; 12,50\u{a0}€ ; 16K ; 7/3/2027 ; 7/3/2027, 8:05:09 PM ; 2027-07-04 00:05:09 ; 03/07/2027 ; July 3, 2027 at 8:05 PM ; 8:05 PM EDT ; Sat, Jul 3 ; 5 AM GMT+5:30 ; yesterday ; a, b, and c ; _102aAbBéz ; a2,a10 ; 2 ; true ; true";
+        assert!(o.html().contains(want), "{}", o.html());
     }
 
     #[test]

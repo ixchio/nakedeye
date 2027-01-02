@@ -1,7 +1,7 @@
 //! The parts of the page model (dom.js) that pages need by the thousand, done outside the interpreter:
 //! making the nodes of a parsed page, finding elements, and how far up one goes. As loops in
 //! JavaScript they took a quarter of all the time on heavy pages.
-use nakedeye::page::Doc;
+use nakedeye::page::{Doc, shadow_root};
 use rquickjs::qjs::*;
 use rquickjs::{Array, Ctx};
 use std::collections::HashMap;
@@ -23,6 +23,7 @@ struct Maker<'a> {
     names: [JSAtom; NAMES.len()],
     kit: [JSValue; 9],
     id: i32,
+    piece: bool,
     doc: &'a Doc,
     classes: HashMap<&'a str, i32>,
 }
@@ -67,6 +68,10 @@ impl<'a> Maker<'a> {
         self.put(o, 9, self.text(s));
         o
     }
+    /// (markup that scripts add makes no shadow roots)
+    fn shadow(&self, i: usize) -> bool {
+        !self.piece && self.doc.nodes[i].tag == "template" && shadow_root(&self.doc.nodes, i)
+    }
     fn make(&mut self, i: usize, parent: JSValue, place: usize, depth: usize) -> JSValue {
         let doc = self.doc;
         let n = &doc.nodes[i];
@@ -74,9 +79,10 @@ impl<'a> Maker<'a> {
             return self.letters(if n.tag.is_empty() { 3 } else { 8 }, &n.text, parent, place);
         }
         let template = n.tag == "template";
-        let shadow = template && n.attr("shadowrootmode").is_some();
-        let e = self.node(1, if template && !shadow { 4 } else { 0 }, parent, place);
-        self.put(e, 2, self.name(if shadow { "ne-shadow" } else { &n.tag }));
+        let shadow = self.shadow(i);
+        let (kind, like) = if shadow { (11, 3) } else if template { (1, 4) } else { (1, 0) };
+        let e = self.node(kind, like, parent, place);
+        self.put(e, 2, self.name(&n.tag));
         let pairs: Vec<JSValue> = n.attrs.iter().map(|(k, v)| self.list(&[self.name(k), self.text(v)])).collect();
         self.put(e, 5, self.list(&pairs));
         let class = match n.attr("class") {
@@ -110,7 +116,13 @@ impl<'a> Maker<'a> {
                 kids.push(self.letters(3, &n.text, host, 0));
             }
             for &k in &n.children {
-                kids.push(self.make(k, host, kids.len(), depth + 1));
+                let v = self.make(k, host, kids.len(), depth + 1);
+                // (a shadow root is no child: its element got hold of it)
+                if self.shadow(k) {
+                    unsafe { JS_FreeValue(self.c, v) };
+                } else {
+                    kids.push(v);
+                }
             }
         }
         self.put(host, 0, self.list(&kids));
@@ -118,7 +130,7 @@ impl<'a> Maker<'a> {
             self.put(e, 0, self.list(&[]));
             self.put(e, 10, host);
         }
-        if shadow && unsafe { JS_IsObject(parent) } {
+        if shadow {
             self.call(8, &mut [parent, e]);
         }
         e
@@ -132,7 +144,7 @@ pub fn grow(ctx: &Ctx, doc: &Doc, piece: bool, kit: &Array, ids: i32, out: &Arra
     let c = ctx.as_raw().as_ptr();
     let kit: [V; 9] = std::array::from_fn(|i| V(c, unsafe { JS_GetPropertyUint32(c, kit.as_raw(), i as u32) }));
     let names = NAMES.map(|n| atom(c, n));
-    let mut m = Maker { c, names, kit: std::array::from_fn(|i| kit[i].1), id: ids, doc, classes: HashMap::new() };
+    let mut m = Maker { c, names, kit: std::array::from_fn(|i| kit[i].1), id: ids, piece, doc, classes: HashMap::new() };
     let mut n = 0;
     for &i in doc.nodes.first().map_or(&[][..], |root| &root.children) {
         if piece || !doc.nodes[i].tag.is_empty() || !doc.nodes[i].text.trim().is_empty() {
