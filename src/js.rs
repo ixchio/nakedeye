@@ -725,7 +725,9 @@ impl Session {
             g.set("__dec", Function::new(ctx.clone(), dec)?)?;
             g.set("__cut", Function::new(ctx.clone(), cut)?)?;
             g.set("__parse", Function::new(ctx.clone(), |ctx: Ctx<'_>, h: Txt, piece: i32, kit: Array<'_>, ids: i32, out: Array<'_>| {
-                nodes::grow(&ctx, &[nakedeye::parse::parse, nakedeye::parse::piece, nakedeye::parse::xml][piece.clamp(0, 2) as usize](&h.0), piece > 0, &kit, ids, &out)
+                // (0: a page, 1: a piece of one, 2: xml, 3: a piece of a drawing)
+                let read = [nakedeye::parse::parse, nakedeye::parse::piece, nakedeye::parse::xml][if piece == 3 { 1 } else { piece.clamp(0, 2) as usize }];
+                nodes::grow(&ctx, &read(&h.0), piece > 0, piece == 3, &kit, ids, &out)
             })?)?;
             g.set("__join", Function::new(ctx.clone(), |b: Txt, r: Txt| join(&b.0, &r.0))?)?;
             g.set("__urlparts", Function::new(ctx.clone(), |u: Txt| parts(&u.0))?)?;
@@ -752,7 +754,7 @@ impl Session {
             ctx.eval_with_options::<(), _>(goods::text(goods::DOM), opts(true))?;
             let top = Array::new(ctx.clone())?;
             // (the page model made a few nodes of its own before)
-            let ids = nodes::grow(&ctx, doc, false, &g.get("__kit")?, 1000, &top);
+            let ids = nodes::grow(&ctx, doc, false, false, &g.get("__kit")?, 1000, &top);
             g.get::<_, Function>("__load")?.call::<_, ()>((top, ids))?;
             Ok(())
         });
@@ -1122,6 +1124,23 @@ mod tests {
             assert!(t.contains(want), "{want}: {t}");
         }
         assert!(!t.contains("UNSEEN"), "{t}");
+    }
+
+    #[test]
+    fn every_kind_of_element_has_its_own() {
+        let (_, o) = run(r#"<table><tr><td>1<td colspan=3>2<tr><th>3</table><form><input name=i value=5 required><select><option>One<option selected> Two  b</select></form><svg><g><foreignObject><p></p></foreignObject></g></svg><script>
+        var q = (s) => document.querySelector(s), t = q('table'), i = q('input'), s = q('select'), x = (e) => Object.prototype.toString.call(e).slice(8, -1), log = [];
+        log.push([x(t), x(q('svg')), x(q('g')), x(q('svg p')), q('g').tagName, q('p').tagName, x(document.createElementNS('http://www.w3.org/2000/svg', 'path')), x(document.createElement('b'))]);
+        log.push(['value' in i, 'value' in t, 'href' in t, 'offsetWidth' in q('g'), 'ownerSVGElement' in t, t instanceof SVGElement, q('p') instanceof HTMLParagraphElement, q('p') instanceof HTMLDivElement]);
+        log.push([t.rows.length, t.tBodies.length, t.rows[0].cells[1].colSpan, t.rows[0].cells[0].colSpan, t.rows[1].rowIndex, i.required, i.type, i.maxLength, s.type, s.value, s.options[1].text, s.form.length]);
+        // a page's own functions in place of ours are for the page to call, not for us
+        var e = document.createElement('div'), put = e.appendChild.bind(e), n = 0;
+        e.insertBefore = () => n++; e.appendChild = (c) => { n++; return put(c); };
+        e.appendChild(document.createElement('hr')); e.append('x'); log.push([n, e.innerHTML]);
+        document.body.append(log.map((l) => l.join()).join(' ; '));
+        </script>"#);
+        let want = "HTMLTableElement,SVGSVGElement,SVGGElement,HTMLParagraphElement,g,P,SVGPathElement,HTMLElement ; true,false,false,false,false,false,true,false ; 2,1,3,1,1,true,text,-1,select-one,Two b,Two b,2 ; 1,<hr>x";
+        assert!(o.html().contains(want), "{}", o.html());
     }
 
     #[test]

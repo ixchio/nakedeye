@@ -9,7 +9,7 @@
   var NOW = __now0, CLOCK = 0;
   var ids = 0, frames = 0, timers = [], timerSeq = 0, dialogs = [], navTo = null, errors = [];
   // injected: scripts added by scripts, waiting for the host to fetch them. registry: custom elements.
-  var TEMPLATE; // the prototype of <template>s
+  var FACES = Object.create(null), DRAWN = Object.create(null); // what an html element and a part of a drawing can do, by tag
   var injected = [], byInjected = {}, registry = {}, defined = {}, upgrading = null, creating = null;
   var VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
   var UNSEEN = { script: 1, style: 1, link: 1, meta: 1, iframe: 1, img: 1, noscript: 1, template: 1 };
@@ -125,7 +125,7 @@
   function all(n, test) { return find(n, [[0, 0, 0, 0, test]], 0); }
   var edits = 0; // how often nodes joined a tree or an id changed
   var shown = 0; // how often something a person may see joined the page
-  var NONE = Object.freeze([]), KINDS = Object.create(null);
+  var NONE = Object.freeze([]), KINDS = {};
   // (a class that calls super() costs a call for each step: nodes are made by the thousand, so each kind
   // fills itself in)
   function under(C, P) { Object.setPrototypeOf(C, P); Object.setPrototypeOf(C.prototype, P.prototype); }
@@ -201,7 +201,7 @@
       if (this.nodeType === 3) return document.createTextNode(this.data);
       if (this.nodeType === 8) return document.createComment(this.data);
       if (this.nodeType === 11) n = document.createDocumentFragment();
-      else { n = new Element(this.localName); n._ns = this._ns; n._started = this._started; n._a = this._a.map(function (a) { return [a[0], a[1]]; }); n._k = this._k; n._n = this._n; if ("_v" in this) n._v = this._v; if (this._content) n._content = this._content.cloneNode(true); }
+      else { n = make(this.localName, !registry[this.localName] && Object.getPrototypeOf(this)); n._ns = this._ns; n._started = this._started; n._a = this._a.map(function (a) { return [a[0], a[1]]; }); n._k = this._k; n._n = this._n; if ("_v" in this) n._v = this._v; if (this._content) n._content = this._content.cloneNode(true); }
       if (deep) this.childNodes.forEach(function (c, i) { c = c.cloneNode(true); c.parentNode = n; c._i = i; n.childNodes.push(c); });
       return n;
     }
@@ -350,22 +350,40 @@
     });
   }
 
-  var BOOL = { checked: 1, disabled: 1, selected: 1, hidden: 1, required: 1, readOnly: "readonly", multiple: 1, autofocus: 1, open: 1, async: 1, defer: 1, noValidate: "novalidate" };
-  var STR = { id: "id", className: "class", title: "title", lang: "lang", dir: "dir", name: "name", alt: "alt", rel: "rel", target: "target", placeholder: "placeholder", htmlFor: "for", role: "role", method: "method", enctype: "enctype", min: "min", max: "max", step: "step", pattern: "pattern", accept: "accept", autocomplete: "autocomplete", charset: "charset", width: "width", height: "height", label: "label" };
-
+  // (an attribute is set and taken away here, by its lower-case name)
+  function give(e, k, v) {
+    var a = e._a, old = null, i = 0;
+    v = String(v);
+    while (i < a.length && a[i][0] !== k) i++;
+    if (i < a.length) { old = a[i][1]; a[i][1] = v; } else a.push([k, v]);
+    if (k === "id" || k === "class") mark(e, k, v);
+    if (watchers.length) tell("attributes", e, null, null, null, null, k, old);
+    if (e._up) attrChanged(e, k, old, v);
+    else if (k === "src" && e.localName === "script" && e.isConnected) runScript(e);
+  }
+  function drop(e, k) {
+    var old = raw(e, k);
+    if (old === null) return;
+    e._a = e._a.filter(function (a) { return a[0] !== k; }); mark(e, k, null);
+    if (watchers.length) tell("attributes", e, null, null, null, null, k, old);
+    if (e._up) attrChanged(e, k, old, null);
+  }
   var UPPER = Object.create(null), FIELDS = { __proto__: null, input: 1, select: 1, textarea: 1, button: 1, fieldset: 1, output: 1 };
+  function fill(e, tag) { e.nodeType = 1; e.parentNode = null; e._id = ++ids; e._i = 0; e.childNodes = []; e.localName = tag; e._a = []; e._k = e._n = undefined; }
+  function Blank(tag) { fill(this, tag); }
+  function make(tag, P) { Blank.prototype = P || FACES[tag] || HTMLElement.prototype; return new Blank(tag); }
+  // Everything elements can do. What only some of them can moves on to those, see KINDS.
   class Element extends Parent {
-    constructor(tag) {
+    constructor() {
       super(1);
       // a custom element's class calls super(): hand it the element being upgraded or created
       if (upgrading) { var u = upgrading; upgrading = null; return u; }
-      if (tag === undefined) { tag = creating; creating = null; for (var k in registry) if (!tag && registry[k].ctor === new.target) tag = k; }
-      this.localName = String(tag || "unknown").toLowerCase(); this._a = []; this._k = this._n = undefined;
-      if (this.localName === "template" && TEMPLATE) Object.setPrototypeOf(this, TEMPLATE);
+      var tag = creating; creating = null;
+      for (var k in registry) if (!tag && registry[k].ctor === new.target) tag = k;
+      fill(this, tag || "unknown");
     }
     get tagName() { var t = this.localName; return UPPER[t] || (UPPER[t] = t.toUpperCase()); }
     get nodeName() { return this.tagName; }
-    get [Symbol.toStringTag]() { return KINDS[this.localName] || "HTMLElement"; }
     get attributes() {
       var e = this, a = list(this._a.map(function (a) { return attribute(a[0], a[1], e); }));
       a.forEach(function (x) { x._in = a; if (!(x.name in a)) a[x.name] = x; });
@@ -373,17 +391,8 @@
       return a;
     }
     getAttribute(k) { var v = raw(this, k), l; return v !== null || (l = String(k).toLowerCase()) === k ? v : raw(this, l); }
-    setAttribute(k, v) {
-      k = String(k).toLowerCase(); v = String(v);
-      var old = null, hit = false;
-      for (var i = 0; i < this._a.length && !hit; i++) if (this._a[i][0] === k) { old = this._a[i][1]; this._a[i][1] = v; hit = true; }
-      if (!hit) this._a.push([k, v]);
-      if (k === "id" || k === "class") mark(this, k, v);
-      if (watchers.length) tell("attributes", this, null, null, null, null, k, old);
-      if (this._up) attrChanged(this, k, old, v);
-      else if (k === "src" && this.localName === "script" && this.isConnected) runScript(this);
-    }
-    removeAttribute(k) { k = String(k).toLowerCase(); var old = this.getAttribute(k); if (old === null) return; this._a = this._a.filter(function (a) { return a[0] !== k; }); mark(this, k, null); if (watchers.length) tell("attributes", this, null, null, null, null, k, old); if (this._up) attrChanged(this, k, old, null); }
+    setAttribute(k, v) { give(this, String(k).toLowerCase(), v); }
+    removeAttribute(k) { drop(this, String(k).toLowerCase()); }
     getAttributeNames() { return this._a.map(function (a) { return a[0]; }); }
     get relList() { var e = this; return { supports: function () { return true; }, contains: function (t) { return (e.getAttribute("rel") || "").split(/\s+/).indexOf(t) >= 0; }, add: function () {}, remove: function () {} }; }
     get contentDocument() { return this.localName === "iframe" ? this._doc || (this._doc = newDocument()) : null; }
@@ -413,13 +422,13 @@
       }));
     }
     get innerHTML() { return (this.localName === "template" ? this.content : this).childNodes.map(ser).join(""); }
-    set innerHTML(h) { var into = this.localName === "template" ? this.content : this; clear(into); puts(into, build(h, 1), null); }
+    set innerHTML(h) { var into = this.localName === "template" ? this.content : this; clear(into); puts(into, build(h, within(this)), null); }
     get outerHTML() { return ser(this); }
-    set outerHTML(h) { var p = this.parentNode; if (!p) return; puts(p, build(h, 1), this); take(p, this); }
+    set outerHTML(h) { var p = this.parentNode; if (!p) return; puts(p, build(h, within(p)), this); take(p, this); }
     get innerText() { return this.textContent; }
     set innerText(v) { this.textContent = v; }
     get outerText() { return this.textContent; }
-    insertAdjacentHTML(pos, h) { var ns = build(h, 1), self = this; ns.forEach(function (n) { ins(self, pos, n); }); if (pos.toLowerCase() === "afterbegin") { /* order kept by ins */ } }
+    insertAdjacentHTML(pos, h) { var ns = build(h, within(this)), self = this; ns.forEach(function (n) { ins(self, pos, n); }); if (pos.toLowerCase() === "afterbegin") { /* order kept by ins */ } }
     insertAdjacentElement(pos, n) { ins(this, pos, n); return n; }
     insertAdjacentText(pos, t) { ins(this, pos, document.createTextNode(t)); }
     matches(s) { scope = this; return compile(s)(this); }
@@ -429,7 +438,7 @@
     getClientRects() { return [this.getBoundingClientRect()]; }
     get offsetWidth() { return 100; } get offsetHeight() { return 20; } get offsetTop() { return 0; } get offsetLeft() { return 0; }
     get clientWidth() { return 100; } get clientHeight() { return 20; } get scrollWidth() { return 100; } get scrollHeight() { return 20; }
-    get offsetParent() { return this.parentNode; }
+    get offsetParent() { var b = document.body; return this === b || this === document.documentElement || !this.isConnected ? null : b; }
     focus() { document.activeElement = this; } blur() {} scrollIntoView() {} scrollTo() {} scroll() {} select() {}
     animate() { return { finished: Promise.resolve(), cancel: function () {}, play: function () {}, pause: function () {}, onfinish: null }; }
     attachShadow(o) { var f = this._sr; if (f) clear(f); else { f = new ShadowRoot(); f.mode = o && o.mode || "open"; attach(this, f); } return f; }
@@ -440,12 +449,15 @@
     set src(v) { this.setAttribute("src", v); }
     get action() { return __join(location.href, this.getAttribute("action") || ""); }
     set action(v) { this.setAttribute("action", v); }
-    get type() { var t = this.getAttribute("type"); if (t) return t.toLowerCase(); return this.localName === "button" ? "submit" : this.localName === "input" ? "text" : this.localName === "select" ? (this.multiple ? "select-multiple" : "select-one") : ""; }
+get type() {
+      var t = (raw(this, "type") || "").toLowerCase(), n = this.localName;
+      return n === "button" ? /^(reset|button)$/.test(t) ? t : "submit" : n === "input" ? t || "text" : n === "select" ? this.multiple ? "select-multiple" : "select-one" : n;
+    }
     set type(v) { this.setAttribute("type", v); }
     get value() {
       var t = this.localName;
       if (t === "select") { var o = this.options.filter(function (o) { return o.selected; })[0] || this.options[0]; return o ? o.value : ""; }
-      if (t === "option") { var v = this.getAttribute("value"); return v === null ? this.textContent.trim() : v; }
+      if (t === "option") { var v = raw(this, "value"); return v === null ? this.text : v; }
       if ("_v" in this) return this._v;
       if (t === "textarea") return this.textContent;
       var a = this.getAttribute("value"); return a === null ? (this.type === "checkbox" || this.type === "radio" ? "on" : "") : a;
@@ -455,7 +467,7 @@
       if (this.localName === "select") { this.options.forEach(function (o) { o.selected = o.value === v; }); return; }
       this._v = v;
     }
-    get defaultValue() { return this.getAttribute("value") || ""; } set defaultValue(v) { this.setAttribute("value", v); }
+    get defaultValue() { return this.textContent; } set defaultValue(v) { this.textContent = v; }
     get options() { return find(this, [["option"]], 0); }
     get selectedIndex() { var o = this.options; for (var i = 0; i < o.length; i++) if (o[i].selected) return i; return o.length ? 0 : -1; }
     set selectedIndex(i) { this.options.forEach(function (o, j) { o.selected = i === j; }); }
@@ -464,7 +476,7 @@
     get elements() { var e = find(this, [[FIELDS]], 0); e.namedItem = function (n) { return e.filter(function (x) { return x.name === n || x.id === n; })[0] || null; }; e.forEach(function (x) { if (x.name && !(x.name in e)) e[x.name] = x; }); return e; }
     get labels() { var id = this.id; return id ? find(document, [["label", 0, 0, "for", function (e) { return raw(e, "for") === id; }]], 0) : []; }
     get content() { if (this.localName !== "template") return this.getAttribute("content") || ""; return this._content || (this._content = document.createDocumentFragment()); } set content(v) { this.setAttribute("content", v); }
-    get tabIndex() { return +(this.getAttribute("tabindex") || -1); }
+    get tabIndex() { var v = parseInt(raw(this, "tabindex")), n = this.localName; return v === v ? v : /^(button|iframe|input|object|select|textarea|audio|video|a|area)$/.test(n) && (n.charAt(0) !== "a" || n === "audio" || this.hasAttribute("href")) ? 0 : -1; }
     set tabIndex(v) { this.setAttribute("tabindex", v); }
     get validity() { return { valid: true }; }
     checkValidity() { return true; } reportValidity() { return true; } setCustomValidity() {}
@@ -488,23 +500,9 @@
       if ((this.localName === "button" && t === "submit") || (this.localName === "input" && (t === "submit" || t === "image"))) { var fm = this.form; if (fm) submitForm(fm, this, true); }
     }
   }
-  Object.keys(BOOL).forEach(function (k) {
-    var a = BOOL[k] === 1 ? k.toLowerCase() : BOOL[k];
-    Object.defineProperty(Element.prototype, k, {
-      get: function () { if (k === "checked" && "_c" in this) return this._c; if (k === "selected" && "_s" in this) return this._s; return this.hasAttribute(a); },
-      set: function (v) { if (k === "checked") { this._c = !!v; return; } if (k === "selected") { this._s = !!v; return; } if (v) this.setAttribute(a, ""); else this.removeAttribute(a); },
-    });
-  });
-  Object.keys(STR).forEach(function (k) {
-    Object.defineProperty(Element.prototype, k, {
-      get: function () { var v = this.getAttribute(STR[k]); return v === null ? "" : v; },
-      set: function (v) { this.setAttribute(STR[k], v); },
-    });
-  });
-
   "protocol host hostname port pathname search hash origin".split(" ").forEach(function (k) {
     Object.defineProperty(Element.prototype, k, { configurable: true,
-      get: function () { if (this.localName !== "a" && this.localName !== "area") return undefined; var h = this.getAttribute("href"); if (h == null) return ""; var p = urlOf(__join(loc.href, h)); return p ? p[k] : ""; },
+      get: function () { var h = raw(this, "href"); if (h === null) return k === "protocol" ? ":" : ""; var p = urlOf(__join(loc.href, h)); return p ? p[k] : ""; },
       set: function (v) { Object.defineProperty(this, k, { value: v, writable: true, configurable: true, enumerable: true }); },
     });
   });
@@ -523,7 +521,6 @@
     hasPointerCapture: function () { return false; }, checkVisibility: function () { return true; },
     get namespaceURI() { for (var n = this; n && n.nodeType === 1; n = n.parentNode) { if (n._ns) return n._ns; if (n !== this && n.localName === "foreignobject") break; if (n.localName === "svg") return SVG; if (n.localName === "math") return MATHML; } return XHTML; },
     get prefix() { return null; },
-    get slot() { return this.getAttribute("slot") || ""; }, set slot(v) { this.setAttribute("slot", v); },
     get contentEditable() { return this.getAttribute("contenteditable") || "inherit"; }, set contentEditable(v) { this.setAttribute("contenteditable", v); },
     get isContentEditable() { var v = this.getAttribute("contenteditable"); return v !== null ? v !== "false" : !!(this.parentElement && this.parentElement.isContentEditable); },
     getAttributeNode: function (k) { return this.attributes.getNamedItem(k); },
@@ -534,51 +531,123 @@
     assignedNodes: function () { return []; }, assignedElements: function () { return []; },
     attachInternals: function () { var t = function () { return true; }; return { shadowRoot: this.shadowRoot || null, states: new Set(), form: null, labels: [], willValidate: true, validity: { valid: true }, validationMessage: "", setFormValue: noop, setValidity: noop, checkValidity: t, reportValidity: t }; },
     // images, video, canvas
-    get complete() { return is(this, " img input ") || undefined; },
-    get naturalWidth() { return is(this, " img ") ? +this.getAttribute("width") || 0 : undefined; },
-    get naturalHeight() { return is(this, " img ") ? +this.getAttribute("height") || 0 : undefined; },
-    get currentSrc() { return is(this, " img video audio ") ? this.src : undefined; },
+    get complete() { return true; },
+    get naturalWidth() { return this.width; }, get naturalHeight() { return this.height; },
+    get currentSrc() { return this.src; },
     decode: function () { return Promise.resolve(); },
-    get paused() { return is(this, " video audio ") || undefined; },
-    get currentTime() { return is(this, " video audio ") ? 0 : undefined; }, set currentTime(v) {},
-    get readyState() { return is(this, " video audio ") ? 0 : undefined; },
-    get textTracks() { return is(this, " video audio ") ? quiet({ length: 0 }) : undefined; },
+    get paused() { return true; },
+    get currentTime() { return 0; }, set currentTime(v) {},
+    get readyState() { return 0; },
+    get textTracks() { return quiet({ length: 0 }); },
     toDataURL: function () { return "data:,"; }, toBlob: function (f) { later(function () { f(null); }); },
     // forms, text boxes, tables
-    get length() { return this.localName === "form" ? this.elements.length : this.localName === "select" ? this.options.length : undefined; },
-    set length(v) { if (this.localName === "select") this.options.slice(v).forEach(function (o) { o.remove(); }); else own(this, "length", v); },
+    get checked() { return "_c" in this ? this._c : raw(this, "checked") !== null; }, set checked(v) { this._c = !!v; },
+    get selected() { return "_s" in this ? this._s : raw(this, "selected") !== null; }, set selected(v) { this._s = !!v; },
+    get text() { var t = this.textContent; return this.localName === "option" ? t.trim().replace(/\s+/g, " ") : t; }, set text(v) { this.textContent = v; },
+    get label() { return raw(this, "label") || this.text; }, set label(v) { give(this, "label", v); },
+    get index() { var l = this.parentNode && this.parentNode.options; return l ? l.indexOf(this) : 0; },
+    get control() { var id = raw(this, "for"); return id !== null ? document.getElementById(id) : find(this, [[FIELDS]], 1); },
+    get list() { var id = raw(this, "list"); return id === null ? null : document.getElementById(id); },
+    get files() { return this.type === "file" ? list([]) : null; },
+    get valueAsNumber() { return this.value === "" ? NaN : +this.value; }, set valueAsNumber(v) { this.value = v; },
+    get textLength() { return this.value.length; },
+    get willValidate() { return true; },
+    namedItem: function (n) { return this.options.filter(function (o) { return raw(o, "name") === n || o.id === n; })[0] || null; },
+    item: function (i) { return this.options[i] || null; },
+    get length() { return (this.localName === "form" ? this.elements : this.options).length; },
+    set length(v) { this.options.slice(v).forEach(function (o) { o.remove(); }); },
     add: function (o, before) { put(this, o, (typeof before === "number" ? this.options[before] : before) || null); },
-    get selectionStart() { return is(this, " input textarea ") ? this.value.length : undefined; }, set selectionStart(v) {},
-    get selectionEnd() { return is(this, " input textarea ") ? this.value.length : undefined; }, set selectionEnd(v) {},
+    get selectionStart() { return this.value.length; }, set selectionStart(v) {},
+    get selectionEnd() { return this.value.length; }, set selectionEnd(v) {},
     setSelectionRange: noop, setRangeText: function (v) { this.value = v; },
-    get rows() { return is(this, " table thead tbody tfoot ") ? this.querySelectorAll("tr") : undefined; },
-    get cells() { return is(this, " tr ") ? kids(this, " td th ") : undefined; },
-    get tBodies() { return is(this, " table ") ? kids(this, " tbody ") : undefined; },
+    get rows() { return find(this, [["tr"]], 0); },
+    get cells() { return kids(this, " td th "); },
+    get tBodies() { return kids(this, " tbody "); },
+    get tHead() { return kids(this, " thead ")[0] || null; }, get tFoot() { return kids(this, " tfoot ")[0] || null; }, get caption() { return kids(this, " caption ")[0] || null; },
+    get cellIndex() { var p = this.parentNode; return p ? kids(p, " td th ").indexOf(this) : -1; },
+    get rowIndex() { var t = this.closest("table"); return t ? t.rows.indexOf(this) : -1; },
+    deleteRow: function (i) { var l = this.rows; l[i < 0 ? l.length + i : i].remove(); },
+    deleteCell: function (i) { var l = this.cells; l[i < 0 ? l.length + i : i].remove(); },
     insertRow: function (i) { var rows = this.rows || [], r = document.createElement("tr"); if (i >= 0 && i < rows.length) rows[i].before(r); else if (this.localName === "table") (this.tBodies[this.tBodies.length - 1] || this.appendChild(document.createElement("tbody"))).appendChild(r); else this.appendChild(r); return r; },
     insertCell: function (i) { var cells = this.cells || [], c = document.createElement("td"); if (i >= 0 && i < cells.length) cells[i].before(c); else this.appendChild(c); return c; },
     // drawings (chart libraries measure their labels)
     getBBox: function () { return { x: 0, y: 0, width: 100, height: 20 }; },
     getComputedTextLength: function () { return 100; }, getTotalLength: function () { return 100; },
     getPointAtLength: function () { return { x: 0, y: 0 }; },
+    get transform() { var l = { numberOfItems: 0, length: 0, consolidate: function () { return null; } }; return { baseVal: l, animVal: l }; },
+    get viewBox() { var v = (raw(this, "viewbox") || "").split(/[\s,]+/).map(Number), b = { x: v[0] || 0, y: v[1] || 0, width: v[2] || 0, height: v[3] || 0 }; return { baseVal: b, animVal: b }; },
     getCTM: function () { return new DOMMatrix(); }, getScreenCTM: function () { return new DOMMatrix(); },
     createSVGPoint: function () { return new DOMPoint(); },
     get ownerSVGElement() { var n = this.parentElement; while (n && n.localName !== "svg") n = n.parentElement; return n; },
     // a <style>'s rules, for scripts that add them one by one
-    get sheet() { return (this.localName === "style" || this.localName === "link" && /stylesheet/i.test(this.getAttribute("rel"))) ? this.isConnected ? this._css || (this._css = new CSSStyleSheet(this)) : null : undefined; },
+    get sheet() { return (this.localName === "style" || /stylesheet/i.test(this.getAttribute("rel"))) && this.isConnected ? this._css || (this._css = new CSSStyleSheet(this)) : null; },
   }));
   function DOMMatrix() { this.a = this.d = this.m11 = this.m22 = this.m33 = this.m44 = 1; this.b = this.c = this.e = this.f = this.m41 = this.m42 = 0; this.is2D = this.isIdentity = true; }
   function DOMPoint(x, y, z, w) { this.x = x || 0; this.y = y || 0; this.z = z || 0; this.w = w === undefined ? 1 : w; this.matrixTransform = function () { return this; }; }
 
-  // Real elements have many of these names only on some tags, or not at all as something to assign:
-  // a page's own element classes may keep their own data under them.
-  [Node.prototype, Parent.prototype, Element.prototype].forEach(function (p) {
-    Object.getOwnPropertyNames(p).forEach(function (k) {
-      var d = Object.getOwnPropertyDescriptor(p, k);
-      if (!d.get || d.set) return;
-      d.set = function (v) { if (this.localName && this.localName.indexOf("-") > 0) own(this, k, v); };
-      Object.defineProperty(p, k, d);
+  // Pages ask an element what it has to find out what it is, so each kind has its own and nothing else.
+  // A word is something from Element above, which moves here, or an attribute: "name" is a text, "!name"
+  // yes or no, "#name~20" a number and what it is when not given, "?name" null when not given, "%name" and
+  // "$name" the lengths and links of drawings; "name=attr" if it has another name there.
+  var MOVED = {};
+  function reflect(w) {
+    var m = /^([!#?%$]?)([^=~]+)(=?)([^~]*)~?(.*)/.exec(w), h = m[1], a = m[4] || m[2].toLowerCase(), not = h === "?" ? null : m[5];
+    return [m[2], !h && !m[3] && Object.getOwnPropertyDescriptor(Element.prototype, m[2]) || { configurable: true, enumerable: true,
+      get: h === "!" ? function () { return raw(this, a) !== null; } : h === "#" ? function () { var v = parseInt(raw(this, a)); return v === v ? v : +not || 0; }
+        : h === "%" ? function () { var v = { value: parseFloat(raw(this, a)) || 0 }; return { baseVal: v, animVal: v }; } : h === "$" ? function () { var v = raw(this, a) || raw(this, "xlink:" + a) || ""; return { baseVal: v, animVal: v }; }
+        : function () { var v = raw(this, a); return v === null ? not : v; },
+      set: h === "!" ? function (v) { if (v) give(this, a, ""); else drop(this, a); } : function (v) { if (v === null && h === "?") drop(this, a); else give(this, a, v); } }];
+  }
+  function face(P, words) { words.split(" ").forEach(function (w) { if (w) { var m = MOVED[w] || (MOVED[w] = reflect(w)); Object.defineProperty(P, m[0], m[1]); } }); }
+  face(Element.prototype, "id className=class ?role slot " + "Atomic AutoComplete Busy Checked Current Description Disabled Expanded HasPopup Hidden Invalid Label Level Live Modal MultiSelectable Orientation Placeholder PosInSet Pressed ReadOnly Required RoleDescription RowCount RowIndex Selected SetSize Sort ValueMax ValueMin ValueNow ValueText".replace(/\w+/g, function (n) { return "?aria" + n + "=aria-" + n.toLowerCase(); }));
+  MOVED = {};
+  class HTMLElement extends Element {}
+  class SVGElement extends Element {}
+  face(HTMLElement.prototype, "title lang dir !hidden accessKey draggable spellcheck translate autocapitalize inputMode enterKeyHint nonce !autofocus !inert ?popover tabIndex contentEditable isContentEditable offsetWidth offsetHeight offsetTop offsetLeft offsetParent innerText outerText click focus blur style dataset attachInternals showPopover hidePopover togglePopover");
+  face(SVGElement.prototype, "style dataset tabIndex focus blur ownerSVGElement viewportElement nonce !autofocus");
+  Object.defineProperty(SVGElement.prototype, "tagName", { get: function () { return this.localName; }, configurable: true });
+  var HANDLERS = "abort blur change click close contextmenu copy cut dblclick drag dragend dragover dragstart drop error focus input invalid keydown keypress keyup load mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pointerdown pointermove pointerup reset resize scroll select submit toggle transitionend wheel".split(" ");
+  function handlers(P) { HANDLERS.forEach(function (k) { P["on" + k] = null; }); }
+  handlers(HTMLElement.prototype); handlers(SVGElement.prototype);
+  // "Name:tags>Kind it builds on  what it has"
+  function kinds(before, base, by, all) {
+    all.forEach(function (l) {
+      var m = /^(\w+):?([^> ]*)>?(\w*) ?(.*)/.exec(l), n = before + m[1] + "Element", B = m[3] ? KINDS[before + m[3] + "Element"] : base, P;
+      function C() { return Reflect.construct(Element, [], new.target || C); }
+      Object.setPrototypeOf(C, B); P = C.prototype = Object.create(B.prototype); hide(P, "constructor", C); hide(P, Symbol.toStringTag, n); hide(C, "name", n);
+      face(P, m[4]);
+      (m[2] || m[1].toLowerCase()).split(",").forEach(function (t) { by[t] = P; });
+      KINDS[n] = C;
     });
-  });
+  }
+  var PARTS = "protocol host hostname port pathname search hash origin", FIELD = "!disabled form name labels validity willValidate validationMessage checkValidity reportValidity setCustomValidity ",
+    TYPED = FIELD + "placeholder !readOnly !required autocomplete #maxLength~-1 #minLength~-1 type value select selectionStart selectionEnd selectionDirection setSelectionRange setRangeText ";
+  kinds("HTML", HTMLElement, FACES, [
+    "Anchor:a href target download ping rel relList hreflang type= text referrerPolicy name " + PARTS, "Area href target download rel relList alt coords shape " + PARTS, "Base href target",
+    "Media src currentSrc ?crossOrigin preload !autoplay !loop !controls paused currentTime readyState textTracks play pause load canPlayType", "Audio>Media", "Video>Media #width #height poster !playsInline",
+    "Body", "BR", "Button " + FIELD + "formAction formMethod formTarget type value=", "Canvas #width~300 #height~150 getContext toDataURL toBlob", "Data value=", "DataList options", "Details !open name",
+    "Dialog !open show showModal close", "Div align", "DList:dl", "Embed src type= width height", "FieldSet " + FIELD + "elements type",
+    "Form acceptCharset=accept-charset action autocomplete~on enctype~application/x-www-form-urlencoded method~get name !noValidate target rel elements length submit requestSubmit reset checkValidity reportValidity",
+    "Frame", "FrameSet", "Head", "Heading:h1,h2,h3,h4,h5,h6", "HR", "Html", "IFrame src srcdoc name sandbox allow !allowFullscreen width height referrerPolicy loading~auto contentDocument contentWindow",
+    "Image:img alt src srcset sizes ?crossOrigin useMap #width #height naturalWidth naturalHeight complete currentSrc referrerPolicy decoding~auto loading~auto fetchPriority~auto decode name",
+    "Input " + TYPED + "accept alt checked !defaultChecked=checked defaultValue=value files #height #width list max min !multiple pattern #size~20 src step valueAsNumber formAction formMethod formTarget",
+    "Label form htmlFor=for control", "Legend form", "LI #value", "Link href ?crossOrigin rel relList media integrity hreflang type= sizes imageSrcset imageSizes referrerPolicy !disabled fetchPriority~auto as sheet", "Map name", "Menu",
+    "Meta name httpEquiv=http-equiv content= media", "Meter #value #min #max~1 #low #high #optimum labels", "Mod:ins,del cite dateTime", "Object data type= name form width height contentDocument contentWindow", "OList:ol !reversed #start~1 type=",
+    "OptGroup !disabled label=", "Option !disabled form label !defaultSelected=selected selected value text index", "Output htmlFor=for form name defaultValue value labels", "Paragraph:p align", "Param name value=", "Picture", "Pre",
+    "Progress #value #max~1 labels", "Quote:q,blockquote cite", "Script src type= !noModule !async !defer ?crossOrigin text integrity referrerPolicy fetchPriority~auto charset",
+    "Select " + FIELD + "autocomplete !multiple !required #size type options length add item namedItem selectedOptions selectedIndex value", "Slot name assignedNodes assignedElements",
+    "Source src type= srcset sizes media #width #height", "Span", "Style media type= sheet", "Table caption tHead tFoot tBodies rows insertRow deleteRow", "TableCaption:caption", "TableCell:td,th #colSpan~1 #rowSpan~1 headers cellIndex scope abbr",
+    "TableCol:col,colgroup #span~1", "TableRow:tr rowIndex cells insertCell deleteCell", "TableSection:tbody,thead,tfoot rows insertRow deleteRow", "Template content", "TextArea " + TYPED + "#cols~20 #rows~2 wrap textLength defaultValue",
+    "Time dateTime", "Title text", "Track kind src srclang label= !default", "UList:ul type=", "Unknown:?"]);
+  kinds("SVG", SVGElement, DRAWN, ["Graphics getBBox getCTM getScreenCTM transform", "Geometry>Graphics getTotalLength getPointAtLength", "TextContent>Graphics getComputedTextLength", "SVG>Graphics createSVGPoint viewBox %x %y %width %height",
+    "A>Graphics $href", "Circle>Geometry %cx %cy %r", "Defs>Graphics", "Ellipse>Geometry", "ForeignObject>Graphics", "G>Graphics", "Image>Graphics $href %x %y %width %height", "Line>Geometry", "LinearGradient", "Marker", "Mask", "Path>Geometry", "Pattern", "Polygon>Geometry", "Polyline>Geometry",
+    "RadialGradient", "Rect>Geometry %x %y %width %height", "Stop", "Style media type= sheet", "Symbol>Graphics", "Text>TextContent", "Title", "TSpan>TextContent", "Use>Graphics $href %x %y %width %height"]);
+  // (what moved is gone from the elements that do not have it)
+  Object.keys(MOVED).forEach(function (w) { delete Element.prototype[w]; });
+  MOVED = null;
+  Object.assign(KINDS.HTMLMediaElement.prototype, { muted: false, volume: 1, playbackRate: 1, duration: NaN, ended: false, error: null, srcObject: null });
+  hide(FACES.a, "toString", function () { return this.href; }); hide(FACES.area, "toString", FACES.a.toString);
+  FACES.select.remove = function (i) { if (arguments.length) { i = this.options[i]; if (i) i.remove(); } else Node.prototype.remove.call(this); };
 
   // ---------------- style sheets scripts write to (CSS-in-JS) ----------------
   // What they write is put back into the page when it is read, so hidden stays hidden.
@@ -827,6 +896,7 @@
   // ---------------- build / serialize ----------------
   // (the host makes the nodes, from what is in KIT: see nodes.rs)
   var KIT;
+  function within(e) { return e instanceof SVGElement && e.localName !== "foreignobject" ? 3 : 1; }
   function build(html, piece) { var out = []; ids = __parse(String(html), piece, KIT, ids, out); return out; }
   function live(ns) { ns.forEach(function (n) { if (n.nodeType === 1) { if (n.localName === "script") n._started = false; live(n.childNodes); } }); return ns; }
   function ser(n) {
@@ -868,9 +938,9 @@
       t = String(t).toLowerCase();
       var d = registry[t];
       if (d) { creating = t; try { var c = new d.ctor(); c._up = true; return c; } catch (x) { errors.push(errText(x)); } finally { creating = null; } }
-      return new Element(t);
+      return make(t);
     }
-    createElementNS(ns, t) { var e = this.createElement(t); if (ns) e._ns = ns; return e; }
+    createElementNS(ns, t) { var k = String(t).toLowerCase(), e = ns === SVG ? make(k, DRAWN[k] || SVGElement.prototype) : this.createElement(t); if (ns) e._ns = ns; return e; }
     createTextNode(d) { return new Text(d); }
     createComment(d) { return new Comment(d); }
     createDocumentFragment() { return new DocumentFragment(); }
@@ -935,9 +1005,9 @@
 
   // a separate empty document: libraries (jQuery first of all) write test markup into it
   function newDocument(title) {
-    var d = new Document(), h = new Element("html"), hd = new Element("head"), b = new Element("body");
+    var d = new Document(), h = make("html"), hd = make("head"), b = make("body");
     h.appendChild(hd); h.appendChild(b); h.parentNode = d; d.childNodes = [h]; d._e = null; d.readyState = "complete";
-    if (typeof title === "string") { var t = new Element("title"); t.textContent = title; hd.appendChild(t); }
+    if (typeof title === "string") { var t = make("title"); t.textContent = title; hd.appendChild(t); }
     own(d, "location", { href: "about:blank", origin: "null", assign: noop, replace: noop, reload: noop, toString: function () { return "about:blank"; } });
     return d;
   }
@@ -1686,7 +1756,7 @@
     innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: "", closed: false, isSecureContext: true, origin: "",
     history: { length: 1, state: null, pushState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, replaceState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, back: function () {}, forward: function () {}, go: function () {}, scrollRestoration: "auto" },
     localStorage: new Storage(), sessionStorage: new Storage(), Storage: Storage,
-    Node: Node, Element: Element, HTMLElement: Element, ShadowRoot: ShadowRoot, NodeList: NodeList, HTMLCollection: NodeList, DOMParser: function () { this.parseFromString = function (h, t) { var d = newDocument(); d.childNodes = build(h, /xml/.test(t) ? 2 : 0); d.childNodes.forEach(function (n) { n.parentNode = d; }); return d; }; }, SVGElement: Element, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: Target,
+    Node: Node, Element: Element, HTMLElement: HTMLElement, ShadowRoot: ShadowRoot, NodeList: NodeList, HTMLCollection: NodeList, DOMParser: function () { this.parseFromString = function (h, t) { var d = newDocument(); d.childNodes = build(h, /xml/.test(t) ? 2 : 0); d.childNodes.forEach(function (n) { n.parentNode = d; }); return d; }; }, SVGElement: SVGElement, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: Target,
     Event: Event, CustomEvent: CustomEvent, UIEvent: Event, MouseEvent: Event, KeyboardEvent: Event, FocusEvent: Event, InputEvent: Event, PointerEvent: Event, PopStateEvent: Event, HashChangeEvent: Event, ErrorEvent: Event, MessageEvent: Event, ProgressEvent: Event,
     Headers: Headers, Response: Response, Request: Request, fetch: fetch, XMLHttpRequest: XMLHttpRequest,
     URL: URL, URLSearchParams: URLSearchParams, FormData: FormData, Blob: Blob, File: function (parts, name, o) { var f = new Blob(parts, o); f.name = String(name); return f; }, FileReader: function () {}, AbortController: AbortController, AbortSignal: AbortSignal,
@@ -1722,31 +1792,24 @@
     scrollTo: function () {}, scrollBy: function () {}, scroll: function () {}, getSelection: function () { return document.getSelection(); },
     postMessage: function (d) { later(function () { var e = new Event("message"); e.data = d; e.source = G; e.origin = location.origin; G.dispatchEvent(e); }); },
     console: { log: function () {}, info: function () {}, warn: note, error: note, debug: function () {}, trace: function () {}, dir: function () {}, table: function () {}, group: function () {}, groupEnd: function () {}, groupCollapsed: function () {}, time: function () {}, timeEnd: function () {}, assert: function () {}, count: function () {} },
-    Image: function () { return document.createElement("img"); }, Option: function (t, v) { var o = document.createElement("option"); o.textContent = t || ""; if (v !== undefined) o.setAttribute("value", v); return o; },
+    Image: function (w, h) { var i = make("img"); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; }, Option: function (t, v) { var o = document.createElement("option"); o.textContent = t || ""; if (v !== undefined) o.setAttribute("value", v); return o; },
     XPathEvaluator: function () { this.evaluate = function () { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; } }; }; this.createExpression = function () { return { evaluate: this.evaluate }; }; },
     XPathResult: { ORDERED_NODE_SNAPSHOT_TYPE: 7, FIRST_ORDERED_NODE_TYPE: 9, ANY_TYPE: 0 },
     NodeFilter: { SHOW_ALL: -1, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     CSS: { supports: function () { return false; }, escape: function (s) { return String(s).replace(/([^\w-])/g, "\\$1"); } },
   };
-  ("Anchor:a Area Audio Base Body BR Button Canvas Data DataList Details Dialog Div DList:dl Embed FieldSet Form Frame FrameSet Head Heading:h1,h2,h3,h4,h5,h6 HR Html IFrame Image:img Input Label Legend LI Link Map Media:audio,video Menu Meta Meter Mod:ins,del Object OList:ol OptGroup Option Output Paragraph:p Param Picture Pre Progress Quote:q,blockquote Script Select Slot Source Span Style Table TableCaption:caption TableCell:td,th TableCol:col,colgroup TableRow:tr TableSection:tbody,thead,tfoot Template TextArea Time Title Track UList:ul Unknown:? Video").split(" ").forEach(function (entry) {
-    var n = entry.split(":")[0], tags = (entry.split(":")[1] || n.toLowerCase()).split(",");
-    function C() { return Reflect.construct(Element, [], new.target || C); }
-    tags.forEach(function (t) { KINDS[t] = "HTML" + n + "Element"; });
-    // (old helpers put an iterator on forms and selects: not on every element, please)
-    C.prototype = /^(Form|Select)$/.test(n) ? Object.create(Element.prototype) : n === "Template" ? (TEMPLATE = Object.create(Element.prototype, { constructor: { value: C, writable: true, configurable: true } })) : Element.prototype;
-    Object.defineProperty(C, Symbol.hasInstance, { value: function (x) { return this === C ? !!x && x.nodeType === 1 && tags.indexOf(x.localName) > -1 : Function.prototype[Symbol.hasInstance].call(this, x); } });
-    W["HTML" + n + "Element"] = C;
-  });
+  Object.assign(W, KINDS);
+  W.Image.prototype = FACES.img; W.Audio.prototype = FACES.audio; W.Option.prototype = FACES.option;
   W.HTMLScriptElement.supports = function (t) { return t === "classic" || t === "module" || t === "importmap"; };
-  W.SVGSVGElement = Element; W.SVGGraphicsElement = Element; W.MathMLElement = Element; W.CharacterData = Node; W.DOMTokenList = ClassList; W.MutationRecord = Change; W.DOMStringMap = W.CSSStyleDeclaration = W.CSSRule = W.CSSStyleRule = W.StyleSheet = W.MediaList = W.DOMRect = W.DOMRectReadOnly = W.FileList = W.DataTransfer = W.TreeWalker = W.NodeIterator = W.DocumentType = W.MessagePort = W.IDBRequest = W.IDBDatabase = W.IDBTransaction = W.IDBObjectStore = W.IDBIndex = W.IDBCursor = function () {};
+  W.CharacterData = Node; W.DOMTokenList = ClassList; W.MutationRecord = Change; W.DOMStringMap = W.CSSStyleDeclaration = W.CSSRule = W.CSSStyleRule = W.StyleSheet = W.MediaList = W.DOMRect = W.DOMRectReadOnly = W.FileList = W.DataTransfer = W.TreeWalker = W.NodeIterator = W.DocumentType = W.MessagePort = W.IDBRequest = W.IDBDatabase = W.IDBTransaction = W.IDBObjectStore = W.IDBIndex = W.IDBCursor = function () {};
   "Touch Wheel Drag Toggle Command DeviceMotion DeviceOrientation Clipboard Animation Transition Submit PromiseRejection BeforeUnload Storage Composition Close MediaQueryList PageTransition SecurityPolicyViolation".split(" ").forEach(function (n) { W[n + "Event"] = Event; });
   "ELEMENT ATTRIBUTE TEXT CDATA_SECTION ENTITY_REFERENCE ENTITY PROCESSING_INSTRUCTION COMMENT DOCUMENT DOCUMENT_TYPE DOCUMENT_FRAGMENT".split(" ").forEach(function (n, i) { Node[n + "_NODE"] = Node.prototype[n + "_NODE"] = i + 1; });
+  "DISCONNECTED PRECEDING FOLLOWING CONTAINS CONTAINED_BY IMPLEMENTATION_SPECIFIC".split(" ").forEach(function (n, i) { n = "DOCUMENT_POSITION_" + n; Node[n] = Node.prototype[n] = 1 << i; });
   "UNSENT OPENED HEADERS_RECEIVED LOADING DONE".split(" ").forEach(function (n, i) { XMLHttpRequest[n] = XMLHttpRequest.prototype[n] = i; });
   W.PerformanceObserver.supportedEntryTypes = [];
   W.webkitURL = URL; W.WebKitMutationObserver = W.MutationObserver; W.clientInformation = W.navigator;
   // names that pages test things against, or hang their own additions on
-  ("SVGAElement SVGAnimatedString SVGCircleElement SVGDefsElement SVGEllipseElement SVGForeignObjectElement SVGGElement SVGGeometryElement SVGImageElement SVGLineElement SVGPathElement SVGPolygonElement SVGPolylineElement SVGRectElement SVGStyleElement SVGSymbolElement SVGTextContentElement SVGTextElement SVGTSpanElement SVGUseElement " +
-   "ElementInternals ValidityState StaticRange RadioNodeList HTMLFormControlsCollection DOMStringList TimeRanges CanvasRenderingContext2D PerformanceEntry PerformanceResourceTiming PerformanceNavigationTiming ResizeObserverEntry IntersectionObserverEntry DOMImplementation NamedNodeMap Attr Selection").split(" ").forEach(function (n) { W[n] = function () {}; });
+  ("MathMLElement SVGAnimatedString ElementInternals ValidityState StaticRange RadioNodeList HTMLFormControlsCollection DOMStringList TimeRanges CanvasRenderingContext2D PerformanceEntry PerformanceResourceTiming PerformanceNavigationTiming ResizeObserverEntry IntersectionObserverEntry DOMImplementation NamedNodeMap Attr Selection").split(" ").forEach(function (n) { W[n] = function () {}; });
   W.IntersectionObserverEntry.prototype.intersectionRatio = 0; W.IntersectionObserverEntry.prototype.isIntersecting = false;
   // one of a kind: each gets a prototype, where pages look for its functions and hang theirs
   ["History", "Navigator", "Screen", "Performance", "Crypto", "Location"].forEach(function (k) {
@@ -1761,7 +1824,8 @@
   Object.keys(W).forEach(function (k) { try { G[k] = W[k]; } catch (e) {} });
   Object.defineProperty(G, "origin", { get: function () { return location.origin; }, set: function (v) { Object.defineProperty(G, "origin", { value: v, writable: true, configurable: true }); }, configurable: true });
   Object.defineProperty(Node.prototype, "baseURI", { get: function () { var b = document.querySelector("base[href]"); return b ? __join(location.href, b.getAttribute("href")) : location.href; }, configurable: true });
-  "onabort onblur onchange onclick onerror onfocus onhashchange oninput onkeydown onkeyup onload onmessage onmousedown onmousemove onmouseup onpagehide onpageshow onpopstate onreset onresize onscroll onstorage onsubmit onunload".split(" ").forEach(function (k) { if (!(k in G)) G[k] = null; });
+  handlers(G); handlers(Document.prototype);
+  "onhashchange onmessage onpagehide onpageshow onpopstate onstorage onunload".split(" ").forEach(function (k) { G[k] = null; });
   // window events. Scripts call addEventListener() bare, with no `this`: that means the window.
   ["addEventListener", "removeEventListener", "dispatchEvent"].forEach(function (k) { var f = Target.prototype[k]; G[k] = function () { return f.apply(this == null ? G : this, arguments); }; });
   G._fire = Target.prototype._fire;
@@ -1772,7 +1836,7 @@
   })(Date);
 
   // ---------------- host entry points ----------------
-  G.__kit = KIT = [Element.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, TEMPLATE, NONE, look, function (id) { edits++; IDS.add(id); }, attach];
+  G.__kit = KIT = [HTMLElement.prototype, Text.prototype, Comment.prototype, DocumentFragment.prototype, FACES, NONE, look, function (id) { edits++; IDS.add(id); }, attach, SVGElement.prototype, DRAWN];
   G.__load = function (top, n) {
     var html = top.filter(function (n) { return n.localName === "html"; })[0];
     ids = Math.max(ids, n); html.parentNode = document; document.childNodes = [html]; document._e = null; LATER = [];

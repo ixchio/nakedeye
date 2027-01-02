@@ -397,6 +397,16 @@ fn read(html: &str, whole: bool, xml: bool) -> Doc {
         }
         if !xml {
             p.implied_close(&tag);
+            // (rows are always in a part of a table, and cells in a row)
+            let cell = tag == "td" || tag == "th";
+            if (cell || tag == "tr") && p.nodes[p.cur()].tag == "table" {
+                let n = p.add("tbody".into(), vec![], String::new());
+                p.stack.push(n);
+            }
+            if cell && matches!(p.nodes[p.cur()].tag.as_str(), "tbody" | "thead" | "tfoot") {
+                let n = p.add("tr".into(), vec![], String::new());
+                p.stack.push(n);
+            }
         }
         p.ready(&tag);
         let id = p.add(tag.clone(), attrs, String::new());
