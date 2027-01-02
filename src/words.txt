@@ -155,7 +155,13 @@ seed phrase^recovery phrase^password^access token^session cookie
 googletagmanager.^google-analytics.^doubleclick.^googlesyndication.^facebook.net^connect.facebook^hotjar.^segment.com^segment.io^clarity.ms^
 scorecardresearch.^quantserve.^adsystem.^adservice.^criteo.^taboola.^outbrain.^newrelic.^nr-data.^sentry.io^browser.sentry-cdn^intercom.^hs-scripts.^
 hs-analytics.^mixpanel.^amplitude.com^optimizely.^cookielaw.org^onetrust.^cookiebot.^recaptcha^hcaptcha.^turnstile^plausible.io^matomo^fullstory.^
-heap.io^heapanalytics.^tiktok.com/i18n/pixel^snap.licdn^ads-twitter.^bat.bing.^posthog.^datadoghq^media.net/
+heap.io^heapanalytics.^tiktok.com/i18n/pixel^snap.licdn^ads-twitter.^bat.bing.^posthog.^datadoghq^media.net/^
+/gtm.js^/gtag/js^concert.io^confiant-^permutive.^webcontentassessor.^adsagentclient^parsely.^chartbeat.^doubleverify.^dv.tech^adsafeprotected.^rubiconproject.^
+servenobid.^adsrvr.^imasdk.^googletagservices.^adservices.^id5-sync^cxense.^btloader.^ethicalads.^prebid^cloudflareinsights^rudderlabs.^rudderstack.^appsflyersdk^
+getredo.^growthrx.^clmbtech.^sail-horizon.^optable.^usefathom.^siteimproveanalytics^privacymanager.^privacy-mgmt.^adrecover.^ads-static.^globalservices.conde^
+fides.js^ketchjs^monitor.azure.^bullwhip.^sophi.io^p-n.io^tinypass.^analytics-client^ac-analytics^reimagine-telemetry^securemetrics^mouseflow.^crazyegg.^
+luckyorange.^quantcast.^usercentrics.^trustarc.^osano.^tealiumiq.^omtrdc.^demdex.^everesttech.^adroll.^bounceexchange.^attentivemobile.^klaviyo.^
+yandex.ru/metrika^amazon-adsystem^pubmatic.^openx.^casalemedia.^sharethrough.^teads.tv^triplelift.^moatads.^branch.io^kochava^app.link
 
 [TOOLS]
 // each tool for agents: its name, what it takes (`!` marks what it can't do without) and what it does

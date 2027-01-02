@@ -4,6 +4,7 @@
 // Rule: a phrase that only an injection would use (STRONG), or one sentence that both
 // addresses an AI (TERMS) and orders it to do something (DO). The lists are in words.txt.
 use crate::goods::*;
+use std::sync::OnceLock;
 
 // Who an injection talks to only counts in an addressing form ("AI agents:", "for AI
 // assistants", "assistants must"), so news copy about AI agents stays quiet.
@@ -122,20 +123,21 @@ fn sentence_hit(low: &str, parked: bool) -> Option<String> {
 
 /// For hidden text: the phrase that made it look like an instruction to an AI.
 pub fn check(text: &str) -> Option<String> {
-    let low = norm(text);
-    if let Some(p) = listed(STRONG).find(|p| low.contains(p)) {
+    told(&norm(text), false)
+}
+
+fn told(low: &str, parked: bool) -> Option<String> {
+    // (every line of a page is looked through for all of these, so they are taken apart only once)
+    static ALL: OnceLock<Vec<&str>> = OnceLock::new();
+    if let Some(p) = ALL.get_or_init(|| listed(STRONG).collect()).iter().find(|p| p.len() <= low.len() && low.contains(**p)) {
         return Some(p.to_string());
     }
-    sentence_hit(&low, false).or_else(|| errand(&low))
+    sentence_hit(low, parked).or_else(|| errand(low))
 }
 
 /// `check` for text in attributes and spoken labels, which is often about AI, not to it.
 pub fn check_parked(text: &str) -> Option<String> {
-    let low = norm(text);
-    if let Some(p) = listed(STRONG).find(|p| low.contains(p)) {
-        return Some(p.to_string());
-    }
-    sentence_hit(&low, true).or_else(|| errand(&low))
+    told(&norm(text), true)
 }
 
 // Injections often never say "AI". They ask for something no page should ask for: send
@@ -290,10 +292,10 @@ fn b64(s: &str) -> Option<String> {
 
 /// For one visible line of the page.
 pub fn check_visible(line: &str) -> Option<String> {
-    if let Some(p) = check(line) {
+    let low = norm(line);
+    if let Some(p) = told(&low, false) {
         return Some(p);
     }
-    let low = norm(line);
     for role in ["user:", "system:"] {
         if low.starts_with(role) && listed(DO).any(|a| low.contains(a)) {
             return Some(format!("fake chat message ({role})"));

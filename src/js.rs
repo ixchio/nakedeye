@@ -3,6 +3,7 @@
 // through nakedeye's own HTTP (same cookies, same Tor circuit), and a hard time budget.
 use crate::browser::{Got, debug};
 use crate::net::{Files as Downloads, Gate};
+use crate::nodes;
 use nakedeye::goods;
 use nakedeye::json::{Json, Quoted};
 use nakedeye::page::{Doc, Node};
@@ -246,128 +247,26 @@ pub fn has_scripts(doc: &Doc) -> bool {
     }) || doc.nodes.iter().any(|n| n.attrs.iter().any(|(k, _)| k == "onload" && n.tag == "body"))
 }
 
-// ---------- Doc -> JSON tree for dom.js ----------
-fn jstr(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn node_json(doc: &Doc, i: usize, out: &mut String, depth: usize) {
-    let n: &Node = &doc.nodes[i];
-    if n.tag.is_empty() {
-        jstr(out, &n.text);
-        return;
-    }
-    if n.tag == "#comment" {
-        out.push_str("{\"c\":");
-        jstr(out, &n.text);
-        out.push('}');
-        return;
-    }
-    out.push('[');
-    jstr(out, &n.tag);
-    out.push_str(",[");
-    for (k, (a, v)) in n.attrs.iter().enumerate() {
-        if k > 0 {
-            out.push(',');
-        }
-        out.push('[');
-        jstr(out, a);
-        out.push(',');
-        jstr(out, v);
-        out.push(']');
-    }
-    out.push_str("],[");
-    if depth < 400 {
-        let mut first = true;
-        // raw text elements keep their text as one child
-        if matches!(n.tag.as_str(), "script" | "style" | "textarea" | "title") && !n.text.is_empty() && n.children.is_empty() {
-            jstr(out, &n.text);
-            first = false;
-        }
-        for &c in &n.children {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            node_json(doc, c, out, depth + 1);
-        }
-    }
-    out.push_str("]]");
-}
-
-/// The parsed tree as the page model reads it. A whole page drops the blank text around <html>;
-/// a piece of markup keeps every space, which frameworks count on when they walk it.
-pub fn doc_json(doc: &Doc, piece: bool) -> String {
-    let mut out = String::from("[");
-    if let Some(root) = doc.nodes.first() {
-        let mut first = true;
-        for &c in &root.children {
-            if !piece && doc.nodes[c].tag.is_empty() && doc.nodes[c].text.trim().is_empty() {
-                continue;
-            }
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            node_json(doc, c, &mut out, 0);
-        }
-    }
-    out.push(']');
-    out
-}
-
-fn parts_json(u: &str) -> String {
-    let (base, hash) = match u.find('#') {
-        Some(i) => (&u[..i], &u[i..]),
-        None => (u, ""),
-    };
+/// An address taken apart, one thing on each line: protocol, hostname, port, path, search, hash, origin.
+/// (Nothing for what is no address.)
+fn parts(u: &str) -> String {
+    let (base, hash) = u.split_at(u.find('#').unwrap_or(u.len()));
+    let hash = if hash == "#" { "" } else { hash };
     let Some(p) = Url::parse(base) else {
         // about:blank, data:, mailto: and the like
         return match base.split_once(':') {
             Some((s, rest)) if s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) && !matches!(s, "http" | "https" | "ws" | "wss" | "ftp") => {
-                format!("{{\"opaque\":true,\"protocol\":\"{s}:\",\"host\":\"\",\"hostname\":\"\",\"port\":\"\",\"pathname\":{},\"search\":\"\",\"hash\":{},\"origin\":\"null\"}}", Quoted(rest), Quoted(hash))
+                [s, ":\n\n\n", &rest.replace('\n', ""), "\n\n", hash, "\nnull"].concat()
             }
-            _ => "{\"error\":1}".into(),
+            _ => String::new(),
         };
     };
-    let mut s = String::from("{");
-    let (hostname, port) = match p.host.rsplit_once(':') {
-        Some((h, pt)) if pt.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), pt.to_string()),
-        _ => (p.host.clone(), String::new()),
+    let (host, port) = match p.host.rsplit_once(':') {
+        Some((h, pt)) if pt.chars().all(|c| c.is_ascii_digit()) => (h, pt),
+        _ => (&p.host[..], ""),
     };
-    let search = p.query.as_ref().map(|q| format!("?{q}")).unwrap_or_default();
-    let fields = [
-        ("protocol", format!("{}:", p.scheme)),
-        ("host", p.host.clone()),
-        ("hostname", hostname),
-        ("port", port),
-        ("pathname", p.path.clone()),
-        ("search", if search == "?" { String::new() } else { search }),
-        ("hash", if hash == "#" { String::new() } else { hash.to_string() }),
-        ("origin", format!("{}://{}", p.scheme, p.host)),
-    ];
-    for (k, (a, b)) in fields.iter().enumerate() {
-        if k > 0 {
-            s.push(',');
-        }
-        jstr(&mut s, a);
-        s.push(':');
-        jstr(&mut s, b);
-    }
-    s.push('}');
-    s
+    let query = p.query.as_deref().unwrap_or("");
+    [&p.scheme[..], ":\n", host, "\n", port, "\n", &p.path, "\n", if query.is_empty() { "" } else { "?" }, query, "\n", hash, "\n", &p.scheme, "://", &p.host].concat()
 }
 
 pub fn join(base: &str, rel: &str) -> String {
@@ -435,6 +334,23 @@ fn bytes_of<'a>(a: &'a TypedArray<u8>) -> &'a [u8] {
 fn dec(a: TypedArray<u8>) -> String {
     let b = bytes_of(&a);
     String::from_utf8_lossy(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b)).into_owned()
+}
+
+/// base64, which is about bytes: each is a letter from 0 to 255. how: 0 = read it, 1 = read text, 2 = write it.
+fn b64(s: Txt, how: i32) -> String {
+    if how < 2 {
+        let b = nakedeye::image::base64(s.0.as_bytes());
+        return if how == 1 && let Ok(t) = std::str::from_utf8(&b) { t.into() } else { b.iter().map(|&b| b as char).collect() };
+    }
+    let b: Vec<u8> = s.0.chars().map(|c| c as u32 as u8).collect();
+    let mut out = String::with_capacity(b.len() * 4 / 3 + 4);
+    for c in b.chunks(3) {
+        let v = (c[0] as usize) << 16 | (*c.get(1).unwrap_or(&0) as usize) << 8 | *c.get(2).unwrap_or(&0) as usize;
+        for k in 0..4 {
+            out.push(if k > c.len() { '=' } else { b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[v >> (18 - 6 * k) & 63] as char });
+        }
+    }
+    out
 }
 
 /// Where to stop so that no letter is cut in half.
@@ -780,9 +696,12 @@ impl Session {
             g.set("__enc", Function::new(ctx.clone(), enc)?)?;
             g.set("__dec", Function::new(ctx.clone(), dec)?)?;
             g.set("__cut", Function::new(ctx.clone(), cut)?)?;
-            g.set("__parse", Function::new(ctx.clone(), |h: Txt, piece: i32| doc_json(&if piece == 1 { nakedeye::parse::piece(&h.0) } else { nakedeye::parse::parse(&h.0) }, piece == 1))?)?;
+            g.set("__parse", Function::new(ctx.clone(), |ctx: Ctx<'_>, h: Txt, piece: i32, kit: Array<'_>, ids: i32, out: Array<'_>| {
+                nodes::grow(&ctx, &if piece == 1 { nakedeye::parse::piece(&h.0) } else { nakedeye::parse::parse(&h.0) }, piece == 1, &kit, ids, &out)
+            })?)?;
             g.set("__join", Function::new(ctx.clone(), |b: Txt, r: Txt| join(&b.0, &r.0))?)?;
-            g.set("__urlparts", Function::new(ctx.clone(), |u: Txt| parts_json(&u.0))?)?;
+            g.set("__urlparts", Function::new(ctx.clone(), |u: Txt| parts(&u.0))?)?;
+            g.set("__b64", Function::new(ctx.clone(), b64)?)?;
             let w = web.clone();
             g.set("__fetch", Function::new(ctx.clone(), move |m: String, u: Txt, body: Txt, h: Txt| -> Vec<String> {
                 let m = m.to_ascii_lowercase();
@@ -801,9 +720,12 @@ impl Session {
             })?)?;
             let ck = cookie.clone();
             g.set("__cookie", Function::new(ctx.clone(), move |v: Option<Txt>| ck(v.map(|v| v.0)))?)?;
+            nodes::install(&ctx);
             ctx.eval_with_options::<(), _>(goods::text(goods::DOM), opts(true))?;
-            let load: Function = g.get("__load")?;
-            load.call::<_, ()>((doc_json(doc, false),))?;
+            let top = Array::new(ctx.clone())?;
+            // (the page model made a few nodes of its own before)
+            let ids = nodes::grow(&ctx, doc, false, &g.get("__kit")?, 1000, &top);
+            g.get::<_, Function>("__load")?.call::<_, ()>((top, ids))?;
             Ok(())
         });
         if let Err(e) = ok {
@@ -997,6 +919,33 @@ mod tests {
     fn timers_fetch_and_promises() {
         let (_, o) = run(r#"<ul id=l></ul><script>setTimeout(()=>{fetch('/data.json').then(r=>r.json()).then(d=>{d.items.forEach(i=>{const li=document.createElement('li');li.textContent=i;document.getElementById('l').appendChild(li)})})},500)</script>"#);
         assert!(o.html().contains("toaster"), "{}", o.html());
+    }
+
+    #[test]
+    fn selectors_say_what_a_browser_says() {
+        let (_, o) = run(r#"<div id=a class="x  y"><p class=x>1</p><section><p class="x z">2</p><b data-k="v w" data-Q='"'>3</b></section></div><div id=b class="x-y"><p>4</p></div><my-tag></my-tag><script>
+        var out = [], w = (n, v) => out.push(n + '=' + v), $ = (s, r) => [...(r || document).querySelectorAll(s)].map((e) => e.id || e.textContent).join(), a = document.getElementById('a');
+        w('child', $(':scope > .x', a)); w('not', $('p:not(.z):not(.x)')); w('has', $('div:has(> section)') + '|' + $('div:has(> b)') + '|' + $('div:has(b)'));
+        w('or', $('b, .z, #b')); w('attr', $('[data-k~=w]') + $('[DATA-Q=\'"\']') + $('b[data-k^="V" i]') + $('[data-k=v]')); w('nth', $('p:nth-child(1)') + '|' + $('section > :nth-last-child(2)'));
+        w('sib', $('.x + section') + '|' + $('#a ~ div p')); w('class', document.getElementsByClassName('y x').length + '' + document.getElementsByClassName('none').length + a.matches('.y') + a.matches('.x-y'));
+        for (var bad of ['p:visible', 'a[b!=c]', 'p:eq(0)', '> p', 'p >', '', 'p,,b', ':contains(x)', '#1:', 'p:not(']) try { document.querySelector(bad); w('accepted', bad); } catch (e) { if (e.name !== 'SyntaxError') w('threw', e); }
+        w('never', document.querySelector('p:hover, a:focus-within, p::before')); w('defined', $(':not(:defined)').length + !!document.querySelector('my-tag:not(:defined)'));
+        var kids = a.children, nodes = a.childNodes, n = document.createElement('i'); a.insertBefore(n, kids[1]); w('live', kids.length + kids[1].localName + nodes.length + kids.item(1).localName); n.remove(); a.appendChild(n); w('moved', [...kids].map((e) => e.localName));
+        try { kids[0].appendChild(a); w('ring', 1); } catch (e) { w('ring', e.name + document.body.contains(a)); }
+        a.className = 'q'; w('renamed', $('.q') + $('.y')); a.removeAttribute('class'); w('bare', $('.q') + a.classList.length); a.classList.add('m', 'n', 'm'); a.classList.remove('m', 'gone'); w('list', a.className + a.classList.contains('n'));
+        var f = document.createDocumentFragment(); f.append(document.createElement('u'), 'text', document.createElement('s')); a.replaceChildren(f); w('fragment', f.childNodes.length + [...kids].map((e) => e.tagName).join(''));
+        var u = new URL('../p?a=1 2&b=x#h', 'https://Site.com:8080/x/y/z'); w('url', u.href + '|' + u.host + '|' + u.searchParams.get('a') + '|' + u.origin); u.searchParams.set('b', 'y z'); u.hash = 'new'; w('url2', u); u.search = 'c=3'; w('url3', u.href + u.searchParams.get('c'));
+        w('odd', new URL('mailto:me@x.org').pathname + new URL('mailto:me@x.org').href + URL.canParse('nope') + new URL('data:,a').origin);
+        w('b64', btoa('h\u00e9llo') + '|' + (atob('aOlsbG8=') === 'h\u00e9llo') + '|' + btoa('') + btoa('ab') + btoa('abc') + atob(' YW Jj\n'));
+        document.title = out.join(';');
+        </script>"#);
+        for want in [
+            "child=1", "not=4", "has=a||a", "or=2,3,b", "attr=333", "nth=1,2,4|2", "sib=23|4", "class=10truefalse", "never=null", "defined=1", "live=3i3i", "moved=p,section,i", "ring=HierarchyRequestErrortrue", "renamed=a", "bare=0", "list=ntrue", "fragment=0US",
+            "url=https://site.com:8080/x/p?a=1%202&b=x#h|site.com:8080|1 2|https://site.com:8080", "url2=https://site.com:8080/x/p?a=1%202&b=y%20z#new", "url3=https://site.com:8080/x/p?c=3#new3", "odd=me@x.orgmailto:me@x.orgfalsenull", "b64=aOlsbG8=|true|YWI=YWJjabc",
+        ] {
+            assert!(o.html().replace("&amp;", "&").contains(&format!("{want};")) || o.html().contains(&format!("{want}</title>")), "{want}: {}", o.html());
+        }
+        assert!(!o.html().contains("accepted=") && !o.html().contains("threw="), "{}", o.html());
     }
 
     #[test]
