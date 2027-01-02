@@ -165,7 +165,7 @@ fn arc(p: (f32, f32), q: (f32, f32), r: (f32, f32), tilt: f32, large: bool, swee
     } else if !sweep && turn > 0.0 {
         turn -= std::f32::consts::TAU;
     }
-    let n = (turn.abs() / 1.5708 - 0.001).ceil().max(1.0);
+    let n = (turn.abs() / std::f32::consts::FRAC_PI_2 - 0.001).ceil().max(1.0);
     let step = turn / n;
     let t = 4.0 / 3.0 * (step / 4.0).tan();
     for k in 0..n as usize {

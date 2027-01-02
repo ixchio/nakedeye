@@ -6,7 +6,6 @@ use crate::layout::{Kind, NONE, Pic, Tree, What, numeral};
 use crate::page::Doc;
 use crate::raster::{self, Area, Canvas, Hole, Mask, Pen, Px, Turn, level, meet, rounded, then, to, undo, void, wider, zoom};
 use crate::style::{self, Edge, Image, K, Layer, Move, Shadow, Style};
-use crate::xray;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -45,7 +44,6 @@ pub enum Filter {
     Alpha(f32),
     Light, // how bright it is says how much it covers
     Drop(Shadow),
-    Shine(f32), // bright things light up what is around them
 }
 
 pub enum Op {
@@ -129,7 +127,7 @@ impl List {
         let Some(o) = self.open.pop() else { return };
         let m = &self.turns[at.1];
         let far = filters.iter().map(|f| match f {
-            Filter::Blur(s) | Filter::Shine(s) => soft(*s, m) * 3.0,
+            Filter::Blur(s) => soft(*s, m) * 3.0,
             Filter::Drop(s) => soft(s.blur, m) * 1.5 + s.x.abs().max(s.y.abs()) * zoom(m),
             _ => 0.0,
         }).sum::<f32>().min(1600.0);
@@ -1179,22 +1177,6 @@ pub struct Brush<'a> {
     pub list: &'a List,
     pub tree: &'a Tree,
     pub album: &'a Album,
-    pub film: usize, // what comes before this is shown the way an X-ray shows it
-}
-
-/// On an X-ray, thin things are bright and wide ones faint, whatever their color.
-fn plate(area: Area, m: &Turn, line: bool) -> Ink {
-    let thin = (area[2] - area[0]).min(area[3] - area[1]) as f32 / zoom(m);
-    let a = if line { 0.5 } else { (11.0 / thin.max(1.0)).clamp(0.05, if thin < 8.0 { 0.8 } else { 0.42 }) };
-    Ink::Flat(Color { a, ..Color::hex(xray::PLATE) })
-}
-
-/// A pixel of a picture on an X-ray: as on a negative, but all of a figure cut out of it is bright.
-fn negative(p: Px, figure: bool) -> Px {
-    let a = p[3] as u32;
-    let l = (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8;
-    let v = if figure { l.max(a.saturating_sub(l)) } else { a.saturating_sub(l) * 3 / 4 + a / 12 };
-    [v * 6 / 10, v * 8 / 10, v * 95 / 100, a].map(|x| x.min(a) as u8)
 }
 
 impl Brush<'_> {
@@ -1236,7 +1218,6 @@ impl Brush<'_> {
             if ready.until.is_some_and(|t| Instant::now() > t) {
                 break;
             }
-            let film = i < self.film;
             i += 1;
             let m = &self.list.turns[it.turn];
             match &it.op {
@@ -1254,7 +1235,7 @@ impl Brush<'_> {
                     let whole = meet(it.area, [cv.area[0] - f, i32::MIN / 2, cv.area[2] + f, i32::MAX / 2]);
                     let size = (whole[2] - whole[0]).max(0) as usize * (whole[3] - whole[1]).max(0) as usize;
                     let held = ready.blurs.contains_key(&i) || size < 6_000_000 && size * 3 < ready.room;
-                    if let (true, Some(Item { op: Op::End { filters, cut: false }, clip, turn, .. })) = (*far > 64.0 && held && !film, self.list.items.get(*end)) {
+                    if let (true, Some(Item { op: Op::End { filters, cut: false }, clip, turn, .. })) = (*far > 64.0 && held, self.list.items.get(*end)) {
                         if !ready.blurs.contains_key(&i) {
                             ready.room -= size;
                             let mut c = self.part(i, *end, whole, [0; 4], ready);
@@ -1276,7 +1257,7 @@ impl Brush<'_> {
                     let Some((mut top, _)) = all.pop() else { break };
                     ready.room += top.px.len();
                     let Some((cv, holes)) = all.last_mut() else { break };
-                    for f in filters.iter().filter(|_| !film) {
+                    for f in filters {
                         filtered(&mut top, f, m);
                     }
                     if *cut {
@@ -1294,7 +1275,7 @@ impl Brush<'_> {
                 }
                 _ => {}
             }
-            if void(meet(it.area, cv.area)) || (film && matches!(it.op, Op::Shadow { .. })) {
+            if void(meet(it.area, cv.area)) {
                 continue;
             }
             let hole = self.hole(it.clip, cv.area, holes);
@@ -1306,8 +1287,7 @@ impl Brush<'_> {
                     let flat = if *odd { None } else { upright(path, m) };
                     let mask = if flat.is_none() { Some(raster::cover(path, m, hole.area, *odd)) } else { None };
                     let area = flat.or(mask.as_ref().map(|m| m.area)).unwrap_or([0; 4]);
-                    let ink = if film && !matches!(ink, Ink::Pic(..)) { &plate(it.area, m, *odd) } else { ink };
-                    self.fill(cv, area, mask.as_ref(), &hole, ink, m, film);
+                    self.fill(cv, area, mask.as_ref(), &hole, ink, m);
                 }
                 Op::Shadow { path, near, inside, blur, color } => {
                     let sigma = soft(*blur, m);
@@ -1335,10 +1315,6 @@ impl Brush<'_> {
                 }
                 Op::Text { run, from, to: end, wider: gap, at, color, blur } => {
                     let run = &self.tree.runs[*run];
-                    let color = if film { &Color::hex(xray::BONE) } else { color };
-                    if *blur > 0.0 && film {
-                        continue;
-                    }
                     if *blur > 0.0 {
                         let sigma = soft(*blur, m);
                         let see = meet(it.area, wider(cv.area, (sigma * 3.0) as i32 + 1));
@@ -1360,12 +1336,12 @@ impl Brush<'_> {
     /// What a shape is filled with, without its edge.
     pub fn flood(&self, area: Area, ink: &Ink, m: &Turn) -> Canvas {
         let mut cv = Canvas::new(area, [0; 4]);
-        self.fill(&mut cv, area, None, &Hole { area, mask: None }, ink, m, false);
+        self.fill(&mut cv, area, None, &Hole { area, mask: None }, ink, m);
         cv
     }
 
     #[cfg_attr(fast, optimize(speed))]
-    fn fill(&self, cv: &mut Canvas, area: Area, mask: Option<&Mask>, hole: &Hole, ink: &Ink, m: &Turn, film: bool) {
+    fn fill(&self, cv: &mut Canvas, area: Area, mask: Option<&Mask>, hole: &Hole, ink: &Ink, m: &Turn) {
         match ink {
             Ink::Flat(c) => cv.flat(area, mask, hole, px(*c)),
             Ink::Fade(f, tile) => {
@@ -1393,13 +1369,11 @@ impl Brush<'_> {
                 let Some(pic) = self.album.at(u, w as usize, h as usize) else { return };
                 let (kx, ky) = (pic.w as f32 / tile.at[2], pic.h as f32 / tile.at[3]);
                 let back = undo(m);
-                let figure = pic.px.first().is_some_and(|p| p[3] < 128);
                 cv.put(area, mask, hole, &mut |x, y, row| {
                     for (k, c) in row.iter_mut().enumerate() {
                         *c = match tile.find(to(&back, ((x + k as i32) as f32 + 0.5, y as f32 + 0.5))) {
                             Some((u, v)) => {
-                                let p = pic.px.get((v * ky) as usize * pic.w + ((u * kx) as usize).min(pic.w - 1)).copied().unwrap_or([0; 4]);
-                                if film { negative(p, figure) } else { p }
+                                pic.px.get((v * ky) as usize * pic.w + ((u * kx) as usize).min(pic.w - 1)).copied().unwrap_or([0; 4])
                             }
                             None => [0; 4],
                         };
@@ -1431,7 +1405,7 @@ impl Brush<'_> {
                 let (kx, ky) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
                 let name: Rc<str> = format!("{}-{}", g.face, g.id).into();
                 self.album.made(&name, (b[2] * kx).round().max(1.0) as usize, (b[3] * ky).round().max(1.0) as usize, Some(d.into()));
-                self.fill(cv, raster::reach(&boxed(b, &SHARP), m, hole.area), None, hole, &Ink::Pic(name, Tile { at: b, step: (0.0, 0.0) }), m, false);
+                self.fill(cv, raster::reach(&boxed(b, &SHARP), m, hole.area), None, hole, &Ink::Pic(name, Tile { at: b, step: (0.0, 0.0) }), m);
                 continue;
             }
             let layers = if t.font.colorful { t.font.layers(g.id as usize) } else { vec![] };
@@ -1522,21 +1496,6 @@ fn filtered(c: &mut Canvas, f: &Filter, m: &Turn) {
                 *p = [n[0], n[1], n[2], p[3]];
             }
         }
-        Filter::Shine(s) => {
-            // (the light is soft: a quarter of the pixels is enough for it)
-            let [x, y, z, _] = c.area;
-            let w = (z - x).max(1) as usize;
-            let (wide, high) = (w / 2 + 1, c.px.len() / w / 2 + 1);
-            let at = |i: usize| (((i / w) as i32 + (y & 1)) as usize / 2 * wide + ((i % w) as i32 + (x & 1)) as usize / 2) * 3;
-            let mut light = vec![0.0f32; (wide + 1) * (high + 1) * 3];
-            for (i, p) in c.px.iter().enumerate() {
-                (0..3).for_each(|k| light[at(i) + k] += p[k] as f32 / 4.0);
-            }
-            raster::blur(&mut light, wide, high, 3, s * k / 2.0);
-            for (i, p) in c.px.iter_mut().enumerate() {
-                (0..3).for_each(|k| p[k] = p[k].saturating_add((light[at(i) + k] * 0.75) as u8));
-            }
-        }
         Filter::Drop(s) => {
             let (dx, dy, color) = ((s.x * k).round().clamp(-1e6, 1e6) as i32, (s.y * k).round().clamp(-1e6, 1e6) as i32, px(s.color));
             let mut low = Canvas::new(c.area, [0; 4]);
@@ -1558,6 +1517,6 @@ fn filtered(c: &mut Canvas, f: &Filter, m: &Turn) {
 
 /// A picture of its own, such as a drawing that came as a file.
 pub fn bitmap(list: &List, tree: &Tree, album: &Album, w: usize, h: usize) -> raster::Bitmap {
-    let c = Brush { list, tree, album, film: 0 }.draw([0, 0, w as i32, h as i32], [0; 4], &mut Ready::within(5));
+    let c = Brush { list, tree, album }.draw([0, 0, w as i32, h as i32], [0; 4], &mut Ready::within(5));
     raster::Bitmap { w, h, px: c.px }
 }

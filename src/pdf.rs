@@ -233,7 +233,7 @@ impl Pdf<'_, '_> {
             return;
         }
         let p = self.p;
-        let brush = Brush { list: &p.list, tree: p.tree, album: p.album, film: 0 };
+        let brush = Brush { list: &p.list, tree: p.tree, album: p.album };
         let w = (area[2] - area[0]) as usize;
         self.left -= w as i64 * (area[3] - area[1]) as i64 / if soft { 4 } else { 1 };
         if self.left < 0 {

@@ -228,10 +228,12 @@ fn main() {
     } else {
         b.tor.is_none()
     };
+    b.wait = flag("--wait");
     if is_mcp {
         return mcp(b);
     }
-    b.wait = flag("--wait") || flag("--hidden") || files.iter().any(|f| f.1.is_some());
+    // (asked once, there is no later: the answer waits for the page's scripts)
+    b.wait |= !pos.is_empty() || flag("--hidden") || files.iter().any(|f| f.1.is_some());
     if flag("--no-css") {
         b.css = false;
     }

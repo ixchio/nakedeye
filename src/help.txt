@@ -3,7 +3,7 @@ a tiny browser for AI agents that only shows what a human would see.
 USAGE
   nakedeye <url>            print a page as clean text (add --hidden to also list what was removed)
   nakedeye <url> --shot page.png     take a picture of the whole page
-  nakedeye <url> --xray page.png     take an X-ray of it: everything hidden in the page glows red
+  nakedeye <url> --xray page.png     take an X-ray of it: the page fades, what it hides shows in red
   nakedeye <url> --pdf page.pdf      save it as a PDF file, with real text and links
   nakedeye                  interactive mode
   nakedeye mcp              run as an MCP server (stdio) for Claude, Cursor, Codex...
@@ -14,6 +14,8 @@ JAVASCRIPT
   by JavaScript (shops, inboxes, React/Vue/Alpine/htmx apps) can be read, clicked and filled.
   Scripts get no files and no network except nakedeye's own (same cookies, same Tor circuit),
   and a few seconds of time. --no-js (or NAKEDEYE_JS=0) turns it off.
+  In interactive and MCP mode a page that already reads well comes at once, while its
+  scripts go on: `more` then shows what they added. --wait waits for them instead.
   In Tor mode JavaScript is OFF unless you add --js, like Tor Browser's safest setting.
 
 TOR MODE (--tor, or NAKEDEYE_TOR=1)
@@ -30,3 +32,6 @@ INTERACTIVE COMMANDS
 
 HOOK IT UP
   claude mcp add nakedeye -- nakedeye mcp
+
+The built-in letters come from Arimo, Tinos and Cousine, (c) 2010 Google Inc., used under
+the SIL Open Font License 1.1: https://openfontlicense.org

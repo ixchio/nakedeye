@@ -6,26 +6,24 @@ use crate::guard;
 use crate::page::{Kind, Removed};
 use crate::paint::{Ink, Op, Painter, Rect};
 use crate::raster::{self, meet, rounded, void};
-use crate::shot::TALL;
 use crate::style::Style;
 use std::rc::Rc;
 
 type At = (f32, f32);
 
-/// The room above the page for what the X-ray says about it.
+/// The room above the page for what the X-ray says about it, and next to it for its notes.
 pub const HEAD: f32 = 72.0;
+pub const SIDE: f32 = 400.0;
 
 const FAR: [i32; 4] = [-1_000_000, -1_000_000, 1_000_000, 1_000_000];
 const HERE: (usize, usize) = (0, 0);
-/// How many notes an X-ray has at most.
+/// How many notes an X-ray has at most, and how many lines one of them.
 const NOTES: usize = 300;
+const LINES: usize = 12;
 
-pub const BONE: u32 = 0xd6ebff;
-pub const PLATE: u32 = 0x5b9fe0;
-pub const FILM: u32 = 0x04080f;
-const TRAP: u32 = 0xff2b45;
-const NEON: u32 = 0xffc9d0;
-const QUIET: u32 = 0xffb02e;
+const TRAP: u32 = 0xe5361c;
+const INK: u32 = 0x111111;
+const GRAY: u32 = 0x8a8a8a;
 
 fn ink(c: u32, a: f32) -> Color {
     Color { a, ..Color::hex(c) }
@@ -56,32 +54,23 @@ fn grow(r: Rect, by: f32) -> Rect {
     [r[0] - by, r[1] - by, r[2] + 2.0 * by, r[3] + 2.0 * by]
 }
 
-/// Lines of at most this many letters.
-fn wrap(text: &str, most: usize) -> Vec<String> {
-    let mut out = vec![String::new()];
-    for w in text.split_whitespace() {
-        for w in w.chars().collect::<Vec<_>>().chunks(most) {
-            if out.last().is_some_and(|l| !l.is_empty() && l.chars().count() + w.len() >= most) {
-                out.push(String::new());
-            }
-            let l = out.last_mut().unwrap();
-            l.push_str(if l.is_empty() { "" } else { " " });
-            l.extend(w);
-        }
-    }
-    if out.len() > 12 {
-        out.truncate(12);
-        out[11].push('…');
-    }
-    out
-}
-
 fn hit(a: &Rect, b: &Rect) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
-fn style(family: &str, size: f32, weight: f32) -> Rc<Style> {
-    Rc::new(Style { family: family.into(), size, weight, ..Style::root() })
+fn style(size: f32, weight: f32) -> Rc<Style> {
+    Rc::new(Style { family: "sans".into(), size, weight, ..Style::root() })
+}
+
+/// Some letters of a text, where they stand.
+struct Piece {
+    run: usize,
+    from: usize,
+    to: usize,
+    wider: f32,
+    at: At,
+    w: f32,
+    turn: usize,
 }
 
 impl Painter<'_> {
@@ -97,13 +86,9 @@ impl Painter<'_> {
         (self.tree.runs.len() - 1, w)
     }
 
-    fn write(&mut self, (run, w): (usize, f32), at: At, color: Color, glow: f32) {
+    fn write(&mut self, (run, w): (usize, f32), at: At, color: u32) {
         let (to, size) = (self.tree.runs[run].glyphs.len(), self.tree.runs[run].style.size);
-        for (blur, a) in [(glow * 3.0, 0.7), (glow, 0.8), (0.0, 1.0)] {
-            if blur > 0.0 || a == 1.0 {
-                self.list.letters(Op::Text { run, from: 0, to, wider: 0.0, at, color: Color { a: color.a * a, ..color }, blur }, HERE, w, size);
-            }
-        }
+        self.list.letters(Op::Text { run, from: 0, to, wider: 0.0, at, color: Color::hex(color), blur: 0.0 }, HERE, w, size);
     }
 
     /// Where there is text to read.
@@ -156,7 +141,7 @@ impl Painter<'_> {
 
     /// Puts its number next to each thing that can be clicked or filled.
     pub fn marks(&mut self, items: &[Kind], at: &[usize]) {
-        let (first, s, text) = (self.first(), style("sans", 11.0, 700.0), self.texts());
+        let (first, s, text) = (self.first(), style(11.0, 700.0), self.texts());
         let mut all: Vec<(usize, Rect, u32)> = vec![];
         for (k, (item, &node)) in items.iter().zip(at).enumerate() {
             // (an element without a box of its own is where the first thing in it is)
@@ -193,7 +178,7 @@ impl Painter<'_> {
             tags.push([p.0, p.1, w, h]);
             self.ring([p.0, p.1, w, h], 1.0, 2.5, ink(0xffffff, 0.8));
             self.list.flat(round([p.0, p.1, w, h], 2.5), ink(color, 1.0), HERE);
-            self.write(word, (p.0 + 3.0, p.1 + 10.5), Color::hex(0xffffff), 0.0);
+            self.write(word, (p.0 + 3.0, p.1 + 10.5), 0xffffff);
         }
     }
 }
@@ -223,28 +208,12 @@ impl Painter<'_> {
             let Some(up) = self.doc.nodes.get(n).and_then(|n| n.parent) else { return (0.0, 0.0) };
             let kids = &self.doc.nodes[up].children;
             let here = kids.iter().position(|k| *k == n).unwrap_or(0);
-            if let Some(&b) = kids[..here].iter().rev().filter_map(|k| first.get(*k)).find(|b| **b != NONE) {
+            // (the spaces between two elements are nowhere)
+            if let Some(&b) = kids[..here].iter().rev().filter_map(|k| first.get(*k)).find(|b| self.tree.all.get(**b).is_some_and(|q| q.h > 0.0)) {
                 return under(b);
             }
             n = up;
         }
-    }
-
-    /// A line in a colored box.
-    fn tag(&mut self, text: &str, at: At, c: u32) {
-        let word = self.words(&style("sans", 11.0, 700.0), text);
-        self.tagged(word, at, c);
-    }
-
-    fn tagged(&mut self, word: (usize, f32), at: At, c: u32) {
-        let r = [at.0.min(view_w() - word.1 - 16.0).max(2.0), at.1, word.1 + 12.0, 16.0];
-        self.list.flat(round(r, 2.0), ink(c, 1.0), HERE);
-        self.write(word, (r[0] + 6.0, r[1] + 12.0), Color::hex(0xffffff), 0.0);
-    }
-
-    fn line(&mut self, from: At, to: At, c: Color) {
-        let (x, y) = (from.0.min(to.0), from.1.min(to.1));
-        self.list.flat(round([x - 0.75, y - 0.75, (from.0 - to.0).abs() + 1.5, (from.1 - to.1).abs() + 1.5], 0.0), c, HERE);
     }
 
     /// Which hidden piece each node belongs to, counted from 1.
@@ -262,94 +231,75 @@ impl Painter<'_> {
         of
     }
 
-    /// Text that anybody can see, but that is written for an AI, and where it is.
-    pub fn aimed(&self, removed: &[Removed]) -> Vec<Rect> {
-        let (mut all, of) = (vec![], self.owners(removed));
+    /// Text that anybody can see, but that is written for an AI: where it is, and its letters.
+    fn aimed(&self, of: &[usize]) -> Vec<(Rect, Vec<Piece>)> {
+        let mut all = vec![];
         for (b, q) in self.tree.all.iter().enumerate().filter(|(_, q)| !q.lines.is_empty()) {
             let ((x, y), turn) = (self.at[b], self.seen[b][1].1);
-            let (mut text, mut last, mut r) = (String::new(), NONE, [0.0; 4]);
+            let (mut text, mut last, mut r, mut letters) = (String::new(), NONE, [0.0; 4], vec![]);
             for (l, f) in q.lines.iter().flat_map(|l| l.frags.iter().map(move |f| (l, f))) {
-                let What::Text { run, .. } = f.what else { continue };
-                let run = &self.tree.runs[run];
-                if !run.style.visible || of.get(run.node).is_some_and(|o| *o > 0) {
+                let What::Text { run, from, to, wider } = f.what else { continue };
+                let run_ = &self.tree.runs[run];
+                if !run_.style.visible || of.get(run_.node).is_some_and(|o| *o > 0) {
                     continue;
                 }
-                if run.node != last {
-                    text.extend(self.doc.nodes.get(run.node).map(|n| &*n.text));
-                    last = run.node;
+                if run_.node != last {
+                    text.extend(self.doc.nodes.get(run_.node).map(|n| &*n.text));
+                    last = run_.node;
                 }
                 r = join(r, self.moved([x + f.x, y + l.y, f.w, l.h], turn));
+                letters.push(Piece { run, from, to, wider, at: (x + f.x, y + f.y), w: f.w, turn });
             }
             if text.len() > 20 && guard::check_visible(&text).is_some() {
-                all.push(r);
+                all.push((r, letters));
             }
         }
         all
     }
 
-    /// Says so next to it, where that covers the least.
-    pub fn warn(&mut self, aimed: &[Rect], what: &str) {
+    /// Says so next to such text, where that covers the least.
+    pub fn warn(&mut self, removed: &[Removed], what: &str) {
+        let aimed = self.aimed(&self.owners(removed));
         let text = if aimed.is_empty() { vec![] } else { self.texts() };
-        for r in aimed {
-            let r = grow(*r, 4.0);
-            let word = self.words(&style("sans", 11.0, 700.0), what);
-            let far = r[0] + r[2] - word.1 - 10.5;
+        for (r, _) in aimed {
+            let r = grow(r, 4.0);
+            let word = self.words(&style(11.0, 700.0), what);
+            let (w, far) = (word.1 + 12.0, r[0] + r[2] - word.1 - 10.5);
             let places = [(r[0] - 1.5, r[1] - 16.0), (far, r[1] - 16.0), (r[0] - 1.5, r[1] + r[3]), (far, r[1] + r[3])];
-            let over = |p: &&At| text.iter().filter(|t| hit(t, &[p.0, p.1, word.1 + 12.0, 16.0])).count();
+            let over = |p: &&At| text.iter().filter(|t| hit(t, &[p.0, p.1, w, 16.0])).count();
             let p = *places.iter().min_by_key(over).unwrap_or(&places[0]);
             self.ring(r, 1.5, 3.0, ink(TRAP, 0.9));
-            self.tagged(word, p, TRAP);
+            let x = p.0.min(view_w() - w - 4.0).max(2.0);
+            self.list.flat(round([x, p.1, w, 16.0], 2.0), ink(TRAP, 1.0), HERE);
+            self.write(word, (x + 6.0, p.1 + 12.0), 0xffffff);
         }
     }
 
-    /// A place for a note of one of these sizes, where it covers the least, near what it is about.
-    fn room(&self, sizes: &[(f32, f32)], from: At, left: f32, text: &[Rect], taken: &[Rect]) -> (usize, Rect) {
-        // (if everything is taken, it covers something)
-        let mut best = (f32::MAX, 0, [left + 14.0, from.1.max(6.0), sizes[0].0, sizes[0].1]);
-        for (k, &(w, h)) in sizes.iter().enumerate() {
-            let near: Vec<&Rect> = text.iter().filter(|t| t[1] < from.1 + 260.0 + h && t[1] + t[3] > from.1 - h - 260.0).collect();
-            let (cols, rows) = (((view_w() - w - 26.0 - left) / 24.0).max(0.0) as usize + 1, ((h + 400.0) / 14.0) as usize);
-            for i in 0..cols * rows {
-                let p = [left + 14.0 + (i % cols) as f32 * 24.0, (from.1 - h - 190.0 + (i / cols) as f32 * 14.0).max(6.0), w, h];
-                let gap = |at: f32, a: f32, b: f32| (a - at).max(at - b).max(0.0);
-                let (dx, dy) = (gap(from.0, p[0], p[0] + w), gap(from.1, p[1], p[1] + h));
-                let mut cost = k as f32 * 60.0 + dx + dy * 1.3 + if dx + dy < 10.0 { 300.0 } else { 0.0 };
-                for t in near.iter().filter(|t| hit(t, &p)) {
-                    // (half covered looks worse than covered)
-                    cost += 150.0 + ((t[0] + t[2]).min(p[0] + w) - t[0].max(p[0])) * ((t[1] + t[3]).min(p[1] + h) - t[1].max(p[1])) / 9.0;
-                }
-                if cost < best.0 && !taken.iter().any(|t| hit(t, &p)) {
-                    best = (cost, k, p);
-                }
-            }
+    /// Letters in another ink. Words that an agent is not to read become bars as long as they are.
+    fn trace(&mut self, p: &Piece, color: u32, told: bool) {
+        let size = self.tree.runs[p.run].style.size;
+        if told {
+            let op = Op::Text { run: p.run, from: p.from, to: p.to, wider: p.wider, at: p.at, color: Color::hex(color), blur: 0.0 };
+            return self.list.letters(op, (0, p.turn), p.w, size);
         }
-        (best.1, best.2)
+        let mut x = p.at.0;
+        for word in self.tree.runs[p.run].glyphs[p.from..p.to].chunk_by(|a, b| a.c != ' ' && b.c != ' ') {
+            let w: f32 = word.iter().map(|g| g.adv).sum();
+            if word[0].c != ' ' {
+                self.list.flat(round([x, p.at.1 - size * 0.6, w, size * 0.6], size * 0.15), ink(color, 0.45), (0, p.turn));
+            }
+            x += w;
+        }
     }
 
-    /// Everything that is hidden in the page, where it is hidden. Only a person may read it
-    /// (`told`): an agent sees how long it is. Notes stay to the right of `left`. Returns how far
-    /// down the last one reaches.
-    pub fn xray(&mut self, removed: &[Removed], aimed: &[Rect], told: bool, left: f32) -> f32 {
-        let (first, text, n) = (self.first(), self.texts(), self.tree.all.len());
-        // thin lines around everything, which is how the page is built
-        for b in 1..n {
-            let q = &self.tree.all[b];
-            let p = &self.tree.all[q.up.min(n - 1)];
-            if !self.tree.boxy(b) || q.w < 14.0 || q.h < 14.0 || ((q.w - p.w).abs() < 1.0 && (q.h - p.h).abs() < 1.0) {
-                continue;
-            }
-            let ([x, y, w, h], d) = (self.rect(b), 1.0 / self.k);
-            for side in [[x, y, w, d], [x, y + h - d, w, d], [x, y, d, h], [x + w - d, y, d, h]] {
-                self.list.flat(round(side, 0.0), ink(PLATE, 0.16), self.seen[b][0]);
-            }
-        }
-        for y in (0..self.tree.height.min(TALL as f32) as usize).step_by(20) {
-            self.list.flat(round([0.0, y as f32, if y % 100 == 0 { 12.0 } else { 5.0 }, 1.0], 0.0), ink(BONE, 0.45), HERE);
-        }
-        let of = self.owners(removed);
+    /// Everything that is hidden in the page, where it is hidden: what is written for an AI in red, with
+    /// a note beside the page that says how it was hidden, the rest in gray. Above it, whose picture this
+    /// is and what was found. Only a person may read what is hidden (`told`): an agent sees how long it
+    /// is. Returns how wide the notes are, and how far down the last one reaches.
+    pub fn xray(&mut self, removed: &[Removed], url: &str, when: &str, told: bool) -> (f32, f32) {
+        let (first, of) = (self.first(), self.owners(removed));
         // letters that have a place on the page and a size that can be read, though nobody sees them
-        let mut lines: Vec<Vec<(Op, f32, usize)>> = removed.iter().map(|_| vec![]).collect();
-        let mut spots = vec![[0.0f32; 4]; removed.len()];
+        let mut found: Vec<(Rect, Vec<Piece>)> = removed.iter().map(|_| ([0.0; 4], vec![])).collect();
         for (b, q) in self.tree.all.iter().enumerate().filter(|(_, q)| q.w > 30.0) {
             let ((x, y), turn) = (self.at[b], self.seen[b][1].1);
             for f in q.lines.iter().flat_map(|l| &l.frags) {
@@ -358,123 +308,118 @@ impl Painter<'_> {
                 let (at, size) = ((x + f.x, y + f.y), self.tree.runs[run].style.size);
                 let r = self.moved([at.0, at.1 - size * 0.8, f.w, size], turn);
                 if r[3] >= 8.0 && r[0] > -4.0 && r[0] + r[2] < view_w() + 4.0 && r[1] > -4.0 && r[1] < self.tree.height {
-                    spots[k] = join(spots[k], r);
-                    lines[k].push((Op::Text { run, from, to, wider, at, color: ink(TRAP, 1.0), blur: 0.0 }, f.w, turn));
+                    found[k].0 = join(found[k].0, r);
+                    found[k].1.push(Piece { run, from, to, wider, at, w: f.w, turn });
                 }
             }
         }
-        let mut notes: Vec<Rect> = aimed.to_vec();
-        notes.extend(spots.iter().zip(removed).filter(|(s, r)| s[2] > 0.0 && r.suspicious.is_some()).map(|s| *s.0));
-        notes.iter_mut().for_each(|s| *s = [s[0] - 6.0, s[1] - 22.0, s[2] + 12.0, s[3] + 30.0]);
-        let mut low = 0.0f32;
-        self.warn(aimed, "IN PLAIN SIGHT, BUT WRITTEN FOR AN AI");
-        for (k, r) in removed.iter().enumerate().filter(|(_, r)| r.suspicious.is_none()) {
-            // nothing to worry about: a mark is enough
-            let (spot, from) = (spots[k], self.place(r.at, &first));
-            let spot = if spot[2] > 0.0 { spot } else { [from.0.clamp(2.0, view_w() - 8.0), from.1.max(2.0), 5.0, 5.0] };
-            self.ring(spot, 1.0, 2.0, ink(QUIET, 0.5));
+        // what each note is about: a place on the page, how it is hidden, and (if it can't be read there) its text
+        let mut notes: Vec<(At, String, &str)> = vec![];
+        let plain = self.aimed(&of);
+        for (r, letters) in &plain {
+            letters.iter().for_each(|p| self.trace(p, TRAP, true));
+            notes.push(((r[0] + r[2] + 10.0, r[1] + 12.0), "In plain sight".into(), ""));
         }
-        for (k, r) in removed.iter().enumerate().filter(|(_, r)| r.suspicious.is_some()).take(NOTES) {
-            let name = r.reason.split(" (").next().unwrap_or("").to_uppercase();
-            let spot = spots[k];
-            if spot[2] > 0.0 {
-                for (op, w, turn) in std::mem::take(&mut lines[k]) {
-                    let Op::Text { run, from, to, wider, at, .. } = op else { continue };
-                    let size = self.tree.runs[run].style.size;
-                    if told {
-                        for (blur, color) in [(10.0, ink(TRAP, 0.9)), (3.0, ink(TRAP, 1.0)), (0.0, ink(NEON, 1.0))] {
-                            self.list.letters(Op::Text { run, from, to, wider, at, color, blur }, (0, turn), w, size);
-                        }
-                    } else {
-                        self.bars(&self.tree.runs[run].glyphs[from..to].iter().map(|g| (g.c, g.adv)).collect::<Vec<_>>(), at, size, turn);
-                    }
-                }
-                let [x, y, w, h] = [spot[0] - 5.0, spot[1] - 3.0, spot[2] + 10.0, spot[3] + 8.0];
-                self.ring([x, y, w, h], 1.0, 3.0, ink(TRAP, 0.8));
-                self.tag(&name, (x - 1.0, y - 17.0), TRAP);
+        for (r, (spot, letters)) in removed.iter().zip(&found) {
+            let bad = r.suspicious.is_some();
+            letters.iter().for_each(|p| self.trace(p, if bad { TRAP } else { GRAY }, told));
+            if !bad {
                 continue;
             }
-            // it has no place where it could be read: a note says what it is
+            let mut how: String = r.reason.split(" (").next().unwrap_or("").into();
+            if let Some(c) = how.get_mut(..1) {
+                c.make_ascii_uppercase();
+            }
+            if spot[2] > 0.0 {
+                notes.push(((spot[0] + spot[2] + 10.0, spot[1] + 10.0), how, ""));
+                continue;
+            }
+            // (what is about a picture or a field points to its side)
             let mut from = self.place(r.at, &first);
             if let Some(&b) = first.get(r.at).filter(|b| **b != NONE && !r.whole) {
-                if let Some(s) = self.shows(b).filter(|s| s[2] < 1000.0 || s[3] < 400.0) {
-                    self.ring(s, 1.5, 3.0, ink(TRAP, 0.9));
-                    from = (s[0], s[1] + s[3]);
-                }
+                from = self.shows(b).map_or(from, |s| (s[0] + s[2], s[1] + (s[3] / 2.0).min(200.0)));
             }
-            let off = from.0 < -20.0 || from.0 > view_w() || from.1 < -20.0;
-            let name = if off { format!("{name}, {} px", (-from.0).max(from.0 - view_w()).max(-from.1) as i32) } else { name };
-            let (ax, ay) = (from.0.clamp(6.0, view_w() - 6.0), from.1.clamp(6.0, self.tree.height.max(6.0)));
-            let looks: Vec<Vec<String>> = [49, 27].iter().map(|n| wrap(&r.text, *n)).collect();
-            let sizes: Vec<At> = looks.iter().zip([400.0, 240.0]).map(|(l, w)| (w, l.len() as f32 * 17.0 + 34.0)).collect();
-            let (look, p) = self.room(&sizes, (ax, ay), left, &text, &notes);
-            notes.push(grow(p, 6.0));
-            low = low.max(p[1] + p[3] + 12.0);
-            // from where it is to the note: down or up first, then to its side
-            let c = ink(TRAP, 0.9);
-            let (tx, ty) = (ax.clamp(p[0], p[0] + p[2]), ay.clamp(p[1] + 14.0, p[1] + p[3] - 14.0));
-            let end = if tx != ax || ty == ay { ty } else if ay < p[1] { p[1] } else { p[1] + p[3] };
-            self.line((ax, ay + (end - ay).clamp(-4.0, 4.0)), (ax, end), c);
-            if tx != ax {
-                self.line((ax + if end == ay { (tx - ax).clamp(-4.0, 4.0) } else { 0.0 }, end), (tx, end), c);
-            }
-            self.ring([ax - 3.5, ay - 3.5, 7.0, 7.0], 1.5, 3.5, ink(TRAP, 1.0));
-            let path = round(p, 4.0);
-            self.list.push(Op::Shadow { path: path.clone(), near: path.clone(), inside: false, blur: 9.0, color: ink(TRAP, 0.75) }, HERE);
-            self.list.flat(path, ink(0x24040a, 0.94), HERE);
-            self.ring(p, 1.0, 4.0, c);
-            self.tag(&name, (p[0] + 9.0, p[1] + 8.0), TRAP);
-            let s = style("mono", 12.5, 400.0);
-            for (i, l) in looks[look].iter().enumerate() {
-                let at = (p[0] + 10.0, p[1] + 41.0 + i as f32 * 17.0);
-                if told {
-                    let word = self.words(&s, l);
-                    self.write(word, at, ink(NEON, 1.0), 2.0);
-                } else {
-                    self.bars(&l.chars().map(|c| (c, 7.5)).collect::<Vec<_>>(), at, 12.5, 0);
-                }
-            }
+            notes.push((from, how, &r.text));
         }
-        low
+        let hidden = removed.iter().filter(|r| r.suspicious.is_some()).count();
+        self.head(url, when, hidden, plain.len(), removed.len() - hidden, if notes.is_empty() { 0.0 } else { SIDE });
+        notes.iter_mut().for_each(|n| n.0 = (n.0.0.clamp(6.0, view_w()), n.0.1.clamp(8.0, self.tree.height.max(8.0))));
+        notes.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
+        let (x, mut low) = (view_w() + 28.0, 0.0f32);
+        for (from, how, text) in notes.iter().take(NOTES) {
+            // from its place to the side of the page, then down to where there is room for it
+            let y = from.1.max(low);
+            self.list.flat(round([from.0 - 3.5, from.1 - 3.5, 7.0, 7.0], 3.5), ink(TRAP, 1.0), HERE);
+            let line = [[from.0, from.1, x - 8.0 - from.0, 1.0], [x - 16.0, from.1, 1.0, y - from.1], [x - 16.0, y, 8.0, 1.0]];
+            let line = if y > from.1 { vec![[line[0][0], line[0][1], line[0][2] - 8.0, 1.0], line[1], line[2]] } else { vec![line[0]] };
+            self.list.flat(line.into_iter().flat_map(|r| round([r[0], r[1] - 0.5, r[2], r[3]], 0.0)).collect(), ink(TRAP, 0.45), HERE);
+            let how = self.words(&style(12.5, 400.0), how);
+            self.write(how, (x, y + 4.0), GRAY);
+            low = y + 32.0;
+            let (run, _) = self.words(&style(16.0, 400.0), text);
+            let (mut from, n) = (0, self.tree.runs[run].glyphs.len());
+            for k in 0..LINES {
+                // as many words as fit, or as much of one that is longer than a line
+                let (mut to, mut w, mut end) = (from, 0.0, None);
+                for (i, g) in self.tree.runs[run].glyphs.iter().enumerate().skip(from) {
+                    if g.c == ' ' {
+                        end = Some((i, w));
+                    }
+                    w += g.adv;
+                    if w > SIDE - 68.0 {
+                        break;
+                    }
+                    to = i + 1;
+                }
+                let (to, next) = match end.filter(|_| to < n) { Some((e, _)) => (e, e + 1), None => (to, to) };
+                if to == from {
+                    break;
+                }
+                let at = (x, low + 4.0);
+                self.trace(&Piece { run, from, to, wider: 0.0, at, w: SIDE, turn: 0 }, TRAP, told);
+                if k + 1 == LINES && next < n {
+                    let more = self.words(&style(16.0, 400.0), "…");
+                    self.write(more, (x, low + 24.0), TRAP);
+                    low += 20.0;
+                }
+                (from, low) = (next, low + 24.0);
+            }
+            low += 20.0;
+        }
+        (if notes.is_empty() { 0.0 } else { SIDE }, low)
     }
 
-    /// Words that are not to be read: how long each is.
-    fn bars(&mut self, text: &[(char, f32)], at: At, size: f32, turn: usize) {
-        let mut x = at.0;
-        for word in text.chunk_by(|a, b| a.0 != ' ' && b.0 != ' ') {
-            let w: f32 = word.iter().map(|g| g.1).sum();
-            if word[0].0 != ' ' {
-                self.list.flat(round([x, at.1 - size * 0.66, w, size * 0.72], 1.5), ink(TRAP, 0.85), (0, turn));
-            }
-            x += w;
+    fn head(&mut self, url: &str, when: &str, hidden: usize, plain: usize, rest: usize, side: f32) {
+        let (y, small) = (38.0 - HEAD, style(14.0, 400.0));
+        let name = self.words(&style(14.0, 700.0), "nakedeye");
+        self.write(name, (28.0, y), INK);
+        let url = url.strip_prefix("https://").unwrap_or(url).trim_end_matches('/');
+        let mut about: String = url.chars().take(80).collect();
+        about.push_str(if url.chars().count() > 80 { "…" } else { "" });
+        // (the day is enough)
+        about = [&*about, &when.split(' ').take(3).collect::<Vec<_>>().join(" ")].join("   ");
+        let about = self.words(&small, &about);
+        self.write(about, (28.0 + name.1 + 14.0, y), GRAY);
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let mut all = vec![];
+        if rest > 0 || hidden + plain == 0 {
+            let more = if hidden > 0 { "more " } else { "" };
+            all.push((GRAY, if rest == 0 { "Nothing hidden".into() } else { format!("{rest} {more}hidden piece{}", s(rest)) }));
         }
-    }
-
-    /// The strip above the page: whose picture this is, and what was found.
-    pub fn head(&mut self, url: &str, when: &str, removed: &[Removed], plain: usize) {
-        let bad = removed.iter().filter(|r| r.suspicious.is_some()).count() + plain;
-        let (big, small) = (Rc::new(Style { letter: 1.5, ..(*style("sans", 22.0, 700.0)).clone() }), style("mono", 12.5, 400.0));
-        let y = -HEAD;
-        self.list.flat(round([0.0, y, view_w(), HEAD], 0.0), ink(0x0a1626, 1.0), HERE);
-        self.list.flat(round([0.0, -1.0, view_w(), 1.0], 0.0), ink(BONE, 0.5), HERE);
-        // an eye
-        use crate::font::Seg::*;
-        let eye = |by: f32| vec![Move(22.0 + by, y + 36.0), Quad(46.0, y + 10.0 + by, 70.0 - by, y + 36.0), Quad(46.0, y + 62.0 - by, 22.0 + by, y + 36.0), Close];
-        self.list.push(Op::Shape { path: [eye(0.0), eye(2.5)].concat(), odd: true, ink: Ink::Flat(ink(BONE, 1.0)) }, HERE);
-        self.list.flat(round([40.0, y + 30.0, 12.0, 12.0], 6.0), ink(if bad > 0 { TRAP } else { BONE }, 1.0), HERE);
-        let name = self.words(&big, "NAKEDEYE X-RAY");
-        self.write(name, (88.0, y + 33.0), ink(BONE, 1.0), 2.5);
-        let mut url = url.to_string();
-        if url.chars().count() > 88 {
-            url = url.chars().take(87).chain(['…']).collect();
+        if plain > 0 {
+            all.push((TRAP, format!("{plain} note{} for AI in plain sight", s(plain))));
         }
-        let url = self.words(&small, &url);
-        self.write(url, (89.0, y + 54.0), ink(BONE, 0.75), 0.0);
-        let found = if bad == 0 { "NO TRAPS".into() } else { format!("{bad} TRAP{}", if bad == 1 { "" } else { "S" }) };
-        let found = self.words(&big, &found);
-        self.write(found, (view_w() - 24.0 - found.1, y + 33.0), ink(if bad > 0 { TRAP } else { BONE }, 1.0), 2.5);
-        let plain = if plain > 0 { format!(", {plain} in plain sight") } else { String::new() };
-        let more = self.words(&small, &format!("{} hidden piece{}{plain} · {when}", removed.len(), if removed.len() == 1 { "" } else { "s" }));
-        self.write(more, (view_w() - 24.0 - more.1, y + 54.0), ink(BONE, 0.75), 0.0);
+        if hidden > 0 {
+            all.push((TRAP, format!("{hidden} hidden note{} for AI", s(hidden))));
+        }
+        let mut x = view_w() + side - 28.0;
+        for (color, what) in all {
+            let word = self.words(&small, &what);
+            x -= word.1;
+            self.write(word, (x, y), INK);
+            x -= 17.0;
+            self.list.flat(round([x, y - 9.0, 8.0, 8.0], 4.0), ink(color, 1.0), HERE);
+            x -= 24.0;
+        }
     }
 }
