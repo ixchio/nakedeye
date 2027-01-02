@@ -576,7 +576,22 @@ impl Session {
         rt.set_loader(Names(web.clone()), Files(web.clone()));
         rt.set_max_stack_size(1 << 20);
         let d2 = deadline.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > d2.get())));
+        let raw: Rc<Cell<*mut rquickjs::qjs::JSContext>> = Rc::new(Cell::new(std::ptr::null_mut()));
+        let raw2 = raw.clone();
+        let busy = Cell::new(false);
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            if !raw2.get().is_null() && !busy.get() && std::env::var("NAKEDEYE_PROFILE").is_ok() {
+                busy.set(true);
+                let ctx = unsafe { Ctx::from_raw(std::ptr::NonNull::new(raw2.get()).unwrap()) };
+                if let Ok(f) = ctx.globals().get::<_, Function>("__stackfn") {
+                    if let Ok(s) = f.call::<_, String>(()) {
+                        eprintln!("STACK {}", s.replace('\n', " | "));
+                    }
+                }
+                busy.set(false);
+            }
+            Instant::now() > d2.get()
+        })));
         if std::env::var("NAKEDEYE_DEBUG").is_ok() {
             rt.set_host_promise_rejection_tracker(Some(Box::new(|_ctx, _p, reason, handled| {
                 if !handled {
@@ -588,6 +603,7 @@ impl Session {
         }
         use rquickjs::context::intrinsic::{Date, Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler, TypedArrays, WeakRef};
         let ctx = Context::custom::<(Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, Promise, WeakRef)>(&rt).ok()?;
+        ctx.with(|c| { raw.set(c.as_raw().as_ptr()); let _ = c.eval::<(), _>("globalThis.__stackfn = function () { var l = Error.stackTraceLimit; Error.stackTraceLimit = 60; var s = new Error().stack; Error.stackTraceLimit = l; return s; }"); });
         let s = Session { _rt: rt, ctx, deadline, web: web.clone() };
         let ok = s.ctx.with(|ctx| -> rquickjs::Result<()> {
             let g = ctx.globals();
@@ -701,7 +717,7 @@ impl Session {
         s.settle(5000);
         if std::env::var("NAKEDEYE_DEBUG").is_ok() {
             let e: String = s.ctx.with(|ctx| ctx.globals().get::<_, Function>("__errors").ok().and_then(|f| f.call::<_, String>(()).ok()).unwrap_or_default());
-            eprintln!("js errors: {}", e.chars().take(3000).collect::<String>());
+            eprintln!("js errors: {}", e.chars().take(14000).collect::<String>());
         }
         let out = s.outcome(ran, failed, skipped);
         if std::env::var("NAKEDEYE_DEBUG").is_ok() {
