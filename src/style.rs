@@ -128,7 +128,7 @@ pub fn rules<'a>(doc: &Doc, sheet: &'a Sheet, i: usize) -> Vec<&'a Rule> {
     let lists = id.into_iter().chain(classes).chain(sheet.by_tag.get(&n.tag)).chain([&sheet.any]);
     let mut out: Vec<&Rule> = lists.flatten().map(|&r| &sheet.rules[r]).filter(|r| matches(doc, i, &r.sel)).collect();
     out.sort_by_key(|r| (r.layer, r.sel.spec, r.order));
-    out.dedup_by_key(|r| r.order as u64 * 2 + (r.sel.pseudo != Pseudo::None) as u64);
+    out.dedup_by_key(|r| (r.order, r.sel.pseudo));
     out
 }
 
@@ -138,12 +138,20 @@ pub fn rules<'a>(doc: &Doc, sheet: &'a Sheet, i: usize) -> Vec<&'a Rule> {
 pub struct Vars {
     up: Option<Rc<Vars>>,
     own: Vec<(u64, Rc<str>)>,
+    /// whether any of its own stay with the element they are set on
+    alone: bool,
 }
 
 impl Vars {
-    fn get(&self, name: u64) -> Option<&Rc<str>> {
+    fn find(&self, name: u64, alone: bool) -> Option<&Rc<str>> {
         let mine = self.own.iter().rev().find(|(k, _)| *k == name).map(|(_, v)| v);
-        mine.or_else(|| self.up.as_ref()?.get(name)).filter(|v| &***v != "initial")
+        mine.or_else(|| self.up.as_ref().filter(|_| !alone)?.find(name, false))
+    }
+
+    fn get(&self, name: u64, sheet: &Sheet) -> Option<Rc<str>> {
+        let known = sheet.initial.get(&name);
+        let set = self.find(name, known.is_some_and(|p| p.alone)).filter(|v| &***v != "initial");
+        set.or(known.and_then(|p| p.initial.as_ref())).cloned()
     }
 
     /// The value with every var() replaced; None when one of them has nothing to stand for.
@@ -162,8 +170,7 @@ impl Vars {
                 None => (inner, None),
             };
             let name = css::hash(name.trim());
-            let got = self.get(name).or_else(|| sheet.initial.get(&name)).cloned();
-            let got = match got {
+            let got = match self.get(name, sheet) {
                 Some(g) if depth < 20 && g.contains("var(") => self.fill(&g, sheet, depth + 1).map(|s| s.into()),
                 got => got,
             };
@@ -197,8 +204,9 @@ pub fn declared(doc: &Doc, sheet: &Sheet, i: usize, which: Pseudo, rules: &[&Rul
 
     let mine: Vec<(u64, Rc<str>)> = all.iter().filter(|d| d.prop == "--").map(|d| (d.name, d.value.clone())).collect();
     let mut vars = up.clone();
-    if !mine.is_empty() {
-        let mut v = Vars { up: Some(up.clone()), own: mine };
+    if !mine.is_empty() || up.alone {
+        let alone = !sheet.initial.is_empty() && mine.iter().any(|(k, _)| sheet.initial.get(k).is_some_and(|p| p.alone));
+        let mut v = Vars { up: Some(up.clone()), own: mine, alone };
         for k in 0..v.own.len() {
             if v.own[k].1.contains("var(") {
                 v.own[k].1 = v.fill(&v.own[k].1, sheet, 0).map_or("initial".into(), |s| s.into());
@@ -359,6 +367,9 @@ pub struct Style {
     pub svg: Rc<Values>,
     pub vars: Rc<Vars>,
     pub rtl: bool,
+    pub even: bool, // lines of about the same length
+    pub apart: bool, // letters never join
+    pub tab: f32,
     // its own
     pub display: K,
     pub position: K,
@@ -417,6 +428,7 @@ pub struct Style {
     pub clip: Option<Rc<str>>,
     pub columns: (usize, Option<f32>),
     pub fixed_table: bool,
+    pub bare: bool, // a form field without the looks a browser gives it
     pub rem: f32,
 }
 
@@ -454,6 +466,9 @@ impl Style {
             svg: Rc::default(),
             vars: Rc::default(),
             rtl: false,
+            even: false,
+            apart: false,
+            tab: 8.0,
             display: K::Inline,
             position: K::Static,
             float: K::None,
@@ -511,6 +526,7 @@ impl Style {
             clip: None,
             columns: (0, None),
             fixed_table: false,
+            bare: false,
             rem: 16.0,
         }
     }
@@ -525,12 +541,20 @@ impl Style {
         s
     }
 
+    /// A box that no element asked for.
+    pub fn plain(&self, display: K) -> Style {
+        let mut s = self.child();
+        s.display = display;
+        s.settle();
+        s
+    }
+
     fn copy(&mut self, p: &str, f: &Style) {
         macro_rules! c {
             ($($n:pat => $($x:ident)+,)*) => { match p { $($n => { $(self.$x = f.$x.clone();)+ })* _ => {} } };
         }
         c! {
-            "inherited" => color size family weight italic line letter word align white breaks case visible marker inside gaps joined indent line_color line_kind line_w line_gap svg vars rtl,
+            "inherited" => color size family weight italic line letter word align white breaks case visible marker inside gaps joined indent line_color line_kind line_w line_gap svg vars rtl even apart tab,
             "color" | "-webkit-text-fill-color" => color,
             "font-size" => size,
             "font" => size family weight italic line,
@@ -592,7 +616,8 @@ impl Style {
     }
 
     pub fn units(&self) -> Units {
-        Units { em: self.size, rem: self.rem, line: self.line_px(self.size * 1.15) }
+        let code = ["mono", "courier", "consolas", "menlo", "code"].iter().any(|k| self.family.contains(k));
+        Units { em: self.size, rem: self.rem, line: self.line_px(self.size * 1.15), zero: self.size * if code { 0.6 } else { 0.556 } }
     }
 
     /// The height of a line, where `normal` is what the font asks for.
@@ -622,7 +647,7 @@ impl Style {
     }
 
     pub fn font_size(v: &str, parent: f32, rem: f32) -> Option<f32> {
-        match css::len(v, &Units { em: parent, rem, line: parent * 1.2 }) {
+        match css::len(v, &Units { em: parent, rem, line: parent * 1.2, zero: parent * 0.556 }) {
             Some(l) => l.at(Some(parent)),
             None => css::px(v, parent),
         }
@@ -795,13 +820,23 @@ impl Style {
             }
             "letter-spacing" => self.letter = len(v).map_or(self.letter, |l| l.or0(self.size)),
             "word-spacing" => self.word = len(v).map_or(self.word, |l| l.or0(self.size)),
-            "text-align" => self.align = kw(v.trim_start_matches("-webkit-").trim_start_matches("-moz-")).unwrap_or(self.align),
+            "text-align" => {
+                // (the old <center> also puts whole blocks in the middle)
+                let old = v.trim_start_matches("-webkit-").trim_start_matches("-moz-");
+                self.align = if old == "center" && old != v { K::Middle } else { kw(old).unwrap_or(self.align) };
+            }
             "text-transform" => set!(self.case, kw(v)),
             "text-indent" => set!(self.indent, css::words(v).first().and_then(|v| len(v))),
             "direction" => self.rtl = v == "rtl",
             "white-space" => set!(self.white, kw(css::words(v).first().unwrap_or(&""))),
             "white-space-collapse" if v.starts_with("preserve") => self.white = K::PreWrap,
+            "appearance" | "-webkit-appearance" | "-moz-appearance" => self.bare = v == "none",
+            "text-wrap-style" => self.even = v == "balance",
+            "tab-size" | "-moz-tab-size" => set!(self.tab, css::num(v)),
+            "font-variant-ligatures" => self.apart = v == "none" || v.contains("no-common"),
+            "font-feature-settings" if v.contains("liga") => self.apart = v.replace('\'', "\"").contains("\"liga\" 0"),
             "text-wrap" | "text-wrap-mode" => {
+                self.even = p == "text-wrap" && v.contains("balance");
                 if v == "nowrap" {
                     self.white = if self.keeps() { K::Pre } else { K::NoWrap };
                 } else if self.white == K::NoWrap {

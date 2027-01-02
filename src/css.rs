@@ -8,7 +8,7 @@ pub const VIEW_H: f32 = 800.0;
 /// What reading a page looks at,
 const READ: &str = "display visibility opacity font-size font color background background-color background-image position left top right bottom text-indent clip clip-path width height max-height max-width overflow transform content-visibility margin-left margin-top -webkit-text-fill-color filter z-index line-height background-clip -webkit-background-clip animation animation-name animation-fill-mode";
 /// and what a picture of it needs on top.
-const DRAW: &str = "margin margin-right margin-bottom margin-inline margin-inline-start margin-inline-end margin-block margin-block-start margin-block-end padding padding-left padding-top padding-right padding-bottom padding-inline padding-inline-start padding-inline-end padding-block padding-block-start padding-block-end inset inset-inline inset-inline-start inset-inline-end inset-block inset-block-start inset-block-end border border-top border-right border-bottom border-left border-inline border-inline-start border-inline-end border-block border-block-start border-block-end border-width border-style border-color border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-inline-width border-block-width border-inline-start-width border-inline-end-width border-block-start-width border-block-end-width border-inline-color border-block-color border-inline-start-color border-inline-end-color border-block-start-color border-block-end-color border-inline-style border-block-style border-radius border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius border-start-start-radius border-start-end-radius border-end-end-radius border-end-start-radius border-collapse border-spacing min-width min-height inline-size block-size max-inline-size max-block-size min-inline-size min-block-size box-sizing float clear flex flex-direction flex-wrap flex-flow flex-grow flex-shrink flex-basis justify-content justify-items justify-self align-items align-self align-content place-items place-content place-self order gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid grid-template grid-template-columns grid-template-rows grid-template-areas grid-auto-flow grid-auto-rows grid-auto-columns grid-area grid-row grid-column grid-row-start grid-row-end grid-column-start grid-column-end font-family font-weight font-style letter-spacing word-spacing text-align text-transform text-decoration text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness text-underline-offset white-space white-space-collapse text-wrap text-wrap-mode word-break overflow-wrap word-wrap vertical-align list-style list-style-type list-style-position list-style-image overflow-x overflow-y object-fit object-position aspect-ratio box-shadow background-size background-position background-position-x background-position-y background-repeat background-origin content text-overflow -webkit-line-clamp line-clamp translate scale rotate transform-origin fill stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray fill-rule clip-rule fill-opacity stroke-opacity stop-color stop-opacity text-anchor mask mask-image mask-size mask-position mask-repeat -webkit-mask -webkit-mask-image -webkit-mask-size -webkit-mask-position -webkit-mask-repeat columns column-count column-width all outline outline-color outline-style outline-width outline-offset table-layout text-shadow font-variation-settings font-stretch direction caption-side";
+const DRAW: &str = "margin margin-right margin-bottom margin-inline margin-inline-start margin-inline-end margin-block margin-block-start margin-block-end padding padding-left padding-top padding-right padding-bottom padding-inline padding-inline-start padding-inline-end padding-block padding-block-start padding-block-end inset inset-inline inset-inline-start inset-inline-end inset-block inset-block-start inset-block-end border border-top border-right border-bottom border-left border-inline border-inline-start border-inline-end border-block border-block-start border-block-end border-width border-style border-color border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-inline-width border-block-width border-inline-start-width border-inline-end-width border-block-start-width border-block-end-width border-inline-color border-block-color border-inline-start-color border-inline-end-color border-block-start-color border-block-end-color border-inline-style border-block-style border-radius border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius border-start-start-radius border-start-end-radius border-end-end-radius border-end-start-radius border-collapse border-spacing min-width min-height inline-size block-size max-inline-size max-block-size min-inline-size min-block-size box-sizing float clear flex flex-direction flex-wrap flex-flow flex-grow flex-shrink flex-basis justify-content justify-items justify-self align-items align-self align-content place-items place-content place-self order gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid grid-template grid-template-columns grid-template-rows grid-template-areas grid-auto-flow grid-auto-rows grid-auto-columns grid-area grid-row grid-column grid-row-start grid-row-end grid-column-start grid-column-end font-family font-weight font-style letter-spacing word-spacing text-align text-transform text-decoration text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness text-underline-offset white-space white-space-collapse text-wrap text-wrap-mode word-break overflow-wrap word-wrap vertical-align list-style list-style-type list-style-position list-style-image overflow-x overflow-y object-fit object-position aspect-ratio box-shadow background-size background-position background-position-x background-position-y background-repeat background-origin content text-overflow -webkit-line-clamp line-clamp translate scale rotate transform-origin fill stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray fill-rule clip-rule fill-opacity stroke-opacity stop-color stop-opacity text-anchor mask mask-image mask-size mask-position mask-repeat -webkit-mask -webkit-mask-image -webkit-mask-size -webkit-mask-position -webkit-mask-repeat columns column-count column-width all outline outline-color outline-style outline-width outline-offset table-layout text-shadow font-variation-settings font-stretch direction caption-side text-wrap-style appearance -webkit-appearance -moz-appearance font-variant-ligatures font-feature-settings tab-size -moz-tab-size";
 
 #[derive(Clone, Debug)]
 pub struct Decl {
@@ -76,6 +76,13 @@ pub struct Rule {
     pub layer: u16,
 }
 
+/// What a page says about one of its custom properties.
+pub struct Property {
+    pub initial: Option<Rc<str>>,
+    /// it isn't handed down to what is inside
+    pub alone: bool,
+}
+
 /// A font a page brings along.
 #[derive(Clone, Debug)]
 pub struct Face {
@@ -95,7 +102,7 @@ pub struct Sheet {
     pub any: Vec<usize>,
     /// how each animation ends, and the values custom properties start with
     pub ends: HashMap<String, Rc<Vec<Decl>>>,
-    pub initial: HashMap<u64, Rc<str>>,
+    pub initial: HashMap<u64, Property>,
     pub faces: Vec<Face>,
     imports: Vec<String>,
     /// for a picture: every property, and addresses made absolute
@@ -298,7 +305,7 @@ fn feature(f: &str) -> bool {
 }
 
 pub fn media_applies(q: &str) -> bool {
-    let q = q.to_ascii_lowercase();
+    let q = q.to_ascii_lowercase().replace(")and", ") and").replace(")or", ") or");
     q.trim().is_empty() || split(&q, b',').iter().any(|one| cond(one.strip_prefix("only ").unwrap_or(one), &feature))
 }
 
@@ -576,9 +583,21 @@ fn decl(d: &str, full: bool, base: Option<&Url>) -> Option<Decl> {
     let value = match base {
         Some(b) if v.contains("url(") => absolute(v, b).into(),
         _ if v.contains(['"', '\'']) || v.contains("url(") => v.into(),
-        _ => v.to_ascii_lowercase().into(),
+        _ => lower(v).into(),
     };
     Some(Decl { prop, name, value, important })
+}
+
+/// In small letters, except for the names of custom properties, where the case counts.
+fn lower(v: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(v.len()), v);
+    while let Some(a) = rest.find("--") {
+        let end = rest[a..].bytes().position(|c| !is_ident(c) && c != b'\\').map_or(rest.len(), |e| a + e);
+        out.push_str(&rest[..a].to_ascii_lowercase());
+        out.push_str(&rest[a..end]);
+        rest = &rest[end..];
+    }
+    out + &rest.to_ascii_lowercase()
 }
 
 /// The declarations of a style="" attribute or a rule.
@@ -678,9 +697,9 @@ impl Sheet {
                     false
                 }
                 "property" => {
-                    if let Some(v) = split(body, b';').iter().find_map(|d| d.strip_prefix("initial-value")?.trim_start().strip_prefix(':')) {
-                        self.initial.insert(hash(at[cut..].trim()), v.trim().into());
-                    }
+                    let say = |k: &str| split(body, b';').iter().find_map(|d| d.trim().strip_prefix(k)?.trim_start().strip_prefix(':').map(|v| v.trim()));
+                    let p = Property { initial: say("initial-value").map(|v| v.into()), alone: say("inherits") == Some("false") };
+                    self.initial.insert(hash(at[cut..].trim()), p);
                     false
                 }
                 _ if word.ends_with("keyframes") => {
@@ -865,6 +884,8 @@ pub struct Units {
     pub em: f32,
     pub rem: f32,
     pub line: f32,
+    /// the width of a zero
+    pub zero: f32,
 }
 
 enum Val {
@@ -1009,7 +1030,8 @@ impl Calc<'_> {
                 "px" => 1.0,
                 "em" => u.em,
                 "rem" => u.rem,
-                "ch" | "ex" => u.em * 0.5,
+                "ch" => u.zero,
+                "ex" => u.em * 0.5,
                 "lh" | "rlh" => u.line,
                 "pt" => 4.0 / 3.0,
                 "pc" => 16.0,
@@ -1077,7 +1099,7 @@ pub fn len(v: &str, u: &Units) -> Option<Len> {
 
 /// A plain number (or a percentage as a share), calculated where needed.
 pub fn num(v: &str) -> Option<f32> {
-    let mut c = Calc { s: v.trim(), i: 0, u: &Units { em: 16.0, rem: 16.0, line: 20.0 } };
+    let mut c = Calc { s: v.trim(), i: 0, u: &Units { em: 16.0, rem: 16.0, line: 20.0, zero: 9.0 } };
     match c.sum()? {
         Val::Num(n) => Some(n),
         Val::Len(Len::Fix(a, b)) if a == 0.0 => Some(b),
@@ -1100,7 +1122,7 @@ pub fn px(v: &str, parent: f32) -> Option<f32> {
         "smaller" => parent * 0.83,
         "larger" => parent * 1.2,
         _ => {
-            let u = Units { em: parent, rem: 16.0, line: parent * 1.2 };
+            let u = Units { em: parent, rem: 16.0, line: parent * 1.2, zero: parent * 0.56 };
             return match len(v, &u) {
                 Some(l) => l.at(Some(parent)),
                 None => num(v), // (old pages and loose scripts leave the unit out)

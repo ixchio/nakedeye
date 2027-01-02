@@ -2,10 +2,13 @@ mod brotli;
 pub mod css;
 pub mod font;
 pub mod guard;
+pub mod image;
+pub mod layout;
 pub mod page;
 pub mod parse;
 mod squeeze;
 pub mod style;
+pub mod text;
 pub mod weburl;
 
 /// Run the shield on raw HTML (plus any extra CSS) and return what an agent should read.

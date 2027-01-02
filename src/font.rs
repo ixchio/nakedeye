@@ -2,7 +2,7 @@
 // and ligatures (icon fonts are made of those). Any byte in them may be wrong: reading past the end
 // gives zeros.
 use crate::{brotli, squeeze};
-use std::{cell::{Cell, RefCell}, collections::HashMap, sync::OnceLock};
+use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, sync::OnceLock};
 
 /// A piece of an outline, with y growing downwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,11 +38,12 @@ struct Raw {
     parts: Vec<(usize, [f32; 6])>,
 }
 
+#[derive(Clone)]
 pub struct Font {
-    data: Vec<u8>,
+    data: Rc<Vec<u8>>,
     tables: Vec<([u8; 4], usize, usize)>,
-    ready: Vec<Raw>,
-    advances: Vec<f32>,
+    ready: Rc<Vec<Raw>>,
+    advances: Rc<Vec<f32>>,
     upem: f32,
     pub ascent: f32, // these in parts of the font size
     pub descent: f32,
@@ -72,10 +73,10 @@ const TAGS: &[u8] = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VO
 impl Font {
     pub fn load(d: &[u8]) -> Option<Font> {
         let mut f = Font {
-            data: vec![],
+            data: Rc::default(),
             tables: vec![],
-            ready: vec![],
-            advances: vec![],
+            ready: Rc::default(),
+            advances: Rc::default(),
             upem: 1000.0,
             ascent: 0.0,
             descent: 0.0,
@@ -95,18 +96,20 @@ impl Font {
         match d.get(..4)? {
             b"wOF2" => f.woff2(d)?,
             b"wOFF" => {
+                let mut data = vec![];
                 for k in 0..u16_(d, 12) {
                     let e = 44 + 20 * k;
                     let (at, packed, len) = (u32_(d, e + 4), u32_(d, e + 8), u32_(d, e + 12));
                     let t = d.get(at..at + packed)?;
-                    let start = f.data.len();
+                    let start = data.len();
                     if packed < len {
-                        f.data.extend(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(t, 32 << 20).ok()?);
+                        data.extend(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(t, 32 << 20).ok()?);
                     } else {
-                        f.data.extend(t);
+                        data.extend(t);
                     }
-                    f.tables.push((d.get(e..e + 4)?.try_into().ok()?, start, f.data.len()));
+                    f.tables.push((d.get(e..e + 4)?.try_into().ok()?, start, data.len()));
                 }
+                f.data = Rc::new(data);
             }
             tag => {
                 let base = if tag == b"ttcf" { u32_(d, 12) } else { 0 };
@@ -115,7 +118,7 @@ impl Font {
                     let at = u32_(d, e + 8).min(d.len());
                     f.tables.push((d.get(e..e + 4)?.try_into().ok()?, at, (at + u32_(d, e + 12)).min(d.len())));
                 }
-                f.data = d.to_vec();
+                f.data = Rc::new(d.to_vec());
             }
         }
         f.setup()?;
@@ -139,7 +142,7 @@ impl Font {
         }
         let line = (i16_(post, 8), i16_(post, 10));
         let hmtx = self.table(b"hmtx");
-        let advances = if self.advances.is_empty() { (0..u16_(hhea, 34).min(hmtx.len() / 4)).map(|k| u16_(hmtx, k * 4) as f32).collect() } else { std::mem::take(&mut self.advances) };
+        let advances = if self.advances.is_empty() { Rc::new((0..u16_(hhea, 34).min(hmtx.len() / 4)).map(|k| u16_(hmtx, k * 4) as f32).collect()) } else { self.advances.clone() };
 
         let cmap = self.table(b"cmap");
         let mut best = (0, 0, 0, false);
@@ -227,22 +230,23 @@ impl Font {
             sum += len;
         }
         let packed = d.get(at..at + u32_(d, 20))?;
-        self.data = brotli::unpack(packed, 64 << 20, words())?;
+        let data = brotli::unpack(packed, 64 << 20, words())?;
         for (tag, a, b, shaped) in list {
-            if self.data.len() < b {
+            if data.len() < b {
                 return None;
             }
             match &tag {
-                b"glyf" if shaped => self.ready = unshape(&self.data[a..b]),
+                b"glyf" if shaped => self.ready = Rc::new(unshape(&data[a..b])),
                 b"hmtx" if shaped => {
                     self.tables.push((tag, a, b));
                     // flags, then the advances of all glyphs that have their own
-                    let h = self.tables.iter().find(|t| t.0 == *b"hhea").map_or(0, |t| u16_(&self.data, t.1 + 34));
-                    self.advances = (0..h).map(|k| u16_(&self.data[a..b], 1 + 2 * k) as f32).collect();
+                    let h = self.tables.iter().find(|t| t.0 == *b"hhea").map_or(0, |t| u16_(&data, t.1 + 34));
+                    self.advances = Rc::new((0..h).map(|k| u16_(&data[a..b], 1 + 2 * k) as f32).collect());
                 }
                 _ => self.tables.push((tag, a, b)),
             }
         }
+        self.data = Rc::new(data);
         Some(())
     }
 
@@ -871,6 +875,7 @@ fn old_pair(d: &[u8], a: usize, b: usize) -> Option<f32> {
 // ---------- CFF ----------
 
 /// Outlines as PostScript fonts have them: small programs.
+#[derive(Clone)]
 struct Cff {
     glyphs: (usize, usize), // where the programs are listed, and how many there are
     shared: (usize, usize),
