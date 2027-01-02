@@ -1,11 +1,12 @@
 // The browser session: load pages, click, type, submit, go back.
 use nakedeye::css::Sheet;
 use crate::net::{Files, Net, Via, private_ip};
-use nakedeye::page::{self, Kind, Page};
+use nakedeye::page::{self, Kind, Page, Source};
 use nakedeye::weburl::{form_encode, Jar, Url};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,8 @@ pub struct Loaded {
     pub page: Page,
     pub offset: usize,
     pub _kind: String,
+    doc: page::Doc,
+    styles: Styles,
     sheet: Sheet,
     js: Option<crate::js::Session>,
     smuggled: Vec<String>,
@@ -221,11 +224,29 @@ impl Reach {
     }
 }
 
-/// The stylesheets a page links, as full addresses, and the style rules written in it.
-fn styles_of(doc: &page::Doc, u: &Url) -> (Vec<String>, String) {
-    let (links, inline) = page::stylesheets(doc);
-    let base = page::base_href(doc).and_then(|b| u.join(&b)).unwrap_or(u.clone());
-    (links.iter().filter_map(|l| base.join(l)).map(|x| x.to_string()).take(8).collect(), inline)
+/// Where the addresses in a page start from.
+fn base_of(doc: &page::Doc, u: &Url) -> Url {
+    page::base_href(doc).and_then(|b| u.join(&b)).unwrap_or(u.clone())
+}
+
+/// The style sheets a page links, as full addresses.
+fn links_of(doc: &page::Doc, u: &Url) -> Vec<String> {
+    let base = base_of(doc, u);
+    page::stylesheets(doc).iter().filter_map(|s| if let Source::Link(l) = s { Some(base.join(l)?.to_string()) } else { None }).take(MAX_SHEETS).collect()
+}
+
+const MAX_SHEETS: usize = 24;
+
+/// The text of every style sheet of a page with the address it came from, in the order they count.
+pub type Styles = Vec<(Url, Rc<str>)>;
+
+fn sheet_of(all: &Styles, page: Url, full: bool) -> Sheet {
+    let mut sheet = Sheet::default();
+    (sheet.full, sheet.page) = (full, Some(page));
+    for (u, text) in all {
+        sheet.add_from(text, u);
+    }
+    sheet
 }
 
 fn lang(tor: bool) -> Option<(&'static str, &'static str)> {
@@ -498,6 +519,8 @@ impl Browser {
         let low = ctype.to_ascii_lowercase();
         let is_html = low.contains("html") || (low.is_empty() && bytes.iter().take(512).any(|&b| b == b'<'));
         let mut sheet = Sheet::default();
+        let mut styles = vec![];
+        let mut kept = page::parse("");
         let mut session = None;
         let mut smuggled = vec![];
         let mut notes = vec![];
@@ -507,7 +530,7 @@ impl Browser {
             let files: crate::js::FileBox = std::rc::Rc::new(RefCell::new(Files::new(Arc::new(move |x: &str| r2.file(x)))));
             let mut doc = nakedeye::parse::parse(&decode(&bytes, &ctype));
             // the styles are needed in any case, so they can arrive while the scripts run
-            for x in if self.css { styles_of(&doc, &u).0 } else { vec![] } {
+            for x in if self.css { links_of(&doc, &u) } else { vec![] } {
                 files.borrow_mut().want(&x);
             }
             let mut before: Option<page::Doc> = None;
@@ -562,7 +585,8 @@ impl Browser {
                 b.scripted = true;
             }
             smuggled = doc.smuggled.clone();
-            sheet = self.sheet_for(&doc, &u, &files);
+            styles = self.styles_for(&doc, &u, &files);
+            sheet = sheet_of(&styles, base_of(&doc, &u), false);
             let styled = begun.elapsed();
             let after = page::render(&doc, &sheet);
             // scripts must never make a page worse: if they wiped most of the text, or hid nearly all of it,
@@ -571,22 +595,26 @@ impl Browser {
             let had = before.as_ref().map_or(0, page::words);
             let (wiped, hid) = (page::words(&doc) * 2 < had, after.text.len() * 7 < had);
             let served = before.filter(|_| wiped || hid).map(|b| {
-                let s = self.sheet_for(&b, &u, &files);
-                (page::render(&b, &s), s)
+                let all = self.styles_for(&b, &u, &files);
+                let s = sheet_of(&all, base_of(&b, &u), false);
+                (page::render(&b, &s), s, all, b)
             });
             if debug() {
-                eprintln!("js: text after scripts: {} bytes, as served: {:?}", after.text.len(), served.as_ref().map(|(p, _)| p.text.len()));
+                eprintln!("js: text after scripts: {} bytes, as served: {:?}", after.text.len(), served.as_ref().map(|s| s.0.text.len()));
                 let ms = |d: Duration| d.as_millis();
                 eprintln!("time: page {} ms ({} bytes, status {status}), scripts {} ms, styles {} ms, reading {} ms, all {} ms", ms(arrived), bytes.len(), ms(ran - arrived), ms(styled - ran), ms(begun.elapsed() - styled), ms(begun.elapsed()));
             }
             match served {
-                Some((original, s)) if after.text.len() * 2 < original.text.len() => {
-                    sheet = s;
+                Some((original, s, all, b)) if after.text.len() * 2 < original.text.len() => {
+                    (sheet, styles, kept) = (s, all, b);
                     session = None;
                     notes.push("[nakedeye] this page's scripts removed most of its text, so you see it as the server sent it".into());
                     original
                 }
-                _ => after,
+                _ => {
+                    kept = doc;
+                    after
+                }
             }
         } else if low.starts_with("text/") || low.contains("json") || low.contains("xml") || low.contains("javascript") {
             let t = decode(&bytes, &ctype);
@@ -600,24 +628,43 @@ impl Browser {
                 self.history.push(format!("{}{}", c.url, c.hash));
             }
         }
-        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, sheet, js: session, smuggled, notes });
+        self.cur = Some(Loaded { url: u, hash, status, page, offset: 0, _kind: ctype, doc: kept, styles, sheet, js: session, smuggled, notes });
         self.view()
     }
 
-    /// The page's style rules: the stylesheets it links (each fetched once) and its own <style>s.
-    fn sheet_for(&self, doc: &page::Doc, u: &Url, files: &crate::js::FileBox) -> Sheet {
-        let mut sheet = Sheet::default();
-        let (links, inline) = styles_of(doc, u);
+    /// The page's style sheets, each fetched once, with what they import.
+    fn styles_for(&self, doc: &page::Doc, u: &Url, files: &crate::js::FileBox) -> Styles {
+        let base = base_of(doc, u);
+        let mut out = vec![];
         if self.css {
-            links.iter().for_each(|x| files.borrow_mut().want(x));
-            for x in &links {
-                if let Some(b) = files.borrow_mut().take(x) {
-                    sheet.add_css(&String::from_utf8_lossy(b));
-                }
+            links_of(doc, u).iter().for_each(|x| files.borrow_mut().want(x));
+        }
+        for s in page::stylesheets(doc) {
+            match s {
+                Source::Link(l) => base.join(&l).into_iter().for_each(|x| self.fetch_sheet(x, files, 0, &mut out)),
+                Source::Text(t) => self.add_sheet(base.clone(), t.into(), files, 0, &mut out),
             }
         }
-        sheet.add_css(&inline);
-        sheet
+        out
+    }
+
+    fn fetch_sheet(&self, u: Url, files: &crate::js::FileBox, depth: u32, out: &mut Styles) {
+        if !self.css || depth > 3 || out.len() > MAX_SHEETS * 4 {
+            return;
+        }
+        let name = u.to_string();
+        files.borrow_mut().want(&name);
+        let text = files.borrow_mut().take(&name).map(|b| String::from_utf8_lossy(b).into());
+        if let Some(t) = text {
+            self.add_sheet(u, t, files, depth, out);
+        }
+    }
+
+    fn add_sheet(&self, u: Url, text: Rc<str>, files: &crate::js::FileBox, depth: u32, out: &mut Styles) {
+        for i in Sheet::imports(&text) {
+            u.join(&i).into_iter().for_each(|x| self.fetch_sheet(x, files, depth + 1, out));
+        }
+        out.push((u, text));
     }
 
     /// Where a script (or a scripted form) sent the page.
@@ -662,8 +709,17 @@ impl Browser {
         c.smuggled.extend(more);
         doc.smuggled = c.smuggled.clone();
         doc.scripted = true;
+        // scripts may have added or changed <style>s; what was linked stays as it came
+        let base = base_of(&doc, &c.url);
+        let own: Styles = page::stylesheets(&doc).into_iter().filter_map(|s| if let Source::Text(t) = s { Some((base.clone(), t.into())) } else { None }).collect();
+        if !own.iter().map(|s| &s.1).eq(c.styles.iter().filter(|s| s.0 == base).map(|s| &s.1)) {
+            c.styles.retain(|s| s.0 != base);
+            c.styles.extend(own);
+            c.sheet = sheet_of(&c.styles, base, false);
+        }
         let old = std::mem::take(&mut c.page.text);
         c.page = page::render(&doc, &c.sheet);
+        c.doc = doc;
         c.notes = dialog_notes(&out.dialogs);
         c.offset = 0;
         if c.page.text == old && c.notes.is_empty() {

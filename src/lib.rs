@@ -1,7 +1,11 @@
+mod brotli;
 pub mod css;
+pub mod font;
 pub mod guard;
 pub mod page;
 pub mod parse;
+mod squeeze;
+pub mod style;
 pub mod weburl;
 
 /// Run the shield on raw HTML (plus any extra CSS) and return what an agent should read.
@@ -9,7 +13,10 @@ pub fn shield_html(html: &str, extra_css: &str) -> page::Page {
     let doc = page::parse(html);
     let mut sheet = css::Sheet::default();
     sheet.add_css(extra_css);
-    let (_, inline) = page::stylesheets(&doc);
-    sheet.add_css(&inline);
+    for s in page::stylesheets(&doc) {
+        if let page::Source::Text(t) = s {
+            sheet.add_css(&t);
+        }
+    }
     page::render(&doc, &sheet)
 }
