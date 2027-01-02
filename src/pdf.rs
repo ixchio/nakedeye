@@ -263,12 +263,16 @@ impl Pdf<'_, '_> {
     }
 
     /// `seen`: whether they show, or are only there to be found.
-    fn letters(&mut self, run: usize, span: (usize, usize), wider: f32, at: (f32, f32), m: &Turn, seen: bool, out: &mut String) {
+    /// Writes letters, and tells where those that are little pictures go.
+    fn letters(&mut self, run: usize, span: (usize, usize), wider: f32, at: (f32, f32), m: &Turn, seen: bool, out: &mut String) -> Vec<Area> {
+        let mut pics = vec![];
         let r = &self.p.tree.runs[run];
         let (size, mut x) = (r.style.size.max(0.01), at.0);
         let all = r.glyphs.get(span.0..span.1).unwrap_or(&[]);
         for part in all.chunk_by(|a, b| a.face == b.face) {
             let t = self.p.tree.fonts.types.get(part[0].face as usize);
+            let drawn = seen && t.is_some_and(|t| t.font.colorful);
+            let seen = seen && !drawn;
             let (bold, slant) = t.map_or((false, false), |t| (t.bold && seen, t.slant));
             let (from, mut pen, mut line, mut font) = (x, x, String::from("<"), None);
             for g in part {
@@ -293,6 +297,10 @@ impl Pdf<'_, '_> {
                 pen += w as f32 * size / 1000.0 + r.style.letter;
             }
             let Some(f) = font else { continue };
+            if drawn {
+                let [top, low] = [at.1 - size * 1.2, at.1 + size * 0.4];
+                pics.push(raster::reach(&[Seg::Move(from, top), Seg::Line(x, top), Seg::Line(x, low), Seg::Line(from, low)], m, ALL));
+            }
             if bold {
                 put(out, &[size * zoom(m) / 28.0], "w 2 Tr");
             } else if !seen {
@@ -304,6 +312,7 @@ impl Pdf<'_, '_> {
             out.push_str(&line);
             out.push_str(if bold || !seen { ">]TJ ET 0 Tr\n" } else { ">]TJ ET\n" });
         }
+        pics
     }
 
     // ---------- what is on a sheet ----------
@@ -453,7 +462,9 @@ impl Pdf<'_, '_> {
                     if photo {
                         self.photo(here, i, seen, false, out);
                     } else if a > 0 {
-                        self.letters(*run, (*from, *to), *wider, *at, &m, true, out);
+                        for area in self.letters(*run, (*from, *to), *wider, *at, &m, true, out) {
+                            self.photo(here, i, area, false, out);
+                        }
                     }
                 }
                 _ => {}
@@ -475,8 +486,8 @@ impl Pdf<'_, '_> {
             for (n, (id, c, w)) in f.all.iter().enumerate() {
                 let path = match t {
                     _ if *c == ' ' => vec![],
-                    Some(t) if n > 0 => t.font.outline(*id as usize),
-                    // no font has this letter: an empty box
+                    Some(t) if n > 0 && !t.font.colorful => t.font.outline(*id as usize),
+                    // no font has this letter, or it's under a picture: an empty box
                     _ => {
                         let w = *w as f32 / 1000.0;
                         let corner = |d: f32| [(0.08 + d, -0.7 + d), (w - 0.08 - d, -0.7 + d), (w - 0.08 - d, -d), (0.08 + d, -d)];

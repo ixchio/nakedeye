@@ -32,11 +32,16 @@ impl Album {
 
     /// The picture at the size it is shown in.
     pub fn at(&self, url: &Rc<str>, w: usize, h: usize) -> Option<Rc<Bitmap>> {
+        self.made(url, w, h, self.data(url))
+    }
+
+    /// The same for a picture that isn't a file of the page.
+    pub fn made(&self, url: &Rc<str>, w: usize, h: usize, data: Option<Cow<'_, [u8]>>) -> Option<Rc<Bitmap>> {
         let key = (url.clone(), w, h);
         if let Some(b) = self.shown.borrow().get(&key) {
             return b.clone();
         }
-        let got = self.data(url).and_then(|d| if w * h > MOST { None } else { read(&d, w, h) }).map(Rc::new);
+        let got = data.and_then(|d| if w * h > MOST { None } else { read(&d, w, h) }).map(Rc::new);
         self.held.set(self.held.get() + w * h);
         let mut all = self.shown.borrow_mut();
         if self.held.get() > MOST {

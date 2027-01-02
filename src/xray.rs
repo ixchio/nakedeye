@@ -311,7 +311,8 @@ impl Painter<'_> {
                 let (dx, dy) = (gap(from.0, p[0], p[0] + w), gap(from.1, p[1], p[1] + h));
                 let mut cost = k as f32 * 60.0 + dx + dy * 1.3 + if dx + dy < 10.0 { 300.0 } else { 0.0 };
                 for t in near.iter().filter(|t| hit(t, &p)) {
-                    cost += ((t[0] + t[2]).min(p[0] + w) - t[0].max(p[0])) * ((t[1] + t[3]).min(p[1] + h) - t[1].max(p[1])) / 9.0;
+                    // (half covered looks worse than covered)
+                    cost += 150.0 + ((t[0] + t[2]).min(p[0] + w) - t[0].max(p[0])) * ((t[1] + t[3]).min(p[1] + h) - t[1].max(p[1])) / 9.0;
                 }
                 if cost < best.0 && !taken.iter().any(|t| hit(t, &p)) {
                     best = (cost, k, p);
