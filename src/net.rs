@@ -3,7 +3,7 @@
 // back: with a proxy set (Tor is one), a request goes through it or fails.
 use crate::h2::{self, Multi};
 use nakedeye::weburl::Url;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -66,7 +66,7 @@ fn direct(host: &str) -> bool {
 
 /// A socket that gives up at a set time. Where a thread listens on it all the time (HTTP/2), reading
 /// from it means taking what that has heard so far.
-pub struct Timed(pub TcpStream, pub Instant, pub Option<VecDeque<u8>>);
+pub struct Timed(pub TcpStream, pub Instant, pub Option<Vec<u8>>);
 
 impl Timed {
     fn left(&self) -> io::Result<Option<Duration>> {
@@ -86,7 +86,10 @@ pub fn bad(why: &'static str) -> io::Error {
 impl Read for Timed {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         if let Some(heard) = &mut self.2 {
-            return if heard.is_empty() { Err(io::ErrorKind::WouldBlock.into()) } else { heard.read(b) };
+            let n = heard.len().min(b.len());
+            b[..n].copy_from_slice(&heard[..n]);
+            heard.drain(..n);
+            return if n == 0 { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(n) };
         }
         self.0.set_read_timeout(self.left()?)?;
         self.0.read(b).map_err(|e| if e.kind() == io::ErrorKind::WouldBlock { late() } else { e })
@@ -450,7 +453,7 @@ pub struct Net {
     tls: tls::Setup,
     via: Option<Via>,
     idle: Mutex<Vec<(String, Instant, Link)>>,
-    ways: Mutex<HashMap<String, Way>>,
+    ways: Mutex<Vec<(String, Way)>>,
     news: Condvar,
     agent: &'static str,
 }
@@ -554,9 +557,9 @@ impl Net {
                         }
                     });
                     let mut ways = self.ways.lock().unwrap();
-                    ways.remove(&key);
+                    ways.retain(|w| w.0 != key);
                     self.news.notify_all();
-                    ways.insert(key.clone(), way?);
+                    ways.push((key.clone(), way?));
                 }
                 Way::Many(m) => {
                     if public && m.local {
@@ -575,7 +578,9 @@ impl Net {
                     tries += 1;
                     if tries > 1 {
                         // this site is better off without
-                        self.ways.lock().unwrap().insert(key.clone(), Way::Single(0));
+                        let mut ways = self.ways.lock().unwrap();
+                        ways.retain(|w| w.0 != key);
+                        ways.push((key.clone(), Way::Single(0)));
                     }
                 }
                 Way::Single(_) => {
@@ -595,8 +600,10 @@ impl Net {
                     let mut ask = ask.into_bytes();
                     ask.extend_from_slice(data);
                     let got = self.single(&key, u, via, &ask, method == "HEAD", end, cap, public);
-                    if let Some(Way::Single(busy)) = self.ways.lock().unwrap().get_mut(&key) {
-                        *busy = busy.saturating_sub(1);
+                    for (k, w) in self.ways.lock().unwrap().iter_mut() {
+                        if let Way::Single(busy) = w && *k == key {
+                            *busy = busy.saturating_sub(1);
+                        }
                     }
                     self.news.notify_all();
                     return got;
@@ -609,7 +616,7 @@ impl Net {
     fn way(&self, key: &str, two: bool, end: Instant) -> io::Result<Way> {
         let mut ways = self.ways.lock().unwrap();
         loop {
-            match ways.get_mut(key) {
+            match ways.iter_mut().find(|w| w.0 == key).map(|w| &mut w.1) {
                 Some(Way::Many(m)) if m.alive() => return Ok(Way::Many(m.clone())),
                 Some(Way::Single(busy)) if *busy < 10 => {
                     *busy += 1;
@@ -617,7 +624,8 @@ impl Net {
                 }
                 Some(Way::Many(_)) | None => {
                     let (way, mine) = if two { (Way::Opening, Way::Opening) } else { (Way::Single(1), Way::Single(0)) };
-                    ways.insert(key.to_string(), way);
+                    ways.retain(|w| w.0 != key);
+                    ways.push((key.to_string(), way));
                     return Ok(mine);
                 }
                 _ => {
