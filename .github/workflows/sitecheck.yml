@@ -13,10 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest,     target: aarch64-apple-darwin x86_64-apple-darwin }
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+          - { os: macos-latest, target: x86_64-apple-darwin, how: no-outliner, edit: "s/ -C llvm-args=-enable-machine-outliner=always//" }
+          - { os: macos-latest, target: x86_64-apple-darwin, how: no-subsections, edit: "s/subsections_via_symbols/align 4/" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, how: no-outliner, edit: "s/ -C llvm-args=-enable-machine-outliner=always//" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -27,19 +26,25 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - if: contains(matrix.target, 'musl')
-        run: (sudo apt-get update -q && sudo apt-get install -y -q musl-tools) > /dev/null
       - shell: bash
         run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t "$(echo ${{ matrix.target }} | tr ' ' ',')" 2>&1 | tail -1
       - shell: bash
         run: |
           sed -i.bak 's/^limit=2000000/limit=3000000/' scripts/build-small.sh
+          sed -i.bak "${{ matrix.edit }}" scripts/build-small.sh scripts/tune.py
           for t in ${{ matrix.target }}; do scripts/build-small.sh $t out/$t/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK" -A6; done
-          first=$(echo ${{ matrix.target }} | cut -d' ' -f1); cp out/$first/nakedeye out/nakedeye
       - shell: bash
         run: |
-          for b in out/*/nakedeye out/nakedeye; do
-            echo "== $b"; $b --version
-            $b https://pypi.org/project/requests/ > page.txt; head -c 200 page.txt; grep -qi requests page.txt
+          for b in out/*/nakedeye; do
+            echo "== ${{ matrix.how }} $b"; $b --version
+            $b https://pypi.org/project/requests/ > page.txt || { echo "== died: $?"; sleep 20; f=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips | head -1); python3 -c "
+          import json,sys
+          t=open(sys.argv[1]).read(); j=json.loads(t[t.index('\n'):])
+          print('== ', j.get('exception'), j.get('faultingThread'))
+          th=j['threads'][j['faultingThread']]
+          print([ (k, hex(v['value'])) for k,v in th.get('threadState',{}).items() if isinstance(v,dict) and 'value' in v])
+          for f in th['frames'][:30]: print('== frame', hex(f['imageOffset']), f.get('symbol'), j['usedImages'][f['imageIndex']].get('name'))
+          " "$f"; }
+            head -c 200 page.txt; grep -qi requests page.txt
             printf 'open https://pypi.org/project/requests/\nshot page.png\n' | $b | tail -2; ls -l page.png
           done
