@@ -355,20 +355,21 @@ impl Painter<'_> {
             things.extend(self.list.items.iter().filter(|i| matches!(i.op, Op::Shape { .. })).map(|i| self.flat(i.area)));
         }
         for (from, (up, down), ..) in &mut notes {
-            let (y, up, down) = (from.1, up.clamp(0.0, from.1), down.clamp(0.0, 200.0));
-            let all = [from.0 + 4.0, y - up - 4.0, view_w(), up + down + 8.0];
-            let near: Vec<&Rect> = things.iter().filter(|t| hit(t, &all)).collect();
-            let over = |y: f32| near.iter().filter(|t| t[1] < y + 4.0 && t[1] + t[3] > y - 4.0).count();
-            let (mut best, mut by) = (over(y), 2.0);
-            while best > 0 && by <= up.max(down) {
-                for (to, most) in [(y - by, up), (y + by, down)] {
-                    let n = over(to);
-                    if by <= most && n < best {
-                        (best, from.1) = (n, to);
-                    }
-                }
-                by += 2.0;
+            let (up, down) = (up.clamp(0.0, from.1).floor(), down.clamp(0.0, 200.0).floor());
+            let (top, rows) = (from.1 - up, (up + down) as usize + 1);
+            // (counted once for all rows: a page may have very many words)
+            let mut over = vec![0i32; rows + 1];
+            for t in things.iter().filter(|t| hit(t, &[from.0 + 4.0, top - 4.0, view_w(), up + down + 8.0])) {
+                let (a, b) = ((t[1] - 3.0 - top).max(0.0) as usize, (t[1] + t[3] + 4.0 - top).ceil().max(0.0) as usize);
+                over[a.min(rows)] += 1;
+                over[b.min(rows)] -= 1;
             }
+            let mut n = 0;
+            let crossed = over[..rows].iter().enumerate().map(|(k, o)| {
+                n += o;
+                (n, (k as i32 - up as i32).abs(), k)
+            });
+            from.1 = top + crossed.min().map_or(up, |c| c.2 as f32);
         }
         notes.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
         let (x, mut low) = (view_w() + 28.0, 0.0f32);
@@ -378,7 +379,9 @@ impl Painter<'_> {
             self.list.flat(round([from.0 - 3.5, from.1 - 3.5, 7.0, 7.0], 3.5), ink(TRAP, 1.0), HERE);
             let line = [[from.0, from.1, x - 8.0 - from.0, 1.0], [x - 16.0, from.1, 1.0, y - from.1], [x - 16.0, y, 8.0, 1.0]];
             let line = if y > from.1 { vec![[line[0][0], line[0][1], line[0][2] - 8.0, 1.0], line[1], line[2]] } else { vec![line[0]] };
-            self.list.flat(line.into_iter().flat_map(|r| round([r[0], r[1] - 0.5, r[2], r[3]], 0.0)).collect(), ink(TRAP, 0.45), HERE);
+            for r in line {
+                self.list.flat(round([r[0], r[1] - 0.5, r[2], r[3]], 0.0), ink(TRAP, 0.45), HERE);
+            }
             let how = self.words(&style(12.5, 400.0), how);
             self.write(how, (x, y + 4.0), GRAY);
             low = y + 32.0;
