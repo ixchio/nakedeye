@@ -866,13 +866,9 @@
     evaluate() { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; }, singleNodeValue: null }; }
     getSelection() { return this._sel || (this._sel = selection()); }
     execCommand() { return false; }
-    write() {
-      var h = Array.prototype.join.call(arguments, ""), s = this.currentScript, ns = live(build(__parse(h, 1)));
-      var p = s && s.parentNode ? s.parentNode : this.body || this.documentElement, ref = s && s.parentNode ? s.nextSibling : null;
-      ns.forEach(function (n) { p.insertBefore(n, ref); });
-    }
+    write() { written(unwritten + Array.prototype.join.call(arguments, ""), !this.currentScript); }
     writeln() { this.write(Array.prototype.join.call(arguments, "") + "\n"); }
-    open() { return this; } close() {}
+    open() { return this; } close() { written(unwritten, true); }
     get implementation() { return { createHTMLDocument: newDocument, createDocument: function () { return newDocument(); }, hasFeature: function () { return true; } }; }
   }
   var document = new Document();
@@ -884,6 +880,21 @@
     if (typeof title === "string") { var t = new Element("title"); t.textContent = title; hd.appendChild(t); }
     own(d, "location", { href: "about:blank", origin: "null", assign: noop, replace: noop, reload: noop, toString: function () { return "about:blank"; } });
     return d;
+  }
+
+  // what a script writes lands right behind it, one piece after the other; a piece with something open in
+  // it ("<table>") waits for the rest, or for the end of the script
+  var unwritten = "";
+  function written(h, all) {
+    var open = 0, s = document.currentScript;
+    unwritten = h;
+    h.replace(/<(\/?)([a-z][\w-]*)/gi, function (m, end, t) { open += end ? -1 : VOID.test(t.toLowerCase()) ? 0 : 1; });
+    if (!h || open > 0 && !all) return;
+    unwritten = "";
+    var ns = live(build(__parse(h, 1))), at = s && s.parentNode ? s : null, p = at ? at.parentNode : document.body || document.documentElement;
+    if (at && at._end && at._end.parentNode === p) at = at._end;
+    var ref = at ? at.nextSibling : null;
+    ns.forEach(function (n) { if (s) s._end = n; p.insertBefore(n, ref); });
   }
 
   // ---------------- what happens when elements join the page ----------------
@@ -906,7 +917,7 @@
     if (external || module) { byInjected[s._id] = s; injected.push([s._id, src, code, module]); return; }
     var prev = document.currentScript; document.currentScript = s;
     try { (0, eval)(code); } catch (x) { errors.push(errText(x)); }
-    document.currentScript = prev;
+    written(unwritten, true); document.currentScript = prev;
   }
   // pages wait for a stylesheet or preload to "load" before they draw; there is nothing to wait for here
   function linkLoad(l) {
@@ -1473,11 +1484,11 @@
     return JSON.stringify(now.concat(after));
   };
   G.__byId = function (id) { var r = null; if (document._id === id) return document; walk(document, function (e) { if (e._id === id) { r = e; return true; } }); return r; };
-  G.__begin = function (id) { document.currentScript = byInjected[id] || __byId(id); };
+  G.__begin = function (id) { written(unwritten, true); document.currentScript = byInjected[id] || __byId(id); };
   G.__injected = function () { if (!injected.length) return ""; var q = injected; injected = []; return JSON.stringify(q); };
-  G.__loaded = function (id, ok) { document.currentScript = null; var s = byInjected[id]; delete byInjected[id]; if (s) s.dispatchEvent(new Event(ok ? "load" : "error")); };
+  G.__loaded = function (id, ok) { written(unwritten, true); document.currentScript = null; var s = byInjected[id]; delete byInjected[id]; if (s) s.dispatchEvent(new Event(ok ? "load" : "error")); };
   G.__ready = function () {
-    document.currentScript = null;
+    written(unwritten, true); document.currentScript = null;
     document.readyState = "interactive";
     document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
     document.readyState = "complete";
