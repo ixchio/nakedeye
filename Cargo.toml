@@ -27,7 +27,7 @@ ring = { version = "0.17", default-features = false }
 libm = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-native-tls = { version = "0.2", default-features = false }
+native-tls = { version = "0.2", default-features = false, features = ["alpn"] }
 
 [build-dependencies]
 brotli = { version = "9.1.6", default-features = false, features = ["std"] }

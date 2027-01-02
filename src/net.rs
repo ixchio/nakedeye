@@ -1,8 +1,9 @@
-// A small HTTP client: HTTP/1.1 over rustls (Windows: schannel), kept-alive connections, gzip,
-// HTTP and SOCKS5 proxies, and one deadline for a whole exchange. It never falls back: with a
-// proxy set (Tor is one), a request goes through it or fails.
+// A small HTTP client: HTTP/1.1 and HTTP/2 (h2.rs) over rustls (Windows: schannel), kept-alive
+// connections, gzip, HTTP and SOCKS5 proxies, and one deadline for a whole exchange. It never falls
+// back: with a proxy set (Tor is one), a request goes through it or fails.
+use crate::h2::{self, Multi};
 use nakedeye::weburl::Url;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -63,8 +64,9 @@ fn direct(host: &str) -> bool {
     list.split(',').map(|e| e.trim().trim_start_matches("*.").trim_start_matches('.')).any(|e| e == "*" || (!e.is_empty() && (host == e || host.strip_suffix(e).is_some_and(|h| h.ends_with('.')))))
 }
 
-/// A socket that gives up at a set time.
-struct Timed(TcpStream, Instant);
+/// A socket that gives up at a set time. Where a thread listens on it all the time (HTTP/2), reading
+/// from it means taking what that has heard so far.
+pub struct Timed(pub TcpStream, pub Instant, pub Option<VecDeque<u8>>);
 
 impl Timed {
     fn left(&self) -> io::Result<Option<Duration>> {
@@ -73,16 +75,19 @@ impl Timed {
     }
 }
 
-fn late() -> io::Error {
+pub fn late() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "timed out")
 }
 
-fn bad(why: &'static str) -> io::Error {
+pub fn bad(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
 impl Read for Timed {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if let Some(heard) = &mut self.2 {
+            return if heard.is_empty() { Err(io::ErrorKind::WouldBlock.into()) } else { heard.read(b) };
+        }
         self.0.set_read_timeout(self.left()?)?;
         self.0.read(b).map_err(|e| if e.kind() == io::ErrorKind::WouldBlock { late() } else { e })
     }
@@ -99,7 +104,7 @@ impl Write for Timed {
 }
 
 #[cfg(not(windows))]
-mod tls {
+pub mod tls {
     use super::*;
     use rustls::SignatureScheme;
     use rustls::crypto::WebPkiSupportedAlgorithms;
@@ -107,7 +112,8 @@ mod tls {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, pem::PemObject};
     use webpki::ring as w;
     pub type Stream = rustls::StreamOwned<rustls::ClientConnection, Timed>;
-    pub type Setup = Arc<rustls::ClientConfig>;
+    /// the second one also offers HTTP/2
+    pub type Setup = [Arc<rustls::ClientConfig>; 2];
 
     #[derive(Debug)]
     struct NoKeys;
@@ -193,12 +199,14 @@ mod tls {
             .with_root_certificates(roots)
             .with_no_client_auth();
         c.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(c)
+        let mut two = c.clone();
+        two.alpn_protocols.insert(0, b"h2".to_vec());
+        [Arc::new(c), Arc::new(two)]
     }
 
-    pub fn start(setup: &Setup, host: &str, s: Timed) -> io::Result<Stream> {
+    pub fn start(setup: &Setup, two: bool, host: &str, s: Timed) -> io::Result<Stream> {
         let name = ServerName::try_from(host.to_string()).map_err(|_| bad("not a valid host name"))?;
-        let mut t = rustls::StreamOwned::new(rustls::ClientConnection::new(setup.clone(), name).map_err(io::Error::other)?, s);
+        let mut t = rustls::StreamOwned::new(rustls::ClientConnection::new(setup[two as usize].clone(), name).map_err(io::Error::other)?, s);
         while t.conn.is_handshaking() {
             t.conn.complete_io(&mut t.sock).map_err(told)?;
         }
@@ -226,14 +234,19 @@ mod tls {
     pub fn socket(s: &mut Stream) -> &mut Timed {
         &mut s.sock
     }
+
+    /// The server wants to go on with HTTP/2.
+    pub fn two(s: &Stream) -> bool {
+        s.conn.alpn_protocol() == Some(b"h2")
+    }
 }
 
 /// Windows: the system's own TLS (schannel) and certificate store, so no TLS code ships in the .exe
 #[cfg(windows)]
-mod tls {
+pub mod tls {
     use super::*;
     pub type Stream = native_tls::TlsStream<Timed>;
-    pub type Setup = Arc<native_tls::TlsConnector>;
+    pub type Setup = [Arc<native_tls::TlsConnector>; 2];
 
     pub fn setup() -> Setup {
         let mut b = native_tls::TlsConnector::builder();
@@ -244,11 +257,11 @@ mod tls {
                 }
             }
         }
-        Arc::new(b.build().expect("tls"))
+        [&["http/1.1"][..], &["h2", "http/1.1"]].map(|names| Arc::new(b.request_alpns(names).build().expect("tls")))
     }
 
-    pub fn start(setup: &Setup, host: &str, s: Timed) -> io::Result<Stream> {
-        setup.connect(host, s).map_err(|e| match e {
+    pub fn start(setup: &Setup, two: bool, host: &str, s: Timed) -> io::Result<Stream> {
+        setup[two as usize].connect(host, s).map_err(|e| match e {
             native_tls::HandshakeError::Failure(e) => io::Error::other(e.to_string()),
             native_tls::HandshakeError::WouldBlock(_) => io::ErrorKind::TimedOut.into(),
         })
@@ -256,6 +269,10 @@ mod tls {
 
     pub fn socket(s: &mut Stream) -> &mut Timed {
         s.get_mut()
+    }
+
+    pub fn two(s: &Stream) -> bool {
+        matches!(s.negotiated_alpn(), Ok(Some(name)) if name == b"h2")
     }
 }
 
@@ -420,22 +437,32 @@ pub fn gunzip(b: &[u8], cap: usize) -> Option<Vec<u8>> {
     Some(miniz_oxide::inflate::decompress_to_vec_with_limit(b.get(at..)?, cap).unwrap_or_else(|e| e.output))
 }
 
+/// How a site takes requests: one at a time on each of a few connections, or all on one (HTTP/2).
+enum Way {
+    /// somebody is finding out
+    Opening,
+    Single(usize),
+    Many(Arc<Multi>),
+}
+
 /// Where requests go out: one set of TLS rules, one proxy (or none), and the connections kept open.
 pub struct Net {
     tls: tls::Setup,
     via: Option<Via>,
     idle: Mutex<Vec<(String, Instant, Link)>>,
+    ways: Mutex<HashMap<String, Way>>,
+    news: Condvar,
     agent: &'static str,
 }
 
 impl Net {
     pub fn new(via: Option<Via>, agent: &'static str) -> Arc<Net> {
-        Arc::new(Net { tls: tls::setup(), via, idle: Default::default(), agent })
+        Arc::new(Net { tls: tls::setup(), via, idle: Default::default(), ways: Default::default(), news: Condvar::new(), agent })
     }
 
     /// The same rules through another proxy, with connections of its own.
     pub fn through(&self, via: Via, agent: &'static str) -> Arc<Net> {
-        Arc::new(Net { tls: self.tls.clone(), via: Some(via), idle: Default::default(), agent })
+        Arc::new(Net { tls: self.tls.clone(), via: Some(via), idle: Default::default(), ways: Default::default(), news: Condvar::new(), agent })
     }
 
     /// Connects by name or address. Also says whether that is on this machine or this network.
@@ -454,7 +481,7 @@ impl Net {
             match TcpStream::connect_timeout(a, some.max(Duration::from_millis(1))) {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
-                    return Ok((Timed(s, end), local));
+                    return Ok((Timed(s, end, None), local));
                 }
                 Err(e) => err = e,
             }
@@ -462,7 +489,7 @@ impl Net {
         Err(err)
     }
 
-    fn open(&self, u: &Url, via: Option<&Via>, end: Instant, public: bool) -> io::Result<Link> {
+    fn open(&self, u: &Url, via: Option<&Via>, two: bool, end: Instant, public: bool) -> io::Result<Link> {
         let secure = u.scheme == "https";
         let host = u.host_only();
         let port = u.host[u.host.rfind(']').unwrap_or(0)..].rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(if secure { 443 } else { 80 });
@@ -489,7 +516,7 @@ impl Net {
             let Wire::Plain(t) = l.wire else { return Err(bad("proxy")) };
             s = t;
         }
-        let wire = if secure { Wire::Tls(Box::new(tls::start(&self.tls, host, s)?)) } else { Wire::Plain(s) };
+        let wire = if secure { Wire::Tls(Box::new(tls::start(&self.tls, two, host, s)?)) } else { Wire::Plain(s) };
         Ok(Link { wire, buf: vec![], at: 0, local })
     }
 
@@ -502,45 +529,130 @@ impl Net {
         }
         let via = self.via.as_ref().filter(|v| v.tor || !direct(u.host_only()));
         let method = method.to_ascii_uppercase();
-        let mut ask = format!("{method} ");
-        if let Some(v) = via.filter(|v| !v.socks && u.scheme == "http") {
-            ask += &format!("{u} HTTP/1.1\r\n{}", login(v));
-        } else {
-            ask += &format!("{}{}{} HTTP/1.1\r\n", u.path, if u.query.is_some() { "?" } else { "" }, u.query.as_deref().unwrap_or(""));
+        let data = body.unwrap_or(&[]);
+        let long = data.len().to_string();
+        let mut fields = vec![("User-Agent", self.agent), ("Accept-Encoding", "gzip")];
+        fields.extend(head.iter().filter(|(k, v)| !k.bytes().chain(v.bytes()).any(|b| b < 32 && b != 9)));
+        fields.extend(body.map(|_| ("Content-Length", &*long)));
+        let path = [&*u.path, if u.query.is_some() { "?" } else { "" }, u.query.as_deref().unwrap_or("")].concat();
+
+        // (a long upload would have to wait for room in HTTP/2, which is not worth the trouble)
+        let two = u.scheme == "https" && data.len() < 60_000;
+        let mut key = u.origin();
+        if !two {
+            key.push(' ');
         }
-        ask += &format!("Host: {}\r\nUser-Agent: {}\r\nAccept-Encoding: gzip\r\n", u.host, self.agent);
-        for (k, v) in head {
-            if !k.bytes().chain(v.bytes()).any(|b| b < 32 && b != 9) {
-                ask += &format!("{k}: {v}\r\n");
+        let mut tries = 0;
+        loop {
+            match self.way(&key, two, end)? {
+                Way::Opening => {
+                    let way = self.open(u, via, true, end, public).and_then(|l| match l.wire {
+                        Wire::Tls(s) if tls::two(&s) => Multi::start(s, l.local).map(Way::Many),
+                        _ => {
+                            self.idle.lock().unwrap().push((key.clone(), Instant::now(), l));
+                            Ok(Way::Single(0))
+                        }
+                    });
+                    let mut ways = self.ways.lock().unwrap();
+                    ways.remove(&key);
+                    self.news.notify_all();
+                    ways.insert(key.clone(), way?);
+                }
+                Way::Many(m) => {
+                    if public && m.local {
+                        return Err(own_network());
+                    }
+                    let mut ask = vec![];
+                    for (k, v) in [(":method", &*method), (":authority", &u.host), (":scheme", "https"), (":path", &path)] {
+                        h2::field(&mut ask, k, v);
+                    }
+                    for (k, v) in &fields {
+                        h2::field(&mut ask, &k.to_ascii_lowercase(), v);
+                    }
+                    if let Some(r) = m.ask(&ask, data, end, cap)? {
+                        return Ok(r);
+                    }
+                    tries += 1;
+                    if tries > 1 {
+                        // this site is better off without
+                        self.ways.lock().unwrap().insert(key.clone(), Way::Single(0));
+                    }
+                }
+                Way::Single(_) => {
+                    let mut ask = [&*method, " "].concat();
+                    let mut login_first = String::new();
+                    if let Some(v) = via.filter(|v| !v.socks && u.scheme == "http") {
+                        ask += &u.to_string();
+                        login_first = login(v);
+                    } else {
+                        ask += &path;
+                    }
+                    ask += &[" HTTP/1.1\r\n", &login_first, "Host: ", &u.host, "\r\n"].concat();
+                    for (k, v) in &fields {
+                        ask += &[k, ": ", v, "\r\n"].concat();
+                    }
+                    ask += "\r\n";
+                    let mut ask = ask.into_bytes();
+                    ask.extend_from_slice(data);
+                    let got = self.single(&key, u, via, &ask, method == "HEAD", end, cap, public);
+                    if let Some(Way::Single(busy)) = self.ways.lock().unwrap().get_mut(&key) {
+                        *busy = busy.saturating_sub(1);
+                    }
+                    self.news.notify_all();
+                    return got;
+                }
             }
         }
-        if let Some(b) = body {
-            ask += &format!("Content-Length: {}\r\n", b.len());
-        }
-        ask += "\r\n";
-        let mut ask = ask.into_bytes();
-        ask.extend_from_slice(body.unwrap_or(&[]));
+    }
 
-        let key = u.origin();
+    /// Waits for a turn with this site. Opening: nobody knows yet whether it can do HTTP/2, so please find out.
+    fn way(&self, key: &str, two: bool, end: Instant) -> io::Result<Way> {
+        let mut ways = self.ways.lock().unwrap();
+        loop {
+            match ways.get_mut(key) {
+                Some(Way::Many(m)) if m.alive() => return Ok(Way::Many(m.clone())),
+                Some(Way::Single(busy)) if *busy < 10 => {
+                    *busy += 1;
+                    return Ok(Way::Single(0));
+                }
+                Some(Way::Many(_)) | None => {
+                    let (way, mine) = if two { (Way::Opening, Way::Opening) } else { (Way::Single(1), Way::Single(0)) };
+                    ways.insert(key.to_string(), way);
+                    return Ok(mine);
+                }
+                _ => {
+                    let left = end.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(late());
+                    }
+                    ways = self.news.wait_timeout(ways, left).unwrap().0;
+                }
+            }
+        }
+    }
+
+    /// One request and its answer with HTTP/1.1, on a kept connection if there is one.
+    #[allow(clippy::too_many_arguments)]
+    fn single(&self, key: &str, u: &Url, via: Option<&Via>, ask: &[u8], head_only: bool, end: Instant, cap: usize, public: bool) -> io::Result<Reply> {
         loop {
             let kept = {
                 let mut idle = self.idle.lock().unwrap();
                 idle.retain(|(_, since, _)| since.elapsed() < Duration::from_secs(20));
-                idle.iter().rposition(|(k, _, _)| *k == key).map(|i| idle.swap_remove(i).2)
+                idle.iter().rposition(|(k, _, _)| k == key).map(|i| idle.swap_remove(i).2)
             };
             let old = kept.is_some();
             let mut l = match kept {
                 // opened for an address you asked for yourself: no way in for a public page
                 Some(l) if public && l.local => return Err(own_network()),
                 Some(l) => l,
-                None => self.open(u, via, end, public)?,
+                None => self.open(u, via, false, end, public)?,
             };
             l.until(end);
-            let got = l.write(&ask).and_then(|_| l.answer(method == "HEAD", cap));
+            let got = l.write(ask).and_then(|_| l.answer(head_only, cap));
             match got {
                 Ok((r, keep)) => {
                     if keep && l.at == l.buf.len() {
-                        self.idle.lock().unwrap().push((key, Instant::now(), l));
+                        self.idle.lock().unwrap().push((key.to_string(), Instant::now(), l));
                     }
                     return Ok(r);
                 }
@@ -620,7 +732,8 @@ pub fn private_ip(ip: IpAddr) -> bool {
 
 // ---------- many at once ----------
 
-/// Keeps the number of requests under way reasonable: some per host, more over all.
+/// Keeps the number of requests under way reasonable: many per host, more over all. (How many of them a
+/// host gets at the same time is decided when it is known how it takes them.)
 #[derive(Default)]
 pub struct Gate(Mutex<HashMap<String, usize>>, Condvar);
 
@@ -628,7 +741,7 @@ impl Gate {
     pub fn pass<T>(&self, url: &str, f: impl FnOnce() -> T) -> T {
         let host = Url::parse(url).map(|u| u.host).unwrap_or_default();
         let mut busy = self.0.lock().unwrap();
-        while busy.values().sum::<usize>() >= 32 || *busy.get(&host).unwrap_or(&0) >= 10 {
+        while busy.values().sum::<usize>() >= 64 || *busy.get(&host).unwrap_or(&0) >= 40 {
             busy = self.1.wait(busy).unwrap();
         }
         *busy.entry(host.clone()).or_default() += 1;
