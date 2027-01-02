@@ -19,8 +19,10 @@ case "$target" in
     ;;
   *windows-msvc) flags="$flags -C target-feature=+crt-static" ;;
 esac
-# the script engine's internal self-checks cost 45 KB; tests and debug builds keep them
-RUSTFLAGS="$flags" cargo "+$nightly" build --release --locked --target "$target" --features rquickjs/disable-assertions \
+# the script engine's busiest functions are compiled for speed
+tuned=$("$(command -v python3 || command -v python)" scripts/tune.py "$target" target/tuned)
+# its internal self-checks cost 45 KB; tests and debug builds keep them
+RUSTFLAGS="$flags" cargo "+$nightly" build --release --locked --target "$target" --features rquickjs/disable-assertions --config "$tuned" \
   -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
 bin="target/$target/release/nakedeye"; [[ "$target" == *windows* ]] && bin="$bin.exe"
 size=$(wc -c < "$bin" | tr -d ' ')

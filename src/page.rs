@@ -30,7 +30,13 @@ pub struct Doc {
 
 pub fn parse(html: &str) -> Doc {
     let mut d = crate::parse::parse(html);
-    // strip characters a person can't see but a model reads, and keep what they spelled
+    clean(&mut d);
+    d
+}
+
+/// Strips characters a person can't see but a model reads, and keeps what they spelled. (Page scripts
+/// run before this: they compare the page with what they expect, to the letter.)
+pub fn clean(d: &mut Doc) {
     for n in d.nodes.iter_mut() {
         if !n.text.is_ascii() {
             let (t, m) = guard::strip_invisible(&n.text);
@@ -49,7 +55,6 @@ pub fn parse(html: &str) -> Doc {
             }
         }
     }
-    d
 }
 
 // ---------- selector matching ----------
@@ -298,6 +303,19 @@ pub fn text_of(doc: &Doc, i: usize) -> String {
     }
     go(doc, i, &mut s);
     collapse(&s)
+}
+
+/// How much text a page holds, shown or not.
+pub fn words(doc: &Doc) -> usize {
+    fn go(doc: &Doc, i: usize) -> usize {
+        let n = &doc.nodes[i];
+        match n.tag.as_str() {
+            "" => n.text.split_whitespace().map(|w| w.len() + 1).sum(),
+            "script" | "style" | "noscript" | "template" | "head" | "svg" | "#comment" => 0,
+            _ => n.children.iter().map(|&c| go(doc, c)).sum(),
+        }
+    }
+    go(doc, 0)
 }
 
 pub fn collapse(s: &str) -> String {

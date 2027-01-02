@@ -1,6 +1,6 @@
 name: site check
 
-# Temporary, on this branch only: where the time goes on the site-check list, and why some pages come out short.
+# Temporary, on this branch only: the released 0.4.1 and the build being worked on, on the same sites.
 on:
   push:
     branches: [real-sites]
@@ -9,6 +9,10 @@ permissions: {}
 
 jobs:
   sites:
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -18,5 +22,14 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - run: cargo build --release --locked
-      - run: python3 scripts/probe.py target/release/nakedeye
+      - name: get the released build and build this one
+        run: |
+          base="https://github.com/${{ github.repository }}/releases/download/v0.4.1"
+          curl -sSfLO "$base/nakedeye-linux-x86_64"
+          curl -sSfLO "$base/SHA256SUMS"
+          grep ' nakedeye-linux-x86_64$' SHA256SUMS | sha256sum -c
+          chmod +x nakedeye-linux-x86_64
+          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools time) > /dev/null
+          rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
+          scripts/build-small.sh x86_64-unknown-linux-musl out/nakedeye
+      - run: python3 scripts/bench_old_new.py nakedeye-linux-x86_64 out/nakedeye res ${{ matrix.share }} 6
