@@ -555,12 +555,16 @@ impl Session {
         let limit = from + virtual_ms as f64;
         let (begun, mut heard, patience) = (Instant::now(), Instant::now(), Duration::from_secs(self.web.patience));
         let (mut seen, mut ticks, mut last) = (0.0, 0, (0, 0));
+        if debug() {
+            eprintln!("settle: {}", crate::browser::clock());
+        }
         for _ in 0..1500 {
             if debug() {
                 let (n, at) = self.ctx.with(|ctx| (ctx.eval::<f64, _>("__shown()").unwrap_or(0.0), ctx.eval::<f64, _>("performance.now()").unwrap_or(0.0)));
                 ticks += 1;
                 if n != seen {
                     seen = n;
+                    eprintln!("shown: {} {n}", crate::browser::clock());
                     last = (begun.elapsed().as_millis() as u64, (at - from) as i64);
                 }
             }

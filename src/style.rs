@@ -265,7 +265,8 @@ macro_rules! words {
         /// Every keyword a property here can have.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum K { $($id),* }
-        const WORDS: &[(&str, K)] = &[$(($s, K::$id)),*];
+        const ALL: &[K] = &[$(K::$id),*];
+        const WORDS: &str = concat!($($s, " "),*);
     };
 }
 
@@ -294,7 +295,7 @@ words! {
 }
 
 pub fn kw(v: &str) -> Option<K> {
-    WORDS.iter().find(|(s, _)| *s == v).map(|(_, k)| *k)
+    WORDS.split(' ').position(|s| s == v).and_then(|k| ALL.get(k).copied())
 }
 
 // ---------- the look of one element ----------
