@@ -125,7 +125,8 @@ impl<'a> Maker<'a> {
             self.put(e, 11, JS_TRUE);
         }
         // what is in a template lives in .content, outside the page, as in a browser
-        let host = if template && !shadow { self.node(None, 11, self.kit[3], JS_NULL, 0) } else { e };
+        // (place -1 tells it from other fragments)
+        let host = if template && !shadow { self.node(None, 11, self.kit[3], JS_NULL, usize::MAX) } else { e };
         let mut kids = Vec::new();
         if depth < 400 {
             // raw text elements keep their text as one child

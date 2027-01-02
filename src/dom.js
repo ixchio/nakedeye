@@ -10,11 +10,13 @@
   var ids = 0, frames = 0, timers = [], timerSeq = 0, dialogs = [], navTo = null, errors = [];
   // injected: scripts added by scripts, waiting for the host to fetch them. registry: custom elements.
   var FACES = Object.create(null), DRAWN = Object.create(null); // what an html element and a part of a drawing can do, by tag
-  var injected = [], byInjected = {}, registry = {}, defined = {}, upgrading = null, creating = null;
+  var injected = [], byInjected = {}, registry = { __proto__: null }, owned = false, defined = {}, upgrading = null, creating = null;
   var VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
   var UNSEEN = { script: 1, style: 1, link: 1, meta: 1, iframe: 1, img: 1, noscript: 1, template: 1 };
+  var hasOwn = Object.prototype.hasOwnProperty;
   var RAW = /^(script|style|xmp|noscript|iframe|noembed|noframes)$/;
 
+  function hide(o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false }); }
   function esc(s, attr) {
     s = String(s).replace(/&/g, "&amp;");
     return attr ? s.replace(/"/g, "&quot;") : s.replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -25,63 +27,113 @@
   // ---------------- events ----------------
   class Event {
     constructor(type, o) {
+      if (!arguments.length) throw new TypeError("1 argument required, but only 0 present.");
       o = o || {};
-      this.type = type; this.bubbles = !!o.bubbles; this.cancelable = !!o.cancelable;
-      this.defaultPrevented = false; this.target = null; this.currentTarget = null;
-      this._stop = false; this.detail = o.detail; this.timeStamp = CLOCK; this.isTrusted = false;
-      this.key = o.key || ""; this.button = 0; this.composed = !!o.composed;
-      for (var k in o) if (!(k in this)) this[k] = o[k];
+      this.type = String(type); this.bubbles = !!o.bubbles; this.cancelable = !!o.cancelable; this.composed = !!o.composed;
+      this.defaultPrevented = false; this.target = this.currentTarget = null; this.eventPhase = 0;
+      this.timeStamp = CLOCK; this.isTrusted = false; this._path = [];
     }
     get srcElement() { return this.target; }
     get returnValue() { return !this.defaultPrevented; } set returnValue(v) { if (v === false) this.preventDefault(); }
-    get cancelBubble() { return this._stop; } set cancelBubble(v) { if (v) this._stop = true; }
-    preventDefault() { if (this.cancelable !== false) this.defaultPrevented = true; }
+    get cancelBubble() { return !!this._stop; } set cancelBubble(v) { if (v) this._stop = true; }
+    preventDefault() { if (this.cancelable && !this._passive) this.defaultPrevented = true; }
     stopPropagation() { this._stop = true; }
-    stopImmediatePropagation() { this._stop = true; this._imm = true; }
-    composedPath() { var p = [], n = this.target; while (n) { p.push(n); n = n.parentNode; } p.push(G); return p; }
-    initEvent(t, b, c) { this.type = t; this.bubbles = b; this.cancelable = c; }
+    stopImmediatePropagation() { this._stop = this._imm = true; }
+    composedPath() { return this._path.map(function (p) { return p[0]; }); }
+    initEvent(t, b, c) { this.type = String(t); this.bubbles = !!b; this.cancelable = !!c; }
   }
-  ["UI", "Mouse", "Keyboard"].forEach(function (k) { Event.prototype["init" + k + "Event"] = Event.prototype.initEvent; });
-  class CustomEvent extends Event { initCustomEvent(t, b, c, d) { this.initEvent(t, b, c); this.detail = d; } }
-  class Target {
+  // the kinds: name, what it builds on, its own fields (# a number, ? yes or no, ! anything or null, else text)
+  var EVENTS = { "": Event };
+  ("Custom  detail!|UI  view! detail# which#|Mouse UI screenX# screenY# clientX# clientY# movementX# movementY# button# buttons# ctrlKey? shiftKey? altKey? metaKey? relatedTarget!|" +
+    "Pointer Mouse pointerId# width#1 height#1 pressure# pointerType isPrimary?|Wheel Mouse deltaX# deltaY# deltaZ# deltaMode#|Drag Mouse dataTransfer!|" +
+    "Keyboard UI key code location# repeat? isComposing? charCode# keyCode# ctrlKey? shiftKey? altKey? metaKey?|Focus UI relatedTarget!|Input UI data! inputType isComposing? dataTransfer!|Composition UI data|" +
+    "Touch UI touches! targetTouches! changedTouches! ctrlKey? shiftKey? altKey? metaKey?|Submit  submitter!|PopState  state!|HashChange  oldURL newURL|Error  message filename lineno# colno# error!|" +
+    "Message  data! origin lastEventId source! ports!|Progress  lengthComputable? loaded# total#|Close  code# reason wasClean?|PageTransition  persisted?|Storage  key! oldValue! newValue! url storageArea!|" +
+    "Animation  animationName elapsedTime# pseudoElement|Transition  propertyName elapsedTime# pseudoElement|Clipboard  clipboardData!|PromiseRejection  promise! reason!|MediaQueryList  media matches?|" +
+    "Toggle  oldState newState|Command  command source!|FormData  formData!|Track  track!|BeforeUnload |SecurityPolicyViolation  blockedURI violatedDirective|DeviceMotion |DeviceOrientation "
+  ).split("|").forEach(function (l) {
+    var p = l.split(" "), n = p[0] + "Event", own = p.slice(2).map(function (x) {
+      var m = /(\w+)([#?!]?)(\d*)/.exec(x);
+      return [m[1], m[2] === "#" ? +m[3] : m[2] === "?" ? false : m[2] === "!" ? null : ""];
+    });
+    EVENTS[p[0]] = class extends EVENTS[p[1]] {
+      constructor(t, o) {
+        super(...arguments);
+        for (var i = 0; i < own.length; i++) { var k = own[i][0], v = o && o[k]; this[k] = v === undefined ? own[i][1] : v; }
+      }
+    };
+    hide(EVENTS[p[0]], "name", n);
+  });
+  ["x", "page", "offset", "layer"].forEach(function (k, i) {
+    ["X", "Y"].forEach(function (d) { Object.defineProperty(EVENTS.Mouse.prototype, i ? k + d : d.toLowerCase(), { configurable: true, get: function () { return this["client" + d]; } }); });
+  });
+  EVENTS.Mouse.prototype.getModifierState = EVENTS.Keyboard.prototype.getModifierState = function (k) { return !!this[k.replace("Control", "Ctrl").toLowerCase() + "Key"]; };
+  ["UI", "Mouse", "Keyboard", "Custom"].forEach(function (k) {
+    EVENTS[k].prototype["init" + k + "Event"] = function (t, b, c, d) { this.initEvent(t, b, c); if (k === "Custom") this.detail = d; };
+  });
+  // an event of the browser's own
+  var UP = { bubbles: true, composed: true }, ASK = { bubbles: true, cancelable: true, composed: true };
+  function send(x, type, o, kind) { var e = new EVENTS[kind || ""](type, o); e.isTrusted = true; return x.dispatchEvent(e); }
+  function early(o) { return !!(o && (o === true || o.capture)); }
+  // (bare calls mean the window)
+  class EventTarget {
     addEventListener(t, f, o) {
-      if (!f) return;
-      var L = this._l || (this._l = {}), self = this;
-      (L[t] || (L[t] = [])).push({ f: f, once: o && o.once });
-      if (o && o.signal) o.signal.addEventListener("abort", function () { self.removeEventListener(t, f); });
+      var self = this || G, L = self._l || (self._l = { __proto__: null }), c = early(o), s = o && o.signal;
+      if (!f || s && s.aborted) return;
+      L = L[t] || (L[t] = []);
+      if (L.some(function (x) { return x.f === f && x.c === c; })) return;
+      L.push({ f: f, c: c, once: o && o.once, quiet: o && o.passive });
+      if (s) s.addEventListener("abort", function () { self.removeEventListener(t, f, c); });
     }
-    removeEventListener(t, f) {
-      var L = this._l && this._l[t];
-      if (L) this._l[t] = L.filter(function (x) { return x.f !== f; });
-    }
-    _fire(e) {
-      var L = this._l && this._l[e.type];
-      var h = this["on" + e.type];
-      e.currentTarget = this;
-      if (typeof h !== "function" && this.getAttribute) {
-        var code = this.getAttribute("on" + e.type);
-        if (code) { try { h = new Function("event", code); } catch (x) { errors.push(String(x)); } }
-      }
-      if (typeof h === "function" && call(h, this, e) === false) e.preventDefault();
-      if (!L) return;
-      L = L.slice();
-      for (var i = 0; i < L.length && !e._imm; i++) {
-        if (L[i].once) this.removeEventListener(e.type, L[i].f);
-        var f = L[i].f;
-        call(typeof f === "function" ? f : f.handleEvent, typeof f === "function" ? this : f, e);
-      }
+    removeEventListener(t, f, o) {
+      var self = this || G, L = self._l, c = early(o);
+      if (L && L[t]) L[t] = L[t].filter(function (x) { return x.f !== f || x.c !== c || !(x.gone = true); });
     }
     dispatchEvent(e) {
-      e.target = this;
-      var path = [], n = this;
-      while (n) { path.push(n); n = n.parentNode; }
-      if (path[path.length - 1] === document) path.push(G);
-      for (var i = 0; i < path.length; i++) {
-        path[i]._fire(e);
-        if (e._stop || (!e.bubbles && i === 0)) break;
+      var self = this || G, path = [], n = self, t = self, up, i;
+      if (!(e instanceof Event)) throw new TypeError("parameter 1 is not of type 'Event'.");
+      if (e.eventPhase || !e.type) throw new DOMException("The event is already being dispatched.", "InvalidStateError");
+      // from the inside of a shadow tree an event goes on at its element, which then counts as the target
+      for (; n; n = up) {
+        path.push([n, t]);
+        up = n.parentNode;
+        if (n === document) up = e.type === "load" ? null : G;
+        else if (n.nodeType === 11 && up) { if (n === self.getRootNode() && !e.composed) break; if (n === t.getRootNode()) t = up; }
+        else if (up && up._sr) up = n.assignedSlot || up;
       }
+      var was = G.event; G.event = e;
+      e._path = path; e.target = self;
+      for (i = path.length; i-- && !e._stop;) if (path[i][0]._l) fire(path[i], e, true);
+      for (i = 0; i < path.length && !e._stop; i++) if (!i || e.bubbles || path[i][0] === path[i][1]) fire(path[i], e, false);
+      G.event = was;
+      e._path = []; e._stop = e._imm = false; e.currentTarget = null; e.eventPhase = 0;
       return !e.defaultPrevented;
     }
+  }
+  function fire(at, e, c) {
+    var x = at[0], k = e.type, L = x._l && x._l[k], h;
+    e.currentTarget = x; e.target = at[1]; e.eventPhase = x === at[1] ? 2 : c ? 1 : 3;
+    // what an attribute says to do, unless a script has given something else: that has its place in the list
+    if (!c && !(L && L.some(function (l) { return !l.f; })) && (h = handler(x, k))) run(h);
+    if (L) L.slice().forEach(function (l) {
+      if (l.c !== c || l.gone || e._imm) return;
+      if (l.once) x.removeEventListener(k, l.f, c);
+      e._passive = l.quiet;
+      if (!l.f) { if ((h = handler(x, k))) run(h); }
+      else if (typeof l.f === "function") call(l.f, x, e);
+      else call(l.f.handleEvent, l.f, e);
+      e._passive = false;
+    });
+    function run(h) { if (call(h, x, e) === false) e.preventDefault(); }
+  }
+  // what there is at x.onclick and its kind: a function that a script put there, or what the attribute says
+  function handler(x, k) {
+    var o = x._on && x._on[k], code = x._a ? raw(x, "on" + k) : null, f = null;
+    if (o && o.code === code) return o.f;
+    if (code === null) return (o = Object.getOwnPropertyDescriptor(x, "on" + k)) && o.value || null;
+    try { f = new Function("event", "with(document)with(this.form||{})with(this){" + code + "\n}"); } catch (e) { errors.push(String(e)); }
+    (x._on || (x._on = {}))[k] = { code: code, f: f };
+    return f;
   }
   function call(f, self, a) {
     try { return f.call(self, a); } catch (x) { errors.push(errText(x)); }
@@ -148,6 +200,7 @@
     }
     edits++;
     if (watchers.length) tell("childList", p, many || [c], null, k[start - 1], ref);
+    if (p._sr) (many || [c]).forEach(function (x) { refill(p._sr, slotOf(x)); });
     if (__up(p, null) === document) for (j = 0; j < n; j++) joined(many ? many[j] : c);
     return c;
   }
@@ -158,6 +211,7 @@
     c.parentNode = null;
     if (p._e && c.nodeType === 1) p._e.splice(p._e.indexOf(c), 1);
     if (watchers.length) tell("childList", p, null, [c], k[i - 1], k[i]);
+    if (p._sr) refill(p._sr, slotOf(c));
     return c;
   }
   function clear(p) { var old = empty(p); if (watchers.length && old.length) tell("childList", p, null, old); }
@@ -165,31 +219,44 @@
   // elements, texts and comments are made by the host, with what every node has as fields of its own
   function text(d) { return __blank(Text.prototype, 3, ++ids, String(d), NONE); }
   function comment(d) { return __blank(Comment.prototype, 8, ++ids, String(d), NONE); }
+  // What several kinds have in common. Each has it as its own, as in a browser: pages take it from there, or
+  // put something else in its place, kind by kind.
+  function mix(C, M) {
+    Object.getOwnPropertyNames(M.prototype).forEach(function (k) { if (!hasOwn.call(C.prototype, k)) Object.defineProperty(C.prototype, k, Object.getOwnPropertyDescriptor(M.prototype, k)); });
+  }
+  // which slot of its element's shadow root a node goes into, by name
+  function slotOf(n) { return n.nodeType === 1 && raw(n, "slot") || ""; }
+  // (told once, after the script that changed it)
+  var refilled = [];
+  function refill(r, k) { var s = slotIn(r, k); if (s && refilled.indexOf(s) < 0) { if (!refilled.length) Promise.resolve().then(function () { var q = refilled; refilled = []; q.forEach(function (s) { send(s, "slotchange", { bubbles: true }); }); }); refilled.push(s); } }
+  function slotIn(r, k) { return find(r, [["slot", 0, 0, 0, function (e) { return (raw(e, "name") || "") === k; }]], 1); }
+  class Child {
+    get assignedSlot() { var r = this.parentNode && this.parentNode._sr; return r ? slotIn(r, slotOf(this)) : null; }
+    get nextElementSibling() { var n = this.nextSibling; while (n && n.nodeType !== 1) n = n.nextSibling; return n; }
+    get previousElementSibling() { var n = this.previousSibling; while (n && n.nodeType !== 1) n = n.previousSibling; return n; }
+    remove() { if (this.parentNode) take(this.parentNode, this); }
+    before() { var p = this.parentNode; if (p) puts(p, arguments, this); }
+    after() { var p = this.parentNode; if (p) puts(p, arguments, this.nextSibling); }
+    replaceWith() { var p = this.parentNode; if (!p) return; puts(p, arguments, this); if (Array.prototype.indexOf.call(arguments, this) < 0) take(p, this); }
+  }
   class Node {
+    nodeType; parentNode = null; _id = ++ids; _i = 0; childNodes = [];
+    constructor(t) { this.nodeType = t; }
     get nodeName() { var t = this.nodeType; return t === 1 ? this.tagName : t === 3 ? "#text" : t === 8 ? "#comment" : t === 9 ? "#document" : "#document-fragment"; }
     get parentElement() { var p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
     get firstChild() { return this.childNodes[0] || null; }
     get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
-    get nextElementSibling() { var n = this.nextSibling; while (n && n.nodeType !== 1) n = n.nextSibling; return n; }
-    get previousElementSibling() { var n = this.previousSibling; while (n && n.nodeType !== 1) n = n.previousSibling; return n; }
     get nextSibling() { return beside(this, 1); }
     get previousSibling() { return beside(this, -1); }
     get ownerDocument() { return this.nodeType === 9 ? null : document; }
     get isConnected() { return __up(this, null) === document; }
-    getRootNode(o) { var n = this; while (n.parentNode && !(n.mode && !(o && o.composed))) n = n.parentNode; return n; }
+    getRootNode(o) { var n = this; while (n.parentNode && !(n.nodeType === 11 && !(o && o.composed))) n = n.parentNode; return n; }
     hasChildNodes() { return this.childNodes.length > 0; }
     contains(o) { return !!o && __up(o, this) === this; }
     appendChild(c) { return put(this, c, null); }
     insertBefore(c, ref) { return put(this, c, ref); }
     removeChild(c) { return take(this, c); }
     replaceChild(n, o) { put(this, n, o); return take(this, o); }
-    remove() { if (this.parentNode) take(this.parentNode, this); }
-    before() { var p = this.parentNode; if (p) puts(p, arguments, this); }
-    after() { var p = this.parentNode; if (p) puts(p, arguments, this.nextSibling); }
-    replaceWith() { var p = this.parentNode; if (!p) return; puts(p, arguments, this); if (Array.prototype.indexOf.call(arguments, this) < 0) take(p, this); }
-    append() { puts(this, arguments, null); }
-    prepend() { puts(this, arguments, this.firstChild); }
-    replaceChildren() { clear(this); puts(this, arguments, null); }
     get textContent() {
       if (this.nodeType === 3 || this.nodeType === 8) return this._d;
       return words(this);
@@ -201,12 +268,8 @@
     get nodeValue() { var v = this._d; return v === undefined ? null : v; }
     set nodeValue(v) { if (this._d !== undefined) this.data = v; }
     cloneNode(deep) {
-      var n;
-      if (this.nodeType === 3) return text(this._d);
-      if (this.nodeType === 8) return comment(this._d);
-      if (this.nodeType === 11) n = document.createDocumentFragment();
-      else { n = make(this.localName, !registry[this.localName] && Object.getPrototypeOf(this)); n._ns = this._ns; n._started = this._started; n._a = this._a.map(function (a) { return [a[0], a[1]]; }); n._k = this._k; n._n = this._n; if ("_v" in this) n._v = this._v; if (this._content) n._content = this._content.cloneNode(true); }
-      if (deep) this.childNodes.forEach(function (c, i) { c = c.cloneNode(true); c.parentNode = n; c._i = i; n.childNodes.push(c); });
+      var n = copy(this, deep);
+      if (owned) if (inert(this)) n._i = -1; else born(n);
       return n;
     }
     normalize() {}
@@ -239,7 +302,7 @@
   class Comment {
     constructor(d) { return comment(d === undefined ? "" : d); }
   }
-  under(Node, Target); under(CharacterData, Node); under(Text, CharacterData); under(Comment, CharacterData);
+  under(Node, EventTarget); under(CharacterData, Node); under(Text, CharacterData); under(Comment, CharacterData); mix(CharacterData, Child);
   // Scripts that clean markup borrow getters from Node, so that a page can't fool them. Each gives the
   // field of the same name, which hides it otherwise.
   function field(C, k) {
@@ -264,8 +327,9 @@
   }
 
   class Parent {
-    nodeType; parentNode = null; _id = ++ids; _i = 0; childNodes = [];
-    constructor(t) { this.nodeType = t; }
+    append() { puts(this, arguments, null); }
+    prepend() { puts(this, arguments, this.firstChild); }
+    replaceChildren() { clear(this); puts(this, arguments, null); }
     get children() { return elems(this); }
     get childElementCount() { return elems(this).length; }
     get firstElementChild() { return elems(this)[0] || null; }
@@ -282,7 +346,6 @@
     }
     getElementsByName(nm) { return find(this, [[0, 0, 0, "name", function (e) { return raw(e, "name") === nm; }]], 0); }
   }
-  under(Parent, Node);
   function select(root, f, how) {
     for (var h = f.h, i = 0; i < h.length; i++) fresh(h[i]);
     if (i === 1 && f.r.length === 1 && !h[0].any) return how ? null : list([]);
@@ -296,12 +359,14 @@
     return stub;
   }
 
-  class DocumentFragment extends Parent {
+  class DocumentFragment extends Node {
     constructor() { super(11); }
     getElementById(id) { return byId(this, String(id)); }
     get innerHTML() { return this.childNodes.map(ser).join(""); }
-    set innerHTML(h) { clear(this); puts(this, build(h, 1), null); }
+    set innerHTML(h) { clear(this); h = build(h, 1); puts(this, h, null); bear(this, h); }
   }
+
+  mix(DocumentFragment, Parent);
 
   // (a shadow root hangs on its element without being one of its children)
   class ShadowRoot extends DocumentFragment {}
@@ -377,9 +442,18 @@
     if (e._up) attrChanged(e, k, old, null);
   }
   var UPPER = Object.create(null), FIELDS = { __proto__: null, input: 1, select: 1, textarea: 1, button: 1, fieldset: 1, output: 1 };
+  function copy(o, deep) {
+    var n;
+    if (o.nodeType === 3) return text(o._d);
+    if (o.nodeType === 8) return comment(o._d);
+    if (o.nodeType === 11) n = document.createDocumentFragment();
+    else { n = make(o.localName, !registry[o.localName] && Object.getPrototypeOf(o)); n._ns = o._ns; n._started = o._started; n._a = o._a.map(function (a) { return [a[0], a[1]]; }); n._k = o._k; n._n = o._n; if ("_v" in o) n._v = o._v; if (o._content) (n._content = copy(o._content, true))._i = -1; }
+    if (deep) o.childNodes.forEach(function (c, i) { c = copy(c, true); c.parentNode = n; c._i = i; n.childNodes.push(c); });
+    return n;
+  }
   function make(tag, P) { return __blank(P || FACES[tag] || HTMLElement.prototype, 1, ++ids, tag); }
   // Everything elements can do. What only some of them can moves on to those, see KINDS.
-  class Element extends Parent {
+  class Element extends Node {
     constructor() {
       // a custom element's class calls super(): hand it the element being upgraded or created
       if (upgrading) { var u = upgrading; upgrading = null; return u; }
@@ -402,8 +476,11 @@
     get contentDocument() { return this.localName === "iframe" ? this._doc || (this._doc = newDocument()) : null; }
     get contentWindow() { if (this.localName !== "iframe") return null; var d = this.contentDocument; return this._win || (this._win = { document: d, location: d.location, navigator: G.navigator, parent: G, top: G, postMessage: noop, addEventListener: noop, removeEventListener: noop }); }
     getContext(t) { return this.localName === "canvas" && t === "2d" ? this._ctx || (this._ctx = canvas2d(this)) : null; } canPlayType() { return ""; } play() { return Promise.resolve(); } pause() {} load() {}
-    showModal() { this.setAttribute("open", ""); } show() { this.setAttribute("open", ""); } close() { this.removeAttribute("open"); }
-    showPopover() {} hidePopover() {} togglePopover() {} setPointerCapture() {} releasePointerCapture() {} getAnimations() { return []; }
+    showModal() { var f = "button,input,select,textarea,a[href],[tabindex]"; this.setAttribute("open", ""); f = this.querySelector("[autofocus]") || this.querySelector(f); if (f) f.focus(); } show() { this.setAttribute("open", ""); }
+    close(v) { var x = this; if (raw(x, "open") === null) return; if (v !== undefined) x.returnValue = v; x.removeAttribute("open"); later(function () { send(x, "close"); }); }
+    showPopover() { popped(this, true); } hidePopover() { popped(this, false); }
+    togglePopover(f) { popped(this, typeof f === "boolean" ? f : !this._pop); return !!this._pop; }
+    setPointerCapture() {} releasePointerCapture() {} getAnimations() { return []; }
     hasAttribute(k) { return this.getAttribute(k) !== null; }
     hasAttributes() { return this._a.length > 0; }
     toggleAttribute(k, f) { var h = this.hasAttribute(k); if (f === undefined) f = !h; if (f) this.setAttribute(k, ""); else this.removeAttribute(k); return f; }
@@ -430,16 +507,16 @@
       var into = this.localName === "template" ? this.content : this;
       if (RAW.test(this.localName)) { this.textContent = h; return; }
       if (this.localName === "textarea" || this.localName === "title") h = String(h).replace(/</g, "&lt;");
-      clear(into); puts(into, build(h, within(this)), null);
+      clear(into); h = build(h, within(this)); puts(into, h, null); bear(into, h);
     }
     get outerHTML() { return ser(this); }
-    set outerHTML(h) { var p = this.parentNode; if (!p) return; puts(p, build(h, within(p)), this); take(p, this); }
+    set outerHTML(h) { var p = this.parentNode; if (!p) return; h = build(h, within(p)); puts(p, h, this); take(p, this); bear(p, h); }
     get innerText() { return this.textContent; }
     set innerText(v) { this.textContent = v; }
     get outerText() { return this.textContent; }
-    insertAdjacentHTML(pos, h) { var ns = build(h, within(this)), self = this; ns.forEach(function (n) { ins(self, pos, n); }); if (pos.toLowerCase() === "afterbegin") { /* order kept by ins */ } }
-    insertAdjacentElement(pos, n) { ins(this, pos, n); return n; }
-    insertAdjacentText(pos, t) { ins(this, pos, document.createTextNode(t)); }
+    insertAdjacentHTML(pos, h) { ins(this, pos, String(h)); }
+    insertAdjacentElement(pos, n) { ins(this, pos, [n]); return n; }
+    insertAdjacentText(pos, t) { ins(this, pos, [text(t)]); }
     matches(s) { scope = this; return compile(s)(this); }
     webkitMatchesSelector(s) { return this.matches(s); }
     closest(s) { var m = compile(s), n = scope = this; while (n && n.nodeType === 1) { if (m(n)) return n; n = n.parentNode; } return null; }
@@ -448,7 +525,14 @@
     get offsetWidth() { return 100; } get offsetHeight() { return 20; } get offsetTop() { return 0; } get offsetLeft() { return 0; }
     get clientWidth() { return 100; } get clientHeight() { return 20; } get scrollWidth() { return 100; } get scrollHeight() { return 20; }
     get offsetParent() { var b = document.body; return this === b || this === document.documentElement || !this.isConnected ? null : b; }
-    focus() { document.activeElement = this; } blur() {} scrollIntoView() {} scrollTo() {} scroll() {} select() {}
+    focus() {
+      var was = document._focus, n = this.localName;
+      if (was === this || !this.isConnected || this.disabled || !(FIELDS[n] || raw(this, "tabindex") !== null || (n === "a" || n === "area") && raw(this, "href") !== null || n === "iframe" || n === "summary" || this.isContentEditable)) return;
+      if (was) was.blur();
+      document._focus = this; send(this, "focus", { composed: true }, "Focus"); send(this, "focusin", UP, "Focus");
+    }
+    blur() { if (document._focus === this) { document._focus = null; send(this, "blur", { composed: true }, "Focus"); send(this, "focusout", UP, "Focus"); } }
+    scrollIntoView() {} scrollTo() {} scroll() {} select() {}
     animate() { return { finished: Promise.resolve(), cancel: function () {}, play: function () {}, pause: function () {}, onfinish: null }; }
     attachShadow(o) { var f = this._sr; if (f) clear(f); else { f = new ShadowRoot(); f.mode = o && o.mode || "open"; attach(this, f); } return f; }
     get shadowRoot() { var f = this._sr; return f && f.mode === "open" ? f : null; }
@@ -484,30 +568,15 @@ get type() {
     get form() { var n = this.parentNode; while (n && n.localName !== "form") n = n.parentNode; if (!n && this.getAttribute("form")) n = document.getElementById(this.getAttribute("form")); return n || null; }
     get elements() { var e = find(this, [[FIELDS]], 0); e.namedItem = function (n) { return e.filter(function (x) { return x.name === n || x.id === n; })[0] || null; }; e.forEach(function (x) { if (x.name && !(x.name in e)) e[x.name] = x; }); return e; }
     get labels() { var id = this.id; return id ? find(document, [["label", 0, 0, "for", function (e) { return raw(e, "for") === id; }]], 0) : []; }
-    get content() { if (this.localName !== "template") return this.getAttribute("content") || ""; return this._content || (this._content = document.createDocumentFragment()); } set content(v) { this.setAttribute("content", v); }
+    get content() { if (this.localName !== "template") return this.getAttribute("content") || ""; if (!this._content) (this._content = document.createDocumentFragment())._i = -1; return this._content; } set content(v) { this.setAttribute("content", v); }
     get tabIndex() { var v = parseInt(raw(this, "tabindex")), n = this.localName; return v === v ? v : /^(button|iframe|input|object|select|textarea|audio|video|a|area)$/.test(n) && (n.charAt(0) !== "a" || n === "audio" || this.hasAttribute("href")) ? 0 : -1; }
     set tabIndex(v) { this.setAttribute("tabindex", v); }
     get validity() { return { valid: true }; }
     checkValidity() { return true; } reportValidity() { return true; } setCustomValidity() {}
-    reset() {}
+    reset() { if (send(this, "reset", { bubbles: true, cancelable: true })) this.elements.forEach(function (c) { delete c._v; delete c._c; if (c.options) c.options.forEach(function (o) { delete o._s; }); }); }
     submit() { submitForm(this, null, false); }
     requestSubmit(b) { submitForm(this, b || null, true); }
-    click() {
-      var e = new Event("click", { bubbles: true, cancelable: true });
-      var t = this.type;
-      if (this.localName === "input" && (t === "checkbox" || t === "radio")) {
-        var was = this.checked;
-        if (t === "radio") { var nm = this.name, f = this.form || document; f.querySelectorAll('input[type="radio"]').forEach(function (r) { if (r.name === nm) r.checked = false; }); this.checked = true; }
-        else this.checked = !was;
-        if (!this.dispatchEvent(e)) { this.checked = was; return; }
-        this.dispatchEvent(new Event("input", { bubbles: true })); this.dispatchEvent(new Event("change", { bubbles: true }));
-        return;
-      }
-      if (!this.dispatchEvent(e)) return;
-      var a = this.closest("a[href]");
-      if (a) { var h = a.getAttribute("href"); if (h && !/^javascript:/i.test(h) && !framed(a.getAttribute("target"))) visit(__join(location.href, h)); return; }
-      if ((this.localName === "button" && t === "submit") || (this.localName === "input" && (t === "submit" || t === "image"))) { var fm = this.form; if (fm) submitForm(fm, this, true); }
-    }
+    click() { press(this, false); }
   }
   field(Element, "localName");
   "protocol host hostname port pathname search hash origin".split(" ").forEach(function (k) {
@@ -538,7 +607,13 @@ get type() {
     // (taken out of the list it came from too: pages empty that one in a loop)
     removeAttributeNode: function (a) { var l = a._in, i = l ? l.indexOf(a) : -1; if (i >= 0) l.splice(i, 1); this.removeAttribute(a.name); return a; },
     hasAttributeNS: function (_, k) { return this.hasAttribute(k); },
-    assignedNodes: function () { return []; }, assignedElements: function () { return []; },
+    assignedNodes: function (o) {
+      var r = this.getRootNode(), k = raw(this, "name") || "", a = NONE;
+      if (r.host && slotIn(r, k) === this) a = r.host.childNodes.filter(function (n) { return n.nodeType !== 8 && slotOf(n) === k; });
+      if (!o || !o.flatten) return a.slice();
+      return (a.length ? a : this.childNodes).reduce(function (out, n) { return out.concat(n.localName === "slot" && n.getRootNode().host ? n.assignedNodes(o) : n); }, []);
+    },
+    assignedElements: function (o) { return this.assignedNodes(o).filter(function (n) { return n.nodeType === 1; }); },
     attachInternals: function () { var t = function () { return true; }; return { shadowRoot: this.shadowRoot || null, states: new Set(), form: null, labels: [], willValidate: true, validity: { valid: true }, validationMessage: "", setFormValue: noop, setValidity: noop, checkValidity: t, reportValidity: t }; },
     // images, video, canvas
     get complete() { return true; },
@@ -611,13 +686,27 @@ get type() {
   function face(P, words) { words.split(" ").forEach(function (w) { if (w) { var m = MOVED[w] || (MOVED[w] = reflect(w)); Object.defineProperty(P, m[0], m[1]); } }); }
   face(Element.prototype, "id className=class ?role slot " + "Atomic AutoComplete Busy Checked Current Description Disabled Expanded HasPopup Hidden Invalid Label Level Live Modal MultiSelectable Orientation Placeholder PosInSet Pressed ReadOnly Required RoleDescription RowCount RowIndex Selected SetSize Sort ValueMax ValueMin ValueNow ValueText".replace(/\w+/g, function (n) { return "?aria" + n + "=aria-" + n.toLowerCase(); }));
   MOVED = {};
+  mix(Element, Parent); mix(Element, Child);
   class HTMLElement extends Element {}
   class SVGElement extends Element {}
   face(HTMLElement.prototype, "title lang dir !hidden accessKey draggable spellcheck translate autocapitalize inputMode enterKeyHint nonce !autofocus !inert ?popover tabIndex contentEditable isContentEditable offsetWidth offsetHeight offsetTop offsetLeft offsetParent innerText outerText click focus blur style dataset attachInternals showPopover hidePopover togglePopover");
   face(SVGElement.prototype, "style dataset tabIndex focus blur ownerSVGElement viewportElement nonce !autofocus");
   Object.defineProperty(SVGElement.prototype, "tagName", { get: function () { return this.localName; }, configurable: true });
   var HANDLERS = "abort blur change click close contextmenu copy cut dblclick drag dragend dragover dragstart drop error focus input invalid keydown keypress keyup load mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pointerdown pointermove pointerup reset resize scroll select submit toggle transitionend wheel".split(" ");
-  function handlers(P) { HANDLERS.forEach(function (k) { P["on" + k] = null; }); }
+  var ONS = {};
+  HANDLERS.forEach(function (k) {
+    ONS["on" + k] = {
+      configurable: true, enumerable: true, get: function () { return handler(this, k); },
+      // (its place among the listeners is where the first one came)
+      set: function (f) {
+        f = typeof f === "function" ? f : null;
+        (this._on || (this._on = {}))[k] = { code: this._a ? raw(this, "on" + k) : null, f: f };
+        var L = this._l || (this._l = { __proto__: null }); L = L[k] || (L[k] = []);
+        if (f && !L.some(function (l) { return !l.f; })) L.push({ f: null, c: false });
+      },
+    };
+  });
+  function handlers(P) { Object.defineProperties(P, ONS); }
   handlers(HTMLElement.prototype); handlers(SVGElement.prototype);
   // "Name:tags>Kind it builds on  what it has"
   function kinds(before, base, by, all) {
@@ -718,7 +807,7 @@ get type() {
     cloneRange() { return Object.assign(new Range(), this); }
     toString() { var n = this.startContainer; return n === this.endContainer && n.nodeType === 3 ? n._d.slice(this.startOffset, this.endOffset) : ""; }
     detach() {}
-    createContextualFragment(h) { var f = new DocumentFragment(); puts(f, live(build(h, 1)), null); return f; }
+    createContextualFragment(h) { var f = new DocumentFragment(); puts(f, live(build(h, 1)), null); return born(f); }
     getBoundingClientRect() { return Element.prototype.getBoundingClientRect(); }
     getClientRects() { return [this.getBoundingClientRect()]; }
   }
@@ -728,22 +817,62 @@ get type() {
     return s;
   }
 
-  function ins(el, pos, n) {
-    switch (String(pos).toLowerCase()) {
-      case "beforebegin": if (el.parentNode) put(el.parentNode, n, el); break;
-      case "afterbegin": el._ab = el._ab && el._ab.parentNode === el ? el._ab : el.firstChild; put(el, n, el._ab); el._ab = n.nextSibling; break;
-      case "beforeend": put(el, n, null); break;
-      case "afterend": if (el.parentNode) put(el.parentNode, n, el.nextSibling); break;
-    }
+  // puts nodes before, after or at either end of an element
+  function ins(el, pos, ns) {
+    pos = String(pos).toLowerCase();
+    var out = /^(beforebegin|afterend)$/.test(pos), p = out ? el.parentNode : el, ref = pos === "beforebegin" ? el : pos === "afterend" ? el.nextSibling : pos === "afterbegin" ? el.firstChild : null;
+    if (!p) return;
+    if (typeof ns === "string") ns = build(ns, within(p));
+    puts(p, ns, ref); bear(p, ns);
   }
 
   // a form or link aimed at a frame of the page loads there, not here
   function framed(name) { var found = false; if (name) walk(document, function (e) { if (e.localName === "iframe" && e.getAttribute("name") === name) return (found = true); }); return found; }
   var acting = false; // set once the person clicks, types or submits
+  // A click, and what comes of it. Real ones are the person's.
+  function press(x, real) {
+    if (x.disabled && FIELDS[x.localName]) return;
+    var e = new EVENTS.Pointer("click", { bubbles: true, cancelable: true, composed: true, detail: 1, pointerType: real ? "mouse" : "" });
+    var a = x.closest("a[href],area[href],button,input,label,summary"), n = a && a.localName, t = a && a.type, was, form, c;
+    e.isTrusted = real;
+    if (n === "input" && (t === "checkbox" || t === "radio")) {
+      form = a.form || document;
+      was = t === "radio" ? all(form, function (r) { return r !== a && r.type === t && r.name === a.name && r.checked; })[0] || a.checked : a.checked;
+      if (t === "radio") { if (was.nodeType) was.checked = false; a.checked = true; }
+      else a.checked = !was;
+      if (!x.dispatchEvent(e)) { a.checked = was === true; if (was.nodeType) was.checked = true; }
+      else if (was !== true || t !== "radio") { send(a, "input", UP); send(a, "change", { bubbles: true }); }
+      return;
+    }
+    if (!x.dispatchEvent(e) || !a || a.disabled && FIELDS[n]) return;
+    if (n === "a" || n === "area") { c = raw(a, "href"); if (/^javascript:/i.test(c)) { if (!/^javascript:(void\b|;|$)/i.test(c)) try { (0, eval)(decodeURIComponent(c.slice(11))); } catch (y) { errors.push(errText(y)); } } else if (!framed(raw(a, "target"))) visit(__join(location.href, c)); return; }
+    if (n === "label") { c = a.control; if (c && c !== x && !c.contains(x)) press(c, real); return; }
+    if (n === "summary") { c = a.parentNode; if (c && c.localName === "details") c.toggleAttribute("open"); return; }
+    c = document.getElementById(raw(a, "popovertarget") || raw(a, "commandfor") || "");
+    if (c) { order(c, a, raw(a, "command") || (raw(a, "popovertargetaction") || "toggle") + "-popover"); return; }
+    form = a.form;
+    if (!form) return;
+    if (t === "submit" || t === "image") submitForm(form, a, true);
+    else if (t === "reset") form.reset();
+  }
+  // what a button with popovertarget or commandfor asks of an element
+  function order(c, by, what) {
+    if (raw(by, "command") !== null && !send(c, "command", { cancelable: true, command: what, source: by }, "Command")) return;
+    if (what === "show-modal") c.showModal();
+    else if (what === "close" || what === "request-close") c.close(by.value);
+    else if (/^(show|hide|toggle)-popover$/.test(what)) c[what.replace("-p", "P")]();
+  }
+  function popped(x, open) {
+    if (raw(x, "popover") === null) throw new DOMException("Not a popover.", "NotSupportedError");
+    if (!x._pop === !open) return;
+    var s = { oldState: open ? "closed" : "open", newState: open ? "open" : "closed", cancelable: open };
+    if (!send(x, "beforetoggle", s, "Toggle") && open) return;
+    x._pop = open; shown++; edits++;
+    later(function () { send(x, "toggle", s, "Toggle"); });
+  }
   function submitForm(form, submitter, events) {
     if (events) {
-      var e = new Event("submit", { bubbles: true, cancelable: true }); e.submitter = submitter;
-      if (!form.dispatchEvent(e)) return;
+      if (!send(form, "submit", { bubbles: true, cancelable: true, composed: true, submitter: submitter }, "Submit")) return;
     }
     if (framed(submitter && submitter.getAttribute("formtarget") || form.getAttribute("target"))) return;
     var pairs = formPairs(form, submitter), m = (form.getAttribute("method") || "get").toLowerCase();
@@ -922,8 +1051,9 @@ get type() {
   }
 
   // ---------------- document ----------------
-  class Document extends Parent {
-    constructor() { super(9); this.readyState = "loading"; this.currentScript = null; this.activeElement = null; }
+  class Document extends Node {
+    constructor() { super(9); this.readyState = "loading"; this.currentScript = null; }
+    get activeElement() { var f = this._focus; return f && f.isConnected ? f : this.body; } hasFocus() { return true; }
     get documentElement() { return elems(this)[0] || null; }
     get head() { var h = this.documentElement; return h && elems(h).find(named("head")) || null; }
     get body() { var h = this.documentElement; return h && elems(h).find(function (e) { return e.localName === "body" || e.localName === "frameset"; }) || null; } set body(v) { var b = this.body; if (b && v !== b) b.parentNode.replaceChild(v, b); }
@@ -953,7 +1083,7 @@ get type() {
     createTextNode(d) { return text(d); }
     createComment(d) { return comment(d); }
     createDocumentFragment() { return new DocumentFragment(); }
-    createEvent(k) { return new (/^custom/i.test(k) ? CustomEvent : Event)(""); }
+    createEvent(k) { k = String(k).replace(/Events?$|^HTML/gi, ""); for (var n in EVENTS) if (n.toLowerCase() === k.toLowerCase()) return new EVENTS[n](""); throw new DOMException("No such kind of event.", "NotSupportedError"); }
     createRange() { return new Range(); }
     createAttribute(n) { return attribute(String(n).toLowerCase(), "", null); }
     createTreeWalker(root, show, filter) {
@@ -999,7 +1129,7 @@ get type() {
     queryCommandSupported() { return false; } queryCommandEnabled() { return false; } queryCommandState() { return false; } queryCommandValue() { return ""; }
     hasStorageAccess() { return Promise.resolve(true); }
     elementFromPoint() { return null; } getAnimations() { return []; }
-    importNode(n, d) { return n.cloneNode(d); }
+    importNode(n, d) { return born(copy(n, d)); }
     adoptNode(n) { if (n.parentNode) take(n.parentNode, n); return n; }
     hasFocus() { return true; }
     evaluate() { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; }, singleNodeValue: null }; }
@@ -1010,6 +1140,7 @@ get type() {
     open() { return this; } close() { written(unwritten, true); }
     get implementation() { return { createHTMLDocument: newDocument, createDocument: function () { return newDocument(); }, hasFeature: function () { return true; } }; }
   }
+  mix(Document, Parent);
   var document = new Document();
 
   // a separate empty document: libraries (jQuery first of all) write test markup into it
@@ -1038,7 +1169,7 @@ get type() {
 
   // ---------------- what happens when elements join the page ----------------
   // what there is to do for which tag; elements a page defines are added as they come
-  var JOINS = Object.create(null); JOINS.script = runScript; JOINS.link = linkLoad;
+  var JOINS = Object.create(null); JOINS.script = runScript; JOINS.link = linkLoad; JOINS.slot = function (s) { var r = s.getRootNode(); if (r.host && s.assignedNodes().length) refill(r, raw(s, "name") || ""); };
   var JOINRULE = [[JOINS]];
   function joined(n) {
     if (!UNSEEN[n.localName]) shown++;
@@ -1067,7 +1198,7 @@ get type() {
   function linkLoad(l) {
     if (l._loaded || !l.getAttribute("href") || !/stylesheet|preload|prefetch/.test(l.getAttribute("rel") || "")) return;
     l._loaded = true;
-    addTimer(function () { l.dispatchEvent(new Event("load")); }, 1, [], false);
+    addTimer(function () { send(l, "load"); }, 1, [], false);
   }
   function callback(e, name, args) { if (typeof e[name] === "function") try { e[name].apply(e, args || []); } catch (x) { errors.push(errText(x)); } }
   function attrChanged(e, k, old, v) { var d = registry[e.localName]; if (d && d.observed.indexOf(k) >= 0) callback(e, "attributeChangedCallback", [k, old, v, null]); }
@@ -1079,15 +1210,23 @@ get type() {
       upgrading = e;
       try { new d.ctor(); } catch (x) { errors.push(errText(x)); }
       upgrading = null;
-      d.observed.forEach(function (a) { var v = e.getAttribute(a); if (v !== null) attrChanged(e, a, null, v); });
+      e._a.slice().forEach(function (a) { attrChanged(e, a[0], null, a[1]); });
     }
     if (e.isConnected) callback(e, "connectedCallback");
   }
+  // is it in a template (its content has place -1), in a copy of that or in another document? The page's own
+  // elements in there don't live before they are on the page, all others do right away
+  function inert(n) { while (n.parentNode) n = n.parentNode; return n._i === -1 || n.nodeType === 9 && n !== document; }
+  function born(n) {
+    if (owned) { if (registry[n.localName]) upgrade(n); find(n, [[registry]], 0).forEach(upgrade); }
+    return n;
+  }
+  function bear(p, ns) { if (owned && !p.isConnected && !inert(p)) ns.forEach(born); }
   var customElements = {
     define: function (name, ctor) {
       name = String(name).toLowerCase();
       if (registry[name]) return;
-      registry[name] = { ctor: ctor, observed: [].concat(ctor.observedAttributes || []) }; JOINS[name] = upgrade;
+      registry[name] = { ctor: ctor, observed: [].concat(ctor.observedAttributes || []) }; JOINS[name] = upgrade; owned = true;
       [document].concat(ROOTS).forEach(function (r) { if (r.isConnected) find(r, [[name]], 0).forEach(upgrade); });
       if (defined[name]) defined[name].r(ctor);
     },
@@ -1098,7 +1237,7 @@ get type() {
       if (!defined[n]) { var r, p = new Promise(function (res) { r = res; }); defined[n] = { p: p, r: r }; }
       return defined[n].p;
     },
-    upgrade: function () {},
+    upgrade: born,
   };
 
   // ---------------- telling a page what changed ----------------
@@ -1425,21 +1564,20 @@ get type() {
   });
   [Number, BigInt].forEach(function (C) { hide(C.prototype, "toLocaleString", function (l, o) { return joinParts(numParts(this.valueOf(), numOpts(o), lang(l))); }); });
   hide(String.prototype, "localeCompare", function (b, l, o) { return collate(this, b, o); });
-  function hide(o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false }); }
 
   // ---------------- things pages expect to exist, even if they can do nothing here ----------------
   function later(f) { addTimer(f, 0, [], false); }
   function quiet(extra) { return Object.assign({ addEventListener: function () {}, removeEventListener: function () {}, dispatchEvent: function () { return true; }, postMessage: function () {}, send: function () {}, close: function () {}, terminate: function () {} }, extra); }
   function idbRequest() { var r = Object.assign(Object.create(G.IDBRequest.prototype), { result: null, error: new Error("IndexedDB is not available"), readyState: "done", addEventListener: function (t, f) { this["on" + t] = f; }, removeEventListener: function () {} }); later(function () { if (r.onerror) call(r.onerror, r, { target: r, type: "error", preventDefault: function () {} }); }); return r; }
-  function MessageChannel() {
-    function port() { return { onmessage: null, _f: [], postMessage: function (d) { var p = this._to; later(function () { var e = new Event("message"); e.data = d; if (p.onmessage) call(p.onmessage, p, e); p._f.forEach(function (f) { call(f, p, e); }); }); }, addEventListener: function (t, f) { this._f.push(f); }, removeEventListener: function () {}, start: function () {}, close: function () {} }; }
-    this.port1 = port(); this.port2 = port(); this.port1._to = this.port2; this.port2._to = this.port1;
+  class MessagePort extends EventTarget {
+    postMessage(d) { var p = this._to; later(function () { send(p, "message", { data: d }, "Message"); }); }
+    start() {} close() {}
   }
+  function MessageChannel() { var a = this.port1 = new MessagePort(), b = this.port2 = new MessagePort(); a._to = b; b._to = a; }
   class DOMException extends Error {
     constructor(m, n) { super(m === undefined ? "" : m); this.name = n || "Error"; }
     get code() { return { NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23 }[this.name] || 0; }
   }
-  var hasOwn = Object.prototype.hasOwnProperty;
   // (Maps, dates, what is undefined and what goes round in circles all survive)
   function clone(v, seen) {
     if (typeof v === "function" || typeof v === "symbol") throw new DOMException(String(v) + " could not be cloned.", "DataCloneError");
@@ -1478,8 +1616,7 @@ get type() {
     if (url === old) return;
     loc.href = url;
     later(function () {
-      var p = new Event("popstate"); p.state = null; G.dispatchEvent(p);
-      var h = new Event("hashchange"); h.oldURL = old; h.newURL = url; G.dispatchEvent(h);
+      send(G, "popstate", null, "PopState"); send(G, "hashchange", { oldURL: old, newURL: url }, "HashChange");
     });
   }
   var location = {
@@ -1533,7 +1670,7 @@ get type() {
     }
     clone() { return new Request(this); }
   }
-  class AbortSignal extends Target {
+  class AbortSignal extends EventTarget {
     constructor() { super(); this.aborted = false; this.reason = undefined; this.onabort = null; }
     throwIfAborted() { if (this.aborted) throw this.reason; }
     static timeout(ms) { var s = new AbortSignal(); addTimer(function () { abort(s, new DOMException("signal timed out", "TimeoutError")); }, ms, [], false); return s; }
@@ -1543,7 +1680,7 @@ get type() {
   function abort(s, why) {
     if (s.aborted) return;
     s.aborted = true; s.reason = why === undefined ? new DOMException("The operation was aborted.", "AbortError") : why;
-    s.dispatchEvent(new Event("abort"));
+    send(s, "abort");
   }
   function AbortController() { this.signal = new AbortSignal(); }
   AbortController.prototype.abort = function (why) { abort(this.signal, why); };
@@ -1600,14 +1737,14 @@ get type() {
       if (signal && signal.addEventListener) signal.addEventListener("abort", function () { off(); rej(signal.reason); });
     });
   }
-  class XMLHttpRequest extends Target {
-    constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ""; this.response = ""; this.responseType = ""; this._h = {}; this._head = {}; this.upload = new Target(); this.withCredentials = false; this.timeout = 0; this.responseURL = ""; this.statusText = ""; this.responseXML = null; }
+  class XMLHttpRequest extends EventTarget {
+    constructor() { super(); this.readyState = 0; this.status = 0; this.responseText = ""; this.response = ""; this.responseType = ""; this._h = {}; this._head = {}; this.upload = new EventTarget(); this.withCredentials = false; this.timeout = 0; this.responseURL = ""; this.statusText = ""; this.responseXML = null; }
     open(m, u, a) { this._m = m; this._u = u; this._sync = a === false; this._h = {}; this._go(1); }
     setRequestHeader(k, v) { this._h[k] = k in this._h ? this._h[k] + ", " + v : v; }
     getResponseHeader(k) { return this._head[String(k).toLowerCase()] ?? null; }
     getAllResponseHeaders() { var h = this._head; return Object.keys(h).map(function (k) { return k + ": " + h[k] + "\r\n"; }).join(""); }
     overrideMimeType() {}
-    _say(t) { var e = new Event(t); e.target = this; e.loaded = e.total = this.responseText.length; e.lengthComputable = false; this._fire(e); }
+    _say(t) { var n = this.responseText.length; send(this, t, { loaded: n, total: n }, "Progress"); }
     _go(n) { this.readyState = n; this._say("readystatechange"); }
     abort() { if (this._off && this.readyState < 4) { this._off(); this.readyState = 4; this._say("readystatechange"); this._say("abort"); this._say("loadend"); } this.readyState = 0; }
     _end(r) {
@@ -1783,11 +1920,10 @@ get type() {
     innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: "", closed: false, isSecureContext: true, origin: "",
     history: { length: 1, state: null, pushState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, replaceState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, back: function () {}, forward: function () {}, go: function () {}, scrollRestoration: "auto" },
     localStorage: new Storage(), sessionStorage: new Storage(), Storage: Storage,
-    Node: Node, Element: Element, HTMLElement: HTMLElement, ShadowRoot: ShadowRoot, NodeList: NodeList, HTMLCollection: NodeList, DOMParser: function () { this.parseFromString = function (h, t) { var d = newDocument(); d.childNodes = build(h, /xml/.test(t) ? 2 : 0); d.childNodes.forEach(function (n) { n.parentNode = d; }); return d; }; }, SVGElement: SVGElement, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: Target,
-    Event: Event, CustomEvent: CustomEvent, UIEvent: Event, MouseEvent: Event, KeyboardEvent: Event, FocusEvent: Event, InputEvent: Event, PointerEvent: Event, PopStateEvent: Event, HashChangeEvent: Event, ErrorEvent: Event, MessageEvent: Event, ProgressEvent: Event,
+    Node: Node, Element: Element, HTMLElement: HTMLElement, ShadowRoot: ShadowRoot, NodeList: NodeList, HTMLCollection: NodeList, DOMParser: function () { this.parseFromString = function (h, t) { var d = newDocument(); d.childNodes = build(h, /xml/.test(t) ? 2 : 0); d.childNodes.forEach(function (n) { n.parentNode = d; }); return d; }; }, SVGElement: SVGElement, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: EventTarget,
     Headers: Headers, Response: Response, Request: Request, fetch: fetch, XMLHttpRequest: XMLHttpRequest,
     URL: URL, URLSearchParams: URLSearchParams, FormData: FormData, Blob: Blob, File: function (parts, name, o) { var f = new Blob(parts, o); f.name = String(name); return f; }, FileReader: function () {}, AbortController: AbortController, AbortSignal: AbortSignal,
-    ReadableStream: ReadableStream, WritableStream: WritableStream, TransformStream: TransformStream, TextEncoder: TextEncoder, TextDecoder: TextDecoder, Intl: Intl, MessageChannel: MessageChannel, DOMException: DOMException,
+    ReadableStream: ReadableStream, WritableStream: WritableStream, TransformStream: TransformStream, TextEncoder: TextEncoder, TextDecoder: TextDecoder, Intl: Intl, MessageChannel: MessageChannel, MessagePort: MessagePort, DOMException: DOMException,
     TextDecoderStream: function () { var d = new TextDecoder(); return new TransformStream({ transform: function (x, c) { c.enqueue(d.decode(x, { stream: true })); } }); },
     TextEncoderStream: function () { var e = new TextEncoder(); return new TransformStream({ transform: function (x, c) { c.enqueue(e.encode(x)); } }); },
     structuredClone: function (v) { return clone(v, new Map()); },
@@ -1817,7 +1953,7 @@ get type() {
     alert: function (m) { dialogs.push("alert: " + m); }, confirm: function (m) { dialogs.push("confirm: " + m); return true; }, prompt: function (m) { dialogs.push("prompt: " + m); return null; },
     open: function (u, t) { t = String(t || ""); if (u && !framed(t) && (acting || /^_(self|top|parent)$/i.test(t))) navTo = __join(loc.href, String(u)); return null; }, close: function () {}, print: function () {}, focus: function () {}, blur: function () {}, stop: function () {},
     scrollTo: function () {}, scrollBy: function () {}, scroll: function () {}, getSelection: function () { return document.getSelection(); },
-    postMessage: function (d) { later(function () { var e = new Event("message"); e.data = d; e.source = G; e.origin = location.origin; G.dispatchEvent(e); }); },
+    postMessage: function (d) { later(function () { send(G, "message", { data: d, source: G, origin: location.origin }, "Message"); }); },
     console: { log: function () {}, info: function () {}, warn: note, error: note, debug: function () {}, trace: function () {}, dir: function () {}, table: function () {}, group: function () {}, groupEnd: function () {}, groupCollapsed: function () {}, time: function () {}, timeEnd: function () {}, assert: function () {}, count: function () {} },
     Image: function (w, h) { var i = make("img"); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; }, Option: function (t, v) { var o = document.createElement("option"); o.textContent = t || ""; if (v !== undefined) o.setAttribute("value", v); return o; },
     XPathEvaluator: function () { this.evaluate = function () { return { snapshotLength: 0, snapshotItem: function () { return null; }, iterateNext: function () { return null; } }; }; this.createExpression = function () { return { evaluate: this.evaluate }; }; },
@@ -1829,7 +1965,8 @@ get type() {
   W.Image.prototype = FACES.img; W.Audio.prototype = FACES.audio; W.Option.prototype = FACES.option;
   W.HTMLScriptElement.supports = function (t) { return t === "classic" || t === "module" || t === "importmap"; };
   W.CharacterData = CharacterData; W.DOMTokenList = ClassList; W.MutationRecord = Change; 
-  "Touch Wheel Drag Toggle Command DeviceMotion DeviceOrientation Clipboard Animation Transition Submit PromiseRejection BeforeUnload Storage Composition Close MediaQueryList PageTransition SecurityPolicyViolation".split(" ").forEach(function (n) { W[n + "Event"] = Event; });
+  for (var kind in EVENTS) W[kind + "Event"] = EVENTS[kind];
+  "NONE CAPTURING_PHASE AT_TARGET BUBBLING_PHASE".split(" ").forEach(function (n, i) { Event[n] = Event.prototype[n] = i; });
   "ELEMENT ATTRIBUTE TEXT CDATA_SECTION ENTITY_REFERENCE ENTITY PROCESSING_INSTRUCTION COMMENT DOCUMENT DOCUMENT_TYPE DOCUMENT_FRAGMENT".split(" ").forEach(function (n, i) { Node[n + "_NODE"] = Node.prototype[n + "_NODE"] = i + 1; });
   "DISCONNECTED PRECEDING FOLLOWING CONTAINS CONTAINED_BY IMPLEMENTATION_SPECIFIC".split(" ").forEach(function (n, i) { n = "DOCUMENT_POSITION_" + n; Node[n] = Node.prototype[n] = 1 << i; });
   "UNSENT OPENED HEADERS_RECEIVED LOADING DONE".split(" ").forEach(function (n, i) { XMLHttpRequest[n] = XMLHttpRequest.prototype[n] = i; });
@@ -1844,7 +1981,7 @@ get type() {
     Object.keys(o).forEach(function (n) { var f = Object.getOwnPropertyDescriptor(o, n).value; if (typeof f === "function") { p[n] = f; delete o[n]; } });
     Object.setPrototypeOf(o, p);
   });
-  (W.Window = function () {}).prototype = Object.create(Target.prototype); Object.setPrototypeOf(G, W.Window.prototype);
+  (W.Window = function () {}).prototype = Object.create(EventTarget.prototype); Object.setPrototypeOf(G, W.Window.prototype);
   // what Object.prototype.toString says of things: pages tell a list or an element from a plain object by it
   Object.keys(W).forEach(function (k) { var p = typeof W[k] === "function" && W[k].prototype; if (p && !hasOwn.call(p, Symbol.toStringTag)) hide(p, Symbol.toStringTag, k); });
   hide(G, Symbol.toStringTag, "Window");
@@ -1853,9 +1990,6 @@ get type() {
   Object.defineProperty(Node.prototype, "baseURI", { get: function () { var b = document.querySelector("base[href]"); return b ? __join(location.href, b.getAttribute("href")) : location.href; }, configurable: true });
   handlers(G); handlers(Document.prototype);
   "onhashchange onmessage onpagehide onpageshow onpopstate onstorage onunload".split(" ").forEach(function (k) { G[k] = null; });
-  // window events. Scripts call addEventListener() bare, with no `this`: that means the window.
-  ["addEventListener", "removeEventListener", "dispatchEvent"].forEach(function (k) { var f = Target.prototype[k]; G[k] = function () { return f.apply(this == null ? G : this, arguments); }; });
-  G._fire = Target.prototype._fire;
   G.Date = (function (D) {
     function Date() { var now = NOW + CLOCK; return new.target ? Reflect.construct(D, arguments.length ? arguments : [now], new.target) : new D(now).toString(); }
     Date.prototype = D.prototype; D.prototype.constructor = Date; Date.now = function () { return NOW + CLOCK; }; Date.parse = D.parse; Date.UTC = D.UTC;
@@ -1883,16 +2017,17 @@ get type() {
   G.__byId = function (id) { var r = null; if (document._id === id) return document; [document].concat(ROOTS).some(function (t) { return walk(t, function (e) { if (e._id === id) { r = e; return true; } }); }); return r; };
   G.__begin = function (id) { written(unwritten, true); document.currentScript = byInjected[id] || null; };
   G.__injected = function () { if (!injected.length) return ""; var q = injected; injected = []; return JSON.stringify(q); };
-  G.__loaded = function (id, ok) { written(unwritten, true); document.currentScript = null; var s = byInjected[id]; delete byInjected[id]; if (s && s.hasAttribute("src")) s.dispatchEvent(new Event(ok ? "load" : "error")); };
+  G.__loaded = function (id, ok) { written(unwritten, true); document.currentScript = null; var s = byInjected[id]; delete byInjected[id]; if (s && s.hasAttribute("src")) send(s, ok ? "load" : "error"); };
   G.__ready = function () {
     written(unwritten, true); document.currentScript = null;
     document.readyState = "interactive";
-    document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
+    send(document, "readystatechange"); send(document, "DOMContentLoaded", { bubbles: true });
     document.readyState = "complete";
-    document.dispatchEvent(new Event("readystatechange"));
-    G._fire(new Event("load"));
-    if (document.body) document.body._fire(new Event("load"));
-    G._fire(new Event("pageshow"));
+    send(document, "readystatechange");
+    // (<body onload="..."> is the window's)
+    var b = document.body, h = b && handler(b, "load");
+    if (h) G.addEventListener("load", h);
+    send(G, "load"); send(G, "pageshow", null, "PageTransition");
   };
   // run the earliest timer due by `limit` virtual ms; returns 0 if one ran, else how long until the next is due
   G.__tick = function (limit) {
@@ -1916,7 +2051,8 @@ get type() {
       if ("_c" in n) m.push(n._c ? "data-ne-checked" : "data-ne-unchecked", "");
       if ("_s" in n) m.push(n._s ? "data-ne-selected" : "data-ne-unselected", "");
     }
-    if (n._l && n._l.click || typeof n.onclick === "function" || n.getAttribute("onclick") !== null) m.push("data-ne-click", "");
+    if (n._l && n._l.click && n._l.click.some(function (l) { return l.f || n.onclick; }) || raw(n, "onclick") !== null) m.push("data-ne-click", "");
+    if (n._pop) m.push("data-ne-open", "");
     return m;
   };
   // where the inside of a node comes from when it is not its own children: [node, style text, more style text]
@@ -1931,14 +2067,29 @@ get type() {
   G.__dialogs = function () { var d = dialogs; dialogs = []; return JSON.stringify(d); };
   G.__errors = function () { var e = errors.concat(notes); errors = []; notes = []; return JSON.stringify(e); };
   G.__err = function (x) { errors.push(String(x)); };
-  G.__click = function (id) { var e = __byId(id); if (!e) return 0; acting = true; e.click(); return 1; };
+  // What the person does sends all that a mouse or a keyboard would: some menus open on the way down, not on
+  // the click.
+  function mouse(e, all) { all.split(" ").forEach(function (t) { var p = /^p/.test(t), d = /down/.test(t); send(e, t, { bubbles: !/enter/.test(t), cancelable: true, composed: true, buttons: d ? 1 : 0, detail: /(down|up)$/.test(t) && !p ? 1 : 0, pointerType: "mouse", pointerId: 1, isPrimary: true }, p ? "Pointer" : "Mouse"); }); }
+  G.__click = function (id) {
+    var e = __byId(id); if (!e) return 0; acting = true;
+    mouse(e, "pointerover pointerenter mouseover mouseenter pointermove mousemove pointerdown mousedown");
+    (e.closest("button,input,select,textarea,a,[tabindex]") || e).focus();
+    mouse(e, "pointerup mouseup");
+    press(e, true); return 1;
+  };
   G.__set = function (id, v, kind) {
     var e = __byId(id); if (!e) return 0; acting = true;
     if (kind === "check") e.checked = v === "true"; else e.value = v;
-    e.dispatchEvent(new Event("input", { bubbles: true })); e.dispatchEvent(new Event("change", { bubbles: true }));
+    send(e, "input", Object.assign({ data: null, inputType: "insertText" }, UP), kind === "check" ? "" : "Input"); send(e, "change", { bubbles: true });
     return 1;
   };
   G.__submit = function (id, subId) { var f = __byId(id); if (!f) return 0; acting = true; submitForm(f, subId ? __byId(subId) : null, true); return 1; };
-  G.__key = function (id, k) { var e = __byId(id); if (!e) return 0; acting = true; e.dispatchEvent(new Event("keydown", { bubbles: true, cancelable: true, key: k })); e.dispatchEvent(new Event("keyup", { bubbles: true, key: k })); return 1; };
+  var KEYS = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, " ": 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
+  G.__key = function (id, k) {
+    var e = __byId(id), n = KEYS[k] || k.toUpperCase().charCodeAt(0), o = { bubbles: true, cancelable: true, composed: true, key: k, code: k.length > 1 ? k : k === " " ? "Space" : /\d/.test(k) ? "Digit" + k : "Key" + k.toUpperCase(), keyCode: n, which: n };
+    if (!e) return 0; acting = true; e.focus();
+    if (send(e, "keydown", o, "Keyboard") && (k.length < 2 || n === 13)) send(e, "keypress", o, "Keyboard");
+    send(e, "keyup", o, "Keyboard"); return 1;
+  };
   G.__setUrl = function (u) { loc.href = u; };
 })();
