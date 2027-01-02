@@ -1360,6 +1360,7 @@ mod tests {
             ("lean", include_str!("../tests/pages/chrome/lean.html")),
             ("left", include_str!("../tests/pages/chrome/left.html")),
             ("clock", include_str!("../tests/pages/chrome/clock.html")),
+            ("tree", include_str!("../tests/pages/chrome/tree.html")),
         ];
         let chrome = include_str!("../tests/pages/chrome/expected.txt").replace("\r\n", "\n");
         for (name, html) in pages {

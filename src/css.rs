@@ -319,11 +319,12 @@ fn ident(s: &str, i: &mut usize) -> String {
     let b = s.as_bytes();
     let mut out = vec![];
     while *i < b.len() {
-        if b[*i] == b'\\' && *i + 1 < b.len() {
+        if b[*i] == b'\\' {
             let hex = b[*i + 1..].iter().take(6).take_while(|c| c.is_ascii_hexdigit()).count();
             if hex == 0 {
-                out.push(b[*i + 1]);
-                *i += 2;
+                // (behind the last one there is nothing)
+                out.extend(b.get(*i + 1));
+                *i = (*i + 2).min(b.len());
             } else {
                 let c = u32::from_str_radix(&s[*i + 1..*i + 1 + hex], 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}');
                 out.extend(c.to_string().bytes());
@@ -879,8 +880,8 @@ impl Len {
                 }
                 best
             }
-            Len::Sum(two) => Some(two.0.at(base)? + two.1.at(base)?),
-            Len::Scale(l, k) => Some(l.at(base)? * k),
+            Len::Sum(two) => Some(unit(two.0.at(base)? + two.1.at(base)?)),
+            Len::Scale(l, k) => Some(unit(l.at(base)? * k)),
             _ => None,
         }
     }
@@ -1402,6 +1403,15 @@ pub fn contrast(fg: &Color, bg: &Color) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selector_that_breaks_off_comes_to_an_end() {
+        // (a stylesheet with a lone backslash at the end of one once hung us for ever)
+        for s in ["a\\", "\\", ".\\", "#x\\", "[a=\\", "[a=\"\\", ":is(\\", ":not(.\\", "a\\41", "a\\ ", "a >", ":nth-child(", "é\\"] {
+            selectors(s);
+        }
+        assert_eq!(selectors("a\\,b").len(), 1);
+    }
 
     #[test]
     fn plain_numbers() {

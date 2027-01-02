@@ -142,7 +142,7 @@ impl Scene<'_> {
         }
         let brush = Brush { list: &list, tree: &self.tree, album: &self.album, film };
         let plain = Brush { film: 0, ..brush };
-        let (mut out, mut ready, edge) = (Png::new(w, h as usize), Ready::default(), (v.bare * w as f32) as usize);
+        let (mut out, mut ready, edge) = (Png::new(w, h as usize), Ready::within(20), (v.bare * w as f32) as usize);
         let paper = if film > 0 { px(Color::hex(FILM)) } else { white };
         for y in (from..from + h as usize).step_by(256) {
             let area = [0, y as i32, w as i32, (y + 256).min(from + h as usize) as i32];

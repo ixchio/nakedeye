@@ -140,7 +140,7 @@ fn png(d: &[u8]) -> Option<Bitmap> {
         at = end + 4;
     }
     let bits = depth * parts;
-    let limit = (w * bits / 8 + 2) * h * 2 + 1000;
+    let limit = (w * bits / 8 + 8) * h + 1000;
     let mut raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, limit).unwrap_or_else(|e| e.output);
     let mut out = Bitmap { w, h, px: vec![[0; 4]; w * h] };
     let passes: &[[usize; 4]] = if laced { &[[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] } else { &[[0, 0, 1, 1]] };
@@ -244,6 +244,9 @@ fn gif(d: &[u8]) -> Option<Bitmap> {
         colors = d.get(at..at + table(flags))?;
         at += colors.len();
     }
+    if iw * ih > MOST {
+        return Some(out);
+    }
     let first = (*d.get(at)? as usize).clamp(2, 11);
     at += 1;
     let mut data = vec![];
@@ -254,8 +257,8 @@ fn gif(d: &[u8]) -> Option<Bitmap> {
     // each code stands for an earlier one and one more color
     let (stop, mut size, mut hold, mut n, mut last) = (1usize << first, first + 1, 0usize, 0, None::<usize>);
     let mut words: Vec<(u16, u8, u8)> = (0..stop + 2).map(|k| (0, k as u8, k as u8)).collect();
-    let (mut seen, mut run) = (Vec::with_capacity(iw * ih), vec![]);
-    for b in data {
+    let (mut seen, mut run) = (vec![], vec![]);
+    'all: for b in data {
         hold |= (b as usize) << n;
         n += 8;
         while n >= size {
@@ -268,7 +271,7 @@ fn gif(d: &[u8]) -> Option<Bitmap> {
                 continue;
             }
             if code == stop + 1 || code > words.len() || seen.len() >= iw * ih {
-                break;
+                break 'all;
             }
             if let Some(l) = last {
                 if words.len() < 4096 {
@@ -276,7 +279,8 @@ fn gif(d: &[u8]) -> Option<Bitmap> {
                     words.push((l as u16, words[l].1, start));
                 }
             }
-            let mut k = code.min(words.len() - 1);
+            let code = code.min(words.len() - 1);
+            let mut k = code;
             while k > stop + 1 {
                 run.push(words[k].2);
                 k = words[k].0 as usize;
@@ -391,7 +395,8 @@ fn jpeg(d: &[u8]) -> Option<Bitmap> {
     let mut codes = vec![none; 8];
     let (mut w, mut h, mut parts, mut slow, mut every, mut plain) = (0, 0, Vec::<Part>::new(), false, 0, false);
     let (mut mh, mut mv) = (1, 1);
-    while at + 4 <= d.len() {
+    let mut rounds = 0;
+    while at + 4 <= d.len() && rounds < 100 {
         if d[at] != 255 || matches!(d[at + 1], 0 | 1 | 0xd0..=0xd8 | 255) {
             at += 1;
             continue;
@@ -451,6 +456,7 @@ fn jpeg(d: &[u8]) -> Option<Bitmap> {
                 }
             }
             0xda => {
+                rounds += 1; // (each goes over the whole photo, and takes only ten bytes to ask for)
                 let n = *s.first()? as usize;
                 let mut on = vec![];
                 for c in s.get(1..1 + 2 * n)?.chunks(2) {
@@ -596,7 +602,7 @@ fn jpeg(d: &[u8]) -> Option<Bitmap> {
 fn refine(b: &mut Bits, ac: &Codes, c: &mut [i16; 64], mut i: usize, to: usize, bit: i16, skip: &mut i32) {
     let more = |b: &mut Bits, x: &mut i16| {
         if b.get(1) == 1 && *x & bit == 0 {
-            *x += if *x > 0 { bit } else { -bit };
+            *x = x.wrapping_add(if *x > 0 { bit } else { -bit });
         }
     };
     if *skip == 0 {
@@ -742,4 +748,21 @@ pub fn drawn(attr: &dyn Fn(&str) -> Option<String>) -> [Option<f32>; 3] {
     let seen: Vec<f32> = attr("viewBox").unwrap_or_default().split([' ', ',']).filter_map(css::real).collect();
     let shape = if let [_, _, w, h] = seen[..] { (w * h > 0.0).then(|| w / h) } else { None };
     [w, h, w.zip(h).map(|(w, h)| w / h).or(shape)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gif_with_a_bad_code_ends_there() {
+        // two by two, red and blue
+        let head = b"GIF89a\x02\0\x02\0\x80\0\0\xff\0\0\0\0\xff\x2c\0\0\0\0\x02\0\x02\0\0\x02";
+        let good = gif(&[&head[..], b"\x03\x44\x10\x05\0\x3b"].concat()).unwrap();
+        assert_eq!((good.w, good.h), (2, 2));
+        for (a, b) in (0..=255u8).flat_map(|a| [0, 0x5a, 0xff].map(|x| (a, a ^ x))) {
+            let bad = [&head[..], &[2, a, b, 0, 0x3b]].concat();
+            (0..=bad.len()).for_each(|n| drop(gif(&bad[..n])));
+        }
+    }
 }

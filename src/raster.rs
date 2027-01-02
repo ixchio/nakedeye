@@ -358,6 +358,7 @@ pub fn reach(path: &[Seg], m: &Turn, area: Area) -> Area {
             Seg::Close => {}
         }
     }
+    let b = b.map(|v| v.clamp(-1e9, 1e9));
     meet([b[0].floor() as i32, b[1].floor() as i32, b[2].ceil() as i32, b[3].ceil() as i32], area)
 }
 

@@ -1424,6 +1424,18 @@ mod script_request_tests {
         assert!(post.contains("you are anonymous"), "{post}");
     }
 
+    #[test]
+    fn a_server_cannot_promise_more_than_there_is() {
+        fn odd(path: &str, _: &str) -> (&'static str, String) {
+            let size = if path == "/all" { "ffffffffffffffff" } else { "7fffffffffffffff" };
+            ("Transfer-Encoding: chunked\r\n", format!("5\r\n<p>hi\r\n{size}\r\nand more\r\n0\r\n\r\n"))
+        }
+        let port = serve(odd);
+        for path in ["all", "half"] {
+            Browser::new().open(&format!("http://127.0.0.1:{port}/{path}"));
+        }
+    }
+
     /// A shop that reads well as it comes, with scripts that take their time.
     fn shop(path: &str, cookie: &str) -> (&'static str, String) {
         let goods: String = (1..=60).map(|i| format!("<p>Lamp number {i} with a shade of green glass, <a href=/lamp/{i}>see it</a></p>")).collect();

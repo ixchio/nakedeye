@@ -6,6 +6,7 @@ use crate::guard;
 use crate::page::{Kind, Removed};
 use crate::paint::{Ink, Op, Painter, Rect};
 use crate::raster::{self, meet, rounded, void};
+use crate::shot::TALL;
 use crate::style::Style;
 use std::rc::Rc;
 
@@ -16,6 +17,8 @@ pub const HEAD: f32 = 72.0;
 
 const FAR: [i32; 4] = [-1_000_000, -1_000_000, 1_000_000, 1_000_000];
 const HERE: (usize, usize) = (0, 0);
+/// How many notes an X-ray has at most.
+const NOTES: usize = 300;
 
 pub const BONE: u32 = 0xd6ebff;
 pub const PLATE: u32 = 0x5b9fe0;
@@ -301,7 +304,8 @@ impl Painter<'_> {
 
     /// A place for a note of one of these sizes, where it covers the least, near what it is about.
     fn room(&self, sizes: &[(f32, f32)], from: At, left: f32, text: &[Rect], taken: &[Rect]) -> (usize, Rect) {
-        let mut best = (f32::MAX, 0, [0.0; 4]);
+        // (if everything is taken, it covers something)
+        let mut best = (f32::MAX, 0, [left + 14.0, from.1.max(6.0), sizes[0].0, sizes[0].1]);
         for (k, &(w, h)) in sizes.iter().enumerate() {
             let near: Vec<&Rect> = text.iter().filter(|t| t[1] < from.1 + 260.0 + h && t[1] + t[3] > from.1 - h - 260.0).collect();
             let (cols, rows) = (((view_w() - w - 26.0 - left) / 24.0).max(0.0) as usize + 1, ((h + 400.0) / 14.0) as usize);
@@ -339,7 +343,7 @@ impl Painter<'_> {
                 self.list.flat(round(side, 0.0), ink(PLATE, 0.16), self.seen[b][0]);
             }
         }
-        for y in (0..self.tree.height as usize).step_by(20) {
+        for y in (0..self.tree.height.min(TALL as f32) as usize).step_by(20) {
             self.list.flat(round([0.0, y as f32, if y % 100 == 0 { 12.0 } else { 5.0 }, 1.0], 0.0), ink(BONE, 0.45), HERE);
         }
         let of = self.owners(removed);
@@ -370,7 +374,7 @@ impl Painter<'_> {
             let spot = if spot[2] > 0.0 { spot } else { [from.0.clamp(2.0, view_w() - 8.0), from.1.max(2.0), 5.0, 5.0] };
             self.ring(spot, 1.0, 2.0, ink(QUIET, 0.5));
         }
-        for (k, r) in removed.iter().enumerate().filter(|(_, r)| r.suspicious.is_some()) {
+        for (k, r) in removed.iter().enumerate().filter(|(_, r)| r.suspicious.is_some()).take(NOTES) {
             let name = r.reason.split(" (").next().unwrap_or("").to_uppercase();
             let spot = spots[k];
             if spot[2] > 0.0 {

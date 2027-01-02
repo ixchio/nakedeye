@@ -379,6 +379,7 @@ fn read(b: &mut Bits, most: usize, words: &[u8], out: &mut Vec<u8>, gaps: &mut V
     };
     let window = (1usize << window) - 16;
     let mut ring = [16usize, 15, 11, 4]; // the last distances, the oldest first
+    let mut left = 1 << 20; // how many words it may still take from the list
     loop {
         if b.at / 8 > b.b.len() {
             return None;
@@ -465,23 +466,28 @@ fn read(b: &mut Bits, most: usize, words: &[u8], out: &mut Vec<u8>, gaps: &mut V
             }
             let reach = window.min(out.len());
             if dist > reach {
+                let n = out.len();
                 word(copy, dist - reach - 1, words, out, gaps)?;
+                left -= 1;
+                if left == 0 || out.len() == n {
+                    return None; // (a broken file could go on for ever here)
+                }
                 continue;
             }
             if d != 0 {
                 ring.rotate_left(1);
                 ring[3] = dist;
             }
-            let from = out.len() - dist;
+            let (from, copy) = (out.len() - dist, copy.min(end - out.len()));
             let mut k = gaps.partition_point(|g| g.1 <= from);
             while let Some(&(a, z)) = gaps.get(k).filter(|g| g.0 < from + copy) {
                 gaps.push((a.max(from) + dist, z.min(from + copy) + dist));
                 k += 1;
+                if k > 1 << 20 {
+                    return None;
+                }
             }
-            if gaps.len() > 1 << 20 {
-                return None;
-            }
-            for _ in 0..copy.min(end - out.len()) {
+            for _ in 0..copy {
                 out.push(out[out.len() - dist]);
             }
         }

@@ -1,0 +1,38 @@
+<!doctype html><title>t</title><body><main><div id=root></div></main><script>
+var out = [], root = document.getElementById('root'), w = (n, v) => out.push(n + '=' + v), make = (t, html) => { var e = document.createElement(t); if (html) e.innerHTML = html; return e; };
+var fails = (f) => { try { f(); return 'fine'; } catch (e) { return e.name; } }, text = (d) => document.createTextNode(d), put = (html) => { root.innerHTML = html; return root.firstChild; };
+// a page can't tie itself in a knot
+var a = put('<p>one<b>two</b></p>'), b = a.querySelector('b');
+w('knots', [fails(() => b.appendChild(a)), fails(() => a.appendChild(a)), fails(() => text('x').appendChild(b)), fails(() => a.insertBefore(text('x'), root)), fails(() => root.removeChild(b)), fails(() => a.replaceChild(text('x'), root)), fails(() => root.insertAdjacentHTML('middle', 'x')), fails(() => make('i').insertAdjacentHTML('afterend', 'x')), root.innerHTML]);
+// lists that go on living
+put('<p class=a>1</p>'); var p = root.getElementsByTagName('p'), c = root.getElementsByClassName('a b'), had = [p.length, c.length]; root.append(make('p'), make('div', '<p class="b a">')); w('live', [had, p.length, c.length, p[1].innerHTML + p.item(2).className, [...p].length, p.namedItem ? 'named' : '']); p[0].remove(); w('less', [p.length, p[2] === undefined]);
+// one call, one place in line
+a = make('b', 'B'); put('<i>1</i>2'); root.firstChild.before('x', a, 'y'); root.lastChild.after('z', make('u')); root.firstChild.replaceWith('first ', make('s')); w('line', root.innerHTML); root.append(a, a); root.prepend(a); w('moved', root.innerHTML); root.replaceChildren('only', a); w('only', root.innerHTML);
+// texts
+put(''); root.append('a', '', text('b'), make('br'), text(''), 'c'); w('texts', [root.childNodes.length, root.firstChild.wholeText, fails(() => root.firstChild.splitText(9)), fails(() => root.firstChild.replaceData(3, 1, 'x'))]); root.normalize(); w('normal', [root.childNodes.length, root.firstChild.data]); w('split', [root.firstChild.splitText(1).data, root.childNodes.length]);
+// drop-down lists, as scripts of all ages fill them
+var s = make('select'); root.append(s); s.options[0] = new Option('One', '1'); s.options[1] = new Option('Two', '2', true, true); s.add(new Option('Zero', '0'), s.options[0]); s.options.add(new Option('Three', '3'));
+w('options', [s.length, s.value, s.selectedIndex, s.options[3].text, s.options[2].index, s.selectedOptions.length, s.outerHTML]); s.value = '3'; w('chosen', [s.value, s.selectedIndex, s.options[1].selected]); s.value = 'nope'; w('none', [JSON.stringify(s.value), s.selectedIndex, s.selectedOptions.length]);
+s.options[1] = null; w('without', [s.length, s.options[1].text]); s.options.length = 0; w('emptied', [s.length, s.selectedIndex, s.innerHTML]); s.remove(); w('off', root.contains(s));
+// tables
+var t = make('table'); t.insertRow().insertCell().textContent = '2'; var r = t.insertRow(0); r.insertCell(-1).textContent = '1b'; r.insertCell(0).textContent = '1a'; w('table', [t.outerHTML, t.rows.length, t.tBodies.length, r.cells[1].cellIndex, t.rows[1].rowIndex, fails(() => t.insertRow(5)), fails(() => r.deleteCell(7))]); t.deleteRow(0); r = t.rows[0]; r.cells[0].append(make('table', '<tr><td>in</table>')); w('inner', [t.rows.length, r.sectionRowIndex, t.innerText === undefined]);
+// what is written down
+a = make('a', '<span>x</span>'); a.title = '<b> & "c"\u00a0'; a.append('1 < 2 > 1 & \u00a0'); w('written', a.outerHTML); w('void', [make('br').innerHTML === '', make('template', '<i>in</i>').childNodes.length, make('template', '<i>in</i>').outerHTML]);
+a = make('p'); a.style.cssText = 'color:red;;  background:url("data:image/png;base64,xx")'; a.style.width = '1px'; w('style', a.getAttribute('style'));
+// equal and not
+w('equal', [make('p', 'a<b x=1 y=2>c</b>').isEqualNode(make('p', 'a<b y=2 x=1>c</b>')), make('p', 'a').isEqualNode(make('p', 'b')), make('p').isEqualNode(make('div')), text('').isEqualNode(document.createComment(''))]);
+// class names and attributes
+a = make('p'); a.className = ' b  a b '; w('classes', [a.classList.length, a.classList.replace('b', 'c'), a.className, a.classList.replace('zz', 'c'), (a.classList.add('a'), a.className)]); a.setAttribute('open', 'x'); w('toggle', [a.toggleAttribute('open', true), a.getAttribute('open'), a.toggleAttribute('open'), a.toggleAttribute('open', false), a.toggleAttribute('open')]);
+// a part of the page
+put('<p>one <b>two</b> three</p><p>four <i>five</i></p>'); r = document.createRange(); r.setStart(root.querySelector('b').firstChild, 1); r.setEnd(root.querySelector('i').firstChild, 2);
+w('range', [r.toString(), make('div', '').appendChild(r.cloneContents()).childNodes.length, r.commonAncestorContainer === root]); t = make('div'); t.append(r.cloneContents()); w('copied', t.innerHTML); t.replaceChildren(r.extractContents()); w('taken', [t.innerHTML, root.innerHTML, r.collapsed, r.startContainer === root, r.startOffset]); r.insertNode(make('hr')); w('put', root.innerHTML);
+r.selectNodeContents(root.querySelector('p')); r.surroundContents(make('em')); w('around', root.innerHTML); r.deleteContents(); w('deleted', root.innerHTML);
+// fields
+a = make('input'); a.type = 'odd'; b = [a.type]; a.type = 'number'; a.value = 'abc'; b.push(JSON.stringify(a.value)); a.value = '-1.5e3'; b.push(a.value); a.type = 'text'; a.value = 'two\nlines'; b.push(a.value); a = make('input'); a.type = 'checkbox'; a.value = 'v'; a.checked = true; b.push(a.outerHTML, a.matches(':checked')); w('fields', b);
+// who is told what
+var seen = [], m = new MutationObserver(() => 0); put('<u>old</u><u>old</u>'); m.observe(root, { childList: true, characterData: true, subtree: true }); root.innerHTML = '<i>1</i><i>2</i>'; root.replaceChild(text('t'), root.firstChild); root.lastChild.firstChild.data = '3';
+m.takeRecords().forEach((r) => seen.push(r.type[1] + r.addedNodes.length + r.removedNodes.length + r.oldValue)); w('told', seen);
+// walking
+put('<p>a</p><!--c--><p>b<i>c</i></p>'); var k = document.createTreeWalker(root, 4), o = []; while (k.nextNode()) o.push(k.currentNode.data); o.push(k.previousNode().data, k.parentNode() && 1, k.currentNode.data); w('walk', o); w('match', [root.querySelectorAll(':empty').length, root.querySelector('p:last-child').innerHTML]);
+document.title = out.map((l) => l.replace(/;/g, ',').replace(/[^ -~]/g, (c) => '\\u' + c.charCodeAt(0).toString(16))).join(';');
+</script>
