@@ -17,6 +17,7 @@ struct Model {
 }
 
 /// From evidence (-2047 to 2047) to a chance out of 4096,
+#[cfg_attr(fast, optimize(speed))]
 fn squash(d: i32) -> i32 {
     const T: [i32; 33] = [1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348, 3607, 3785, 3901, 3975, 4024, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094];
     let d = d.clamp(-2047, 2047);
@@ -65,6 +66,7 @@ impl Model {
     }
 
     /// How likely (of 4096) the next bit is a 1, when `bits` of this letter are known.
+    #[cfg_attr(fast, optimize(speed))]
     fn next(&mut self, bits: usize, at: usize) -> i32 {
         self.set = (at * 256 + bits) * (GUESSERS * 2 + 1);
         let mut sum = 0i64;
@@ -84,6 +86,7 @@ impl Model {
         self.guess
     }
 
+    #[cfg_attr(fast, optimize(speed))]
     fn learn(&mut self, bit: bool) {
         let off = ((bit as i32) * 4096 - self.guess) * 14;
         for (i, x) in self.input.iter().enumerate() {

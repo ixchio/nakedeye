@@ -282,6 +282,7 @@ struct Sweep {
 
 impl Sweep {
     /// Notes what changes along each row where this line passes.
+    #[cfg_attr(fast, optimize(speed))]
     fn line(&mut self, p: At, q: At) {
         let (way, p, q) = if p.1 < q.1 { (1.0, p, q) } else { (-1.0, q, p) };
         if p.1 == q.1 || q.1 <= 0.0 || p.1 >= self.h as f32 {
@@ -360,6 +361,7 @@ pub fn reach(path: &[Seg], m: &Turn, area: Area) -> Area {
     meet([b[0].floor() as i32, b[1].floor() as i32, b[2].ceil() as i32, b[3].ceil() as i32], area)
 }
 
+#[cfg_attr(fast, optimize(speed))]
 pub fn cover(path: &[Seg], m: &Turn, area: Area, odd: bool) -> Mask {
     let area = reach(path, m, area);
     if void(area) {
@@ -378,7 +380,8 @@ pub fn cover(path: &[Seg], m: &Turn, area: Area, odd: bool) -> Mask {
         let mut sum = 0.0f32;
         a.extend(row[..w].iter().map(|d| {
             sum += d;
-            let c = if odd { 1.0 - (sum.rem_euclid(2.0) - 1.0).abs() } else { sum.abs().min(1.0) };
+            let all = sum.abs();
+            let c = if odd { 1.0 - (all - 2.0 * (all / 2.0) as i32 as f32 - 1.0).abs() } else { all.min(1.0) };
             (c * 255.0 + 0.5) as u8
         }));
     }
@@ -402,40 +405,70 @@ impl Mask {
 
     pub fn blur(&mut self, sigma: f32) {
         let (w, h) = size(self.area);
-        let mut f: Vec<f32> = self.a.iter().map(|x| *x as f32).collect();
-        blur(&mut f, w, h, 1, sigma);
-        self.a = f.iter().map(|x| (x + 0.5) as u8).collect();
+        soften(&mut self.a, w, h, 1, sigma);
     }
 }
 
+/// Every four pixels as one.
+#[cfg_attr(fast, optimize(speed))]
+fn halved(w: usize, h: usize, parts: usize, get: impl Fn(usize) -> f32) -> Vec<f32> {
+    let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = Vec::with_capacity(half_w * half_h * parts);
+    for y in 0..half_h {
+        let (a, b) = (2 * y * w * parts, (2 * y + 1).min(h - 1) * w * parts);
+        for x in 0..half_w {
+            let (l, r) = (2 * x * parts, (2 * x + 1).min(w - 1) * parts);
+            out.extend((0..parts).map(|c| (get(a + l + c) + get(a + r + c) + get(b + l + c) + get(b + r + c)) / 4.0));
+        }
+    }
+    out
+}
+
+/// And back, where each pixel takes from the four that are closest.
+#[cfg_attr(fast, optimize(speed))]
+fn doubled(small: &[f32], w: usize, h: usize, parts: usize, mut put: impl FnMut(usize, f32)) {
+    let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
+    // (the next one is on the side this pixel is on)
+    let near = |k: usize, most: usize| (k / 2, if k % 2 == 1 { (k / 2 + 1).min(most - 1) } else { (k / 2).saturating_sub(1) });
+    for y in 0..h {
+        let (a, b) = near(y, half_h);
+        let (a, b) = (&small[a * half_w * parts..][..half_w * parts], &small[b * half_w * parts..][..half_w * parts]);
+        for x in 0..w {
+            let (l, r) = near(x, half_w);
+            for c in 0..parts {
+                let (l, r) = (l * parts + c, r * parts + c);
+                put((y * w + x) * parts + c, (a[l] * 9.0 + (a[r] + b[l]) * 3.0 + b[r]) / 16.0);
+            }
+        }
+    }
+}
+
+/// What gets very soft is done with fewer pixels, which looks the same and takes a fraction of the time.
+fn coarse(w: usize, h: usize, sigma: f32) -> Option<f32> {
+    // (taking four pixels together is a small blur already, and so is going back)
+    (sigma >= 12.0 && w > 8 && h > 8).then(|| (sigma * sigma / 4.0 - 0.25).sqrt())
+}
+
+/// Blurs a picture, or only how much of each pixel is covered.
+#[cfg_attr(fast, optimize(speed))]
+fn soften(d: &mut [u8], w: usize, h: usize, parts: usize, sigma: f32) {
+    if let Some(less) = coarse(w, h, sigma) {
+        let mut small = halved(w, h, parts, |i| d[i] as f32);
+        blur(&mut small, w.div_ceil(2), h.div_ceil(2), parts, less);
+        return doubled(&small, w, h, parts, |i, v| d[i] = (v + 0.5) as u8);
+    }
+    let mut f: Vec<f32> = d.iter().map(|x| *x as f32).collect();
+    blur(&mut f, w, h, parts, sigma);
+    d.iter_mut().zip(&f).for_each(|(d, f)| *d = (f + 0.5) as u8);
+}
+
 /// Three averages in each direction come close to the bell curve.
+#[cfg_attr(fast, optimize(speed))]
 pub fn blur(f: &mut [f32], w: usize, h: usize, parts: usize, sigma: f32) {
-    // what gets very soft is done with fewer pixels, which looks the same and takes a fraction of the time
-    if sigma >= 12.0 && w > 8 && h > 8 {
-        let (half_w, half_h) = (w.div_ceil(2), h.div_ceil(2));
-        let mut small = vec![0.0f32; half_w * half_h * parts];
-        for y in 0..half_h {
-            let (a, b) = (2 * y * w * parts, (2 * y + 1).min(h - 1) * w * parts);
-            for x in 0..half_w {
-                let (l, r) = (2 * x * parts, (2 * x + 1).min(w - 1) * parts);
-                for c in 0..parts {
-                    small[(y * half_w + x) * parts + c] = (f[a + l + c] + f[a + r + c] + f[b + l + c] + f[b + r + c]) / 4.0;
-                }
-            }
-        }
-        // (taking four pixels together is a small blur already, and so is going back)
-        blur(&mut small, half_w, half_h, parts, (sigma * sigma / 4.0 - 0.25).sqrt());
-        for (y, row) in f.chunks_mut(w * parts).enumerate() {
-            let (a, b) = (y / 2, if y % 2 == 1 { (y / 2 + 1).min(half_h - 1) } else { (y / 2).saturating_sub(1) });
-            let (a, b) = (&small[a * half_w * parts..], &small[b * half_w * parts..]);
-            for (x, px) in row.chunks_mut(parts).enumerate() {
-                let (l, r) = (x / 2 * parts, if x % 2 == 1 { (x / 2 + 1).min(half_w - 1) } else { (x / 2).saturating_sub(1) } * parts);
-                for (c, v) in px.iter_mut().enumerate() {
-                    *v = (a[l + c] * 9.0 + (a[r + c] + b[l + c]) * 3.0 + b[r + c]) / 16.0;
-                }
-            }
-        }
-        return;
+    if let Some(less) = coarse(w, h, sigma) {
+        let mut small = halved(w, h, parts, |i| f[i]);
+        blur(&mut small, w.div_ceil(2), h.div_ceil(2), parts, less);
+        return doubled(&small, w, h, parts, |i, v| f[i] = v);
     }
     let v = sigma * sigma / 3.0;
     let r = ((12.0 * v + 1.0).sqrt() - 1.0) / 2.0;
@@ -473,20 +506,29 @@ pub fn blur(f: &mut [f32], w: usize, h: usize, parts: usize, sigma: f32) {
 /// A color already multiplied with how much it covers.
 pub type Px = [u8; 4];
 
-fn mul(a: u8, b: u8) -> u8 {
-    ((a as u32 * b as u32 + 128) * 257 >> 16) as u8
-}
+// (every other one of the four parts, so that each has room for a product)
+const EVEN: u32 = 0xff_00ff;
 
+/// A color that covers only so much (of 255) of what it did.
+#[cfg_attr(fast, optimize(speed))]
 pub fn dim(c: Px, by: u8) -> Px {
-    if by == 255 { c } else { c.map(|x| mul(x, by)) }
+    if by == 255 {
+        return c;
+    }
+    let (c, by) = (u32::from_le_bytes(c), by as u32);
+    let (a, b) = ((c & EVEN) * by + 0x80_0080, (c >> 8 & EVEN) * by + 0x80_0080);
+    ((a + (a >> 8 & EVEN)) >> 8 & EVEN | (b + (b >> 8 & EVEN)) & !EVEN).to_le_bytes()
 }
 
+#[cfg_attr(fast, optimize(speed))]
 pub fn over(top: Px, under: Px) -> Px {
     if top[3] == 255 {
         return top;
     }
-    let rest = 255 - top[3];
-    std::array::from_fn(|k| top[k].saturating_add(mul(under[k], rest)))
+    let (t, u) = (u32::from_le_bytes(top), u32::from_le_bytes(dim(under, 255 - top[3])));
+    // (more than 255 stays 255)
+    let full = |x: u32| (x | (x >> 8 & 0x1_0001) * 255) & EVEN;
+    (full((t & EVEN) + (u & EVEN)) | full((t >> 8 & EVEN) + (u >> 8 & EVEN)) << 8).to_le_bytes()
 }
 
 #[derive(Clone)]
@@ -513,8 +555,31 @@ impl Canvas {
         &mut self.px[(y - self.area[1]) as usize * w..][..w]
     }
 
+    /// Lays one color over what is there.
+    pub fn flat(&mut self, area: Area, mask: Option<&Mask>, hole: &Hole, c: Px) {
+        if c[3] < 255 || mask.is_some() || hole.mask.is_some() {
+            return self.put(area, mask, hole, &mut |_, _, row| row.fill(c));
+        }
+        let area = meet(meet(area, hole.area), self.area);
+        if !void(area) {
+            let left = self.area[0];
+            (area[1]..area[3]).for_each(|y| self.row(y)[(area[0] - left) as usize..(area[2] - left) as usize].fill(c));
+        }
+    }
+
+    /// Lays another picture over it.
+    pub fn lay(&mut self, top: &Canvas, hole: &Hole) {
+        self.put(top.area, None, hole, &mut |x, y, row| {
+            let a = top.area;
+            let start = (y - a[1]) as usize * (a[2] - a[0]) as usize + (x - a[0]) as usize;
+            row.copy_from_slice(&top.px[start..start + row.len()]);
+        });
+    }
+
     /// Lays colors over what is there, as far as the mask and the hole let them through.
-    pub fn put(&mut self, area: Area, mask: Option<&Mask>, hole: &Hole, ink: &mut dyn FnMut(i32, i32) -> Px) {
+    /// `ink` tells them for a part of a row, from this place on.
+    #[cfg_attr(fast, optimize(speed))]
+    pub fn put(&mut self, area: Area, mask: Option<&Mask>, hole: &Hole, ink: &mut dyn FnMut(i32, i32, &mut [Px])) {
         let mut area = meet(meet(area, hole.area), self.area);
         if let Some(m) = mask {
             area = meet(area, m.area);
@@ -522,24 +587,15 @@ impl Canvas {
         if void(area) {
             return;
         }
-        let left = self.area[0];
-        fn line<'m>(m: Option<&'m Mask>, area: Area, y: i32) -> Option<&'m [u8]> {
-            let m = m?;
-            let start = (y - m.area[1]) as usize * (m.area[2] - m.area[0]) as usize + (area[0] - m.area[0]) as usize;
-            Some(&m.a[start..start + (area[2] - area[0]) as usize])
-        }
+        let (left, w) = ((area[0] - self.area[0]) as usize, (area[2] - area[0]) as usize);
+        let mut line = vec![[0; 4]; w];
         for y in area[1]..area[3] {
-            let (a, b) = (line(mask, area, y), line(hole.mask.as_ref(), area, y));
-            let row = &mut self.row(y)[(area[0] - left) as usize..(area[2] - left) as usize];
-            for (k, p) in row.iter_mut().enumerate() {
-                let mut c = a.map_or(255, |a| a[k]);
-                if let Some(b) = b {
-                    c = mul(c, b[k]);
-                }
-                if c > 0 {
-                    *p = over(dim(ink(area[0] + k as i32, y), c), *p);
-                }
+            ink(area[0], y, &mut line);
+            for m in [mask, hole.mask.as_ref()].into_iter().flatten() {
+                let start = (y - m.area[1]) as usize * (m.area[2] - m.area[0]) as usize + (area[0] - m.area[0]) as usize;
+                line.iter_mut().zip(&m.a[start..start + w]).for_each(|(c, by)| *c = dim(*c, *by));
             }
+            self.row(y)[left..left + w].iter_mut().zip(&line).for_each(|(p, c)| *p = over(*c, *p));
         }
     }
 
@@ -550,9 +606,7 @@ impl Canvas {
 
     pub fn blur(&mut self, sigma: f32) {
         let (w, h) = size(self.area);
-        let mut f: Vec<f32> = self.px.iter().flatten().map(|x| *x as f32).collect();
-        blur(&mut f, w, h, 4, sigma);
-        self.px = f.chunks(4).map(|c| [c[0], c[1], c[2], c[3]].map(|x| (x + 0.5) as u8)).collect();
+        soften(self.px.as_flattened_mut(), w, h, 4, sigma);
     }
 }
 
@@ -566,6 +620,7 @@ pub struct Bitmap {
 
 impl Bitmap {
     /// Made bigger or smaller, each pixel a fair mix of those it stands for.
+    #[cfg_attr(fast, optimize(speed))]
     pub fn scaled(&self, w: usize, h: usize) -> Bitmap {
         if (w, h) == (self.w, self.h) || w * h == 0 || self.px.is_empty() {
             return self.clone();
