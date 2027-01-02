@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
-"""Tunes the script engine for the release build (called by build-small.sh).
+"""Prepares four libraries for the release build (called by build-small.sh), in copies of their own.
 
-Everything in nakedeye is compiled for size, but a few dozen small functions of QuickJS take 80% of
-the time a page's scripts need. This copies the crate out of cargo's cache and marks just those to be
-compiled for speed: pages run 12 to 30% faster for 12 KB. Nothing in the crate's logic is changed.
+QuickJS, the script engine: everything in nakedeye is compiled for size, but a few dozen small
+functions of the engine take 80% of the time a page's scripts need. Just those are marked to be
+compiled for speed: pages run 12 to 30% faster for 12 KB. Besides, three functions that pages don't
+rely on yet are left out with the bytecode reader that only they need, and its messages are put
+together by 60 lines here instead of the C library's printf.
+
+ring, the cryptography: it holds 176 KB of multiples of two fixed points, ready to add up, so that a
+server can make thousands of keys a second. nakedeye makes one or two for each connection. They are
+computed with ring's own general multiplication instead, which ring uses in the same handshake for
+the other side's key: about 0.1 ms more per connection. And where ring has the same routine for
+several kinds of processors, two are kept: the plain one, and that for processors with AES and SHA
+instructions. scripts/tune_test.py compares the results.
+
+rustls and rustls-webpki, encrypted connections: what only a server, QUIC, encrypted hellos, packed
+certificates and lists of revoked ones need is left out. All checks of a connection stay as they are.
 
 Usage: tune.py <rust-target> <folder for the copies>. Prints the cargo setting that uses the copies.
 """
@@ -49,16 +61,150 @@ def definition(text, name):
         brace, semi = text.find("{", m.end()), text.find(";", m.end())
         if brace >= 0 and (semi < 0 or brace < semi):
             return m.start(), text.index("\n}\n", m.start()) + 3
-    sys.exit(f"tune.py: {name} is not in this version of QuickJS")
+    sys.exit(f"tune.py: {name} is not in this version of the library")
+
+
+# Printing for the engine's messages and dates, which only know %s, %c, %d, %u and %x: the C library's
+# own brings along floating point and wide characters (10 KB with a static musl).
+PRINT = r"""
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+int ne_vsnprintf(char *to, size_t size, const char *f, va_list ap);
+int ne_snprintf(char *to, size_t size, const char *f, ...);
+#undef printf
+#undef snprintf
+#undef vsnprintf
+#define printf(...) ((void)0)
+#define snprintf ne_snprintf
+#define vsnprintf ne_vsnprintf
+"""
+PRINT_BODY = r"""
+int ne_vsnprintf(char *to, size_t size, const char *f, va_list ap)
+{
+    size_t n = 0;
+#define PUT(c) do { if (n + 1 < size) to[n] = (c); n++; } while (0)
+    for (; *f; f++) {
+        char num[24], sign = 0;
+        const char *s = num + sizeof(num);
+        int zero = 0, left = 0, plus = 0, wide = 0, most = -1, big = 0, len = 0;
+        if (*f != '%') {
+            PUT(*f);
+            continue;
+        }
+        for (f++; *f == '0' || *f == '-' || *f == '+'; f++) {
+            zero |= *f == '0';
+            left |= *f == '-';
+            plus |= *f == '+';
+        }
+        if (*f == '*')
+            wide = va_arg(ap, int), f++;
+        for (; *f >= '0' && *f <= '9'; f++)
+            wide = wide * 10 + *f - '0';
+        if (*f == '.') {
+            most = 0;
+            if (*++f == '*')
+                most = va_arg(ap, int), f++;
+            for (; *f >= '0' && *f <= '9'; f++)
+                most = most * 10 + *f - '0';
+        }
+        for (; *f == 'l' || *f == 'z'; f++)
+            big = 1;
+        if (*f == 's') {
+            s = va_arg(ap, const char *);
+            if (!s)
+                s = "(null)";
+            while (most != len && s[len])
+                len++;
+        } else if (*f == 'd' || *f == 'u' || *f == 'x') {
+            uint64_t v;
+            unsigned base = *f == 'x' ? 16 : 10;
+            if (*f == 'd') {
+                int64_t i = big ? va_arg(ap, int64_t) : va_arg(ap, int);
+                sign = i < 0 ? '-' : plus ? '+' : 0;
+                v = i < 0 ? -(uint64_t)i : (uint64_t)i;
+            } else {
+                v = big ? va_arg(ap, uint64_t) : va_arg(ap, unsigned);
+            }
+            do {
+                *(char *)--s = "0123456789abcdef"[v % base];
+                len++;
+            } while (v /= base);
+        } else {
+            *(char *)--s = *f == 'c' ? va_arg(ap, int) : *f;
+            len = 1;
+        }
+        wide -= len + !!sign;
+        if (!left && !zero)
+            for (; wide > 0; wide--)
+                PUT(' ');
+        if (sign)
+            PUT(sign);
+        if (!left)
+            for (; wide > 0; wide--)
+                PUT('0');
+        for (; len > 0; len--)
+            PUT(*s++);
+        for (; wide > 0; wide--)
+            PUT(' ');
+    }
+#undef PUT
+    if (size)
+        to[n < size ? n : size - 1] = 0;
+    return n;
+}
+
+int ne_snprintf(char *to, size_t size, const char *f, ...)
+{
+    va_list ap;
+    int n;
+    va_start(ap, f);
+    n = ne_vsnprintf(to, size, f, ap);
+    va_end(ap);
+    return n;
+}
+
+/* (this one of the C library's prints, too, and the names of threads are only for looking at) */
+int pthread_setname_np(pthread_t thread, const char *name)
+{
+    return 0;
+}
+
+/* The engine needs these for doubles, so nothing else is needed for floats. */
+#define ONE(name) float name##f(float x) { return (float)name(x); }
+#define TWO(name) float name##f(float x, float y) { return (float)name(x, y); }
+ONE(sin) ONE(cos) ONE(tan) ONE(atan) ONE(cbrt) TWO(atan2) TWO(pow) TWO(fmod) TWO(hypot)
+"""
 
 
 def engine(folder):
+    # Three functions of the newest JavaScript come as 6 KB of ready-made bytecode, and are all that
+    # needs the reader for it. Array.fromAsync is in src/dom.js instead; the other two have yet to
+    # reach most browsers, so that pages look before they use them.
+    path = os.path.join(folder, "quickjs", "quickjs.c")
+    text = open(path, encoding="utf-8").read()
+    text, n = re.subn(r'#include "builtin-[a-z-]+\.h"\n', "", text)
+    text, m = re.subn(r"    JS_DefineAutoInitProperty\(ctx, obj\d, \w+,\s+JS_AUTOINIT_ID_BYTECODE,[^;]*;\n", "", text)
+    assert (n, m) == (3, 3)
+    text = replace_body(text, "js_bytecode_autoinit", "    return JS_UNDEFINED;\n")
+    for name in ["js_call_function", "js_getOwnPropertyKeys", "js_hasOwnEnumProperty", "js_bytecode_eval"]:
+        a, b = definition(text, name)
+        text = text[:a] + text[b:]
+    # numbers in JSON are read the way those in scripts are
+    old = "s->token.u.num.val = js_float64(strtod((const char *)p_start, NULL));"
+    assert text.count(old) == 1
+    text = text.replace(old, "JSATODTempMem mem;\n    s->token.u.num.val = js_float64(js_atod((const char *)p_start, NULL, 10, 0, &mem));")
+    open(path, "w", encoding="utf-8", newline="\n").write(text)
     for name in ["quickjs.c", "libregexp.c", "libunicode.c", "dtoa.c"]:
         path = os.path.join(folder, "quickjs", name)
         text = open(path, encoding="utf-8").read()
         for f in HOT if name == "quickjs.c" else []:
             a, b = definition(text, f)
             text = text[:a] + "HOT_ON\n" + ("APART " if f == "js_free_value_rt" else "") + text[a:b] + "HOT_OFF\n" + text[b:]
+        if "linux" in target:
+            text = PRINT + text + (PRINT_BODY if name == "quickjs.c" else "")
         open(path, "w", encoding="utf-8", newline="\n").write(HEAD + text + TAIL)
     # clang can only be told to save space on top of a fast build, not the other way round
     path = os.path.join(folder, "build.rs")
@@ -70,11 +216,155 @@ def engine(folder):
     open(path, "w", encoding="utf-8", newline="\n").write(text)
 
 
+def replace_body(text, name, body):
+    a, b = definition(text, name)
+    return text[:a] + text[a:text.index("{", a)] + "{\n" + body + "}\n" + text[b:]
+
+
+def sections(folder):
+    """Puts each function of the assembly files for Linux in a section of its own, as compilers do,
+    so that the linker can leave out those that nothing calls. (On a Mac it takes one line.)"""
+    for name in os.listdir(folder):
+        if name.endswith(("-macosx.S", "-ios64.S")):
+            with open(os.path.join(folder, name), "a", encoding="utf-8", newline="\n") as f:
+                f.write("\n#if defined(__APPLE__)\n.subsections_via_symbols\n#endif\n")
+        if not name.endswith(("-elf.S", "-linux64.S")):
+            continue
+        path = os.path.join(folder, name)
+        out, last, code = [], "", True
+        for line in open(path, encoding="utf-8").read().split("\n"):
+            start = re.match(r"\.(?:globl|type)\s+(\w+)(?:\s*$|,\s*[@%]function)", line)
+            if re.match(r"\.text|\.section", line):
+                code = line.startswith(".text")
+            elif start and start.group(1) != last:
+                # no function may run on into the next one
+                end = next((l for l in reversed(out) if re.match(r"\s+[a-z]|\.byte\s+0xf3,0xc3|\.inst", l)), "ret")
+                if last and code and not re.match(r"\s*(ret|rep|jmp|b|br|\.byte\s+0xf3,0xc3)\b", end):
+                    sys.exit(f"tune.py: {name}: {last} runs on into {start.group(1)}: {end!r}")
+                last = start.group(1)
+                out.append(f'.section .text.{last},"ax",%progbits')
+            out.append(line)
+        open(path, "w", encoding="utf-8", newline="\n").write("\n".join(out))
+
+
+def crypto(folder):
+    path = os.path.join(folder, "crypto", "fipsmodule", "ec", "p256-nistz.c")
+    text = open(path, encoding="utf-8").read()
+    table = '#include "p256-nistz-table.h"'
+    assert text.count(table) == 1
+    # the first entry of the table: the generator itself, in the form the multiplication takes
+    text = text.replace(table, """static const BN_ULONG ONE_G[2][P256_LIMBS] = {
+    {TOBN(0x79e730d4, 0x18a9143c), TOBN(0x75ba95fc, 0x5fedb601),
+     TOBN(0x79fb732b, 0x77622510), TOBN(0x18905f76, 0xa53755c6)},
+    {TOBN(0xddf25357, 0xce95560a), TOBN(0x8b4ab8e4, 0xba19e45c),
+     TOBN(0xd2e88688, 0xdd21f325), TOBN(0x8571ff18, 0x25885d85)},
+};""")
+    text = replace_body(text, "p256_point_mul_base", "  p256_point_mul(r, scalar, ONE_G[0], ONE_G[1]);\n")
+    text = replace_body(text, "p256_point_mul_base_vartime", "  p256_point_mul(r, g_scalar, ONE_G[0], ONE_G[1]);\n")
+    # what only the table needed
+    for name in ["booth_recode_w7", "calc_first_wvalue", "calc_wvalue"]:
+        a, b = definition(text, name)
+        text = text[:a] + text[b:]
+    open(path, "w", encoding="utf-8", newline="\n").write(text)
+
+    # One version of each routine is enough besides the plain one: that for processors with AES, SHA
+    # and carry-less multiplication, without the faster ones for AVX, AVX2 and ADX.
+    edit(folder, "src/cpu.rs", ("""                    const STATICALLY_DETECTED: bool""", """                    if matches!(stringify!($Name).as_bytes(), b"Avx" | b"Avx2" | b"VAesClmul" | b"Movbe" | b"Adx" | b"Bmi1" | b"Bmi2") {
+                        return None;
+                    }
+                    const STATICALLY_DETECTED: bool"""))
+    path = os.path.join(folder, "src", "aead", "aes_gcm.rs")
+    text = open(path, encoding="utf-8").read()
+    both = '#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]\n    '
+    for what in ["Simd(Combo<aes::vp::Key, gcm::fallback::Key>)", "    if let Some(cpu) = cpu.get_feature() {\n            return Self::new_ssse3", "#[inline(never)]\n    fn new_ssse3("]:
+        assert text.count(both + what) == 1, what
+        text = text.replace(both + what, '#[cfg(target_arch = "x86")]\n    ' + what)
+    text, n = re.subn(r'target_arch = "x86_64",\s+(target_arch = "x86"\s+\)\)\]\s+DynKey::Simd\(c\))', r"\1", text)
+    assert n == 2
+    open(path, "w", encoding="utf-8", newline="\n").write(text)
+    edit(folder, "src/digest/sha2/sha2_32.rs", ("""            } else if let Some(cpu) = cpu.get_feature() {
+                sha2_32_ffi!(unsafe { Ssse3 => sha256_block_data_order_ssse3 }, state, data, cpu)
+""", ""))
+    edit(folder, "crypto/fipsmodule/ec/p256-nistz.c", ('#include "p256-nistz.h"\n', '#include "p256-nistz.h"\n#define avx2_available 0\n#define adx_bmi2_available 0\n'))
+    sections(os.path.join(folder, "pregenerated"))
+    for name in ["x86_64-mont-elf.S", "x86_64-mont-macosx.S"]:
+        # (this choice is made in the assembly itself, by a flag that is now always 0)
+        path = os.path.join(folder, "pregenerated", name)
+        text = open(path, encoding="utf-8").read()
+        text = re.sub(r"\.(extern|hidden|private_extern)\s+_?bn_sqrx8x_internal\n", "", text)
+        text, n = re.subn(r"call\s+_?bn_sqrx8x_internal\n", "ud2\n", text)
+        assert n == 1
+        open(path, "w", encoding="utf-8", newline="\n").write(text)
+
+    path = os.path.join(folder, "crypto", "curve25519", "curve25519.c")
+    text = open(path, encoding="utf-8").read()
+    text = replace_body(text, "x25519_public_from_private_generic_masked", """  static const uint8_t base[32] = {9};
+  (void)use_adx;
+  x25519_scalar_mult_generic_masked(out_public_value, private_key_masked, base);
+""")
+    open(path, "w", encoding="utf-8", newline="\n").write(text)
+
+
+def edit(folder, name, *changes):
+    """Puts new text in place of old, and stops if the library isn't the one this was written for."""
+    path = os.path.join(folder, *name.split("/"))
+    text = open(path, encoding="utf-8").read()
+    for old, new in changes:
+        if text.count(old) != 1:
+            sys.exit(f"tune.py: {name} is not as it was: {text.count(old)} times {old[:70]!r}")
+        text = text.replace(old, new)
+    open(path, "w", encoding="utf-8", newline="\n").write(text)
+
+
+def rust_body(text, start, body):
+    """The same text with another body for the function that begins with `start`."""
+    a = text.index(start)
+    b = text.index("{\n", a) + 1
+    indent = re.search(r"( *)$", text[:a]).group(1)
+    return text[:b] + "\n" + indent + "    " + body + text[text.index("\n" + indent + "}\n", b):]
+
+
+def handshake(folder):
+    # A client is never greeted by another client.
+    edit(folder, "src/msgs/handshake.rs", (
+        "HandshakePayload::ClientHello(ClientHelloPayload::read(&mut sub)?)",
+        'return Err(InvalidMessage::UnexpectedMessage("ClientHello"));'))
+    # No encrypted hello is ever set up here: with a field that has no value, its types have none
+    # either, and the compiler leaves out all that handles them.
+    never = "never: core::convert::Infallible,\n"
+    edit(folder, "src/client/ech.rs",
+         ("pub struct EchConfig {\n", "pub struct EchConfig {\n    " + never),
+         ("pub struct EchGreaseConfig {\n", "pub struct EchGreaseConfig {\n    " + never),
+         ("pub(crate) struct EchState {\n", "pub(crate) struct EchState {\n    " + never))
+    path = os.path.join(folder, "src", "client", "ech.rs")
+    text = open(path, encoding="utf-8").read()
+    for start in ["    pub fn new(\n        ech_config_list", "    pub fn new(suite: &'static dyn Hpke", "    pub(crate) fn grease_ext(", "    pub(crate) fn new(\n        config: &EchConfig"]:
+        text = rust_body(text, start.lstrip(" "), "unreachable!()")
+    open(path, "w", encoding="utf-8", newline="\n").write(text)
+    # Names of 353 old cipher suites that nothing in the library mentions.
+    path = os.path.join(folder, "src", "enums.rs")
+    text = open(path, encoding="utf-8").read()
+    a = text.index("    !Debug:\n")
+    text = text[:a] + text[text.index("    }\n}\n", a):]
+    open(path, "w", encoding="utf-8", newline="\n").write(text)
+    # Certificates are never asked for in packed form.
+    edit(folder, "src/client/tls13.rs", ("Ok(if self.hello.offered_cert_compression {", "Ok(if false {"))
+    edit(folder, "src/common_state.rs", ("        self.protocol == Protocol::Quic\n", "        false\n"))
+
+
+def certificates(folder):
+    # No lists of revoked certificates are ever given to it. (The same trick.)
+    edit(folder, "src/crl/mod.rs", ("pub struct RevocationOptions<'a> {\n", "pub struct RevocationOptions<'a> {\n    never: core::convert::Infallible,\n"))
+    path = os.path.join(folder, "src", "crl", "mod.rs")
+    text = open(path, encoding="utf-8").read()
+    open(path, "w", encoding="utf-8", newline="\n").write(rust_body(text, "pub fn build(self)", "unreachable!()"))
+
+
 target, out = sys.argv[1], os.path.abspath(sys.argv[2])
 meta = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target], check=True, stdout=subprocess.PIPE).stdout)
 copies = []
 for package in meta["packages"]:
-    change = {"rquickjs-sys": engine}.get(package["name"])
+    change = {"rquickjs-sys": engine, "ring": crypto, "rustls": handshake, "rustls-webpki": certificates}.get(package["name"])
     if change:
         folder = os.path.join(out, package["name"])
         shutil.rmtree(folder, ignore_errors=True)

@@ -1,7 +1,8 @@
 // Turns HTML into what a human would actually see, plus numbered things to click and fill.
-use crate::css::{self, Color, Comb, Compound, Decl, Sheet};
+use crate::css::{self, Color, Pseudo, Sheet};
 use crate::guard;
-use std::collections::HashMap;
+use crate::style::{self, Vars, is_elem};
+use std::{collections::HashMap, rc::Rc};
 
 pub struct Node {
     pub tag: String, // "" for text, "#comment" for comments
@@ -57,148 +58,22 @@ pub fn clean(d: &mut Doc) {
     }
 }
 
-// ---------- selector matching ----------
+// ---------- styles ----------
 
-fn prev_elem(doc: &Doc, i: usize) -> Option<usize> {
-    let p = doc.nodes[i].parent?;
-    let sibs = &doc.nodes[p].children;
-    let pos = sibs.iter().position(|&s| s == i)?;
-    sibs[..pos].iter().rev().cloned().find(|&s| is_elem(&doc.nodes[s]))
+/// What an element is told, and the custom properties its children get.
+fn cascade(doc: &Doc, sheet: &Sheet, i: usize, up: &Rc<Vars>) -> (HashMap<&'static str, Rc<str>>, Rc<Vars>) {
+    let (all, vars) = style::declared(doc, sheet, i, Pseudo::None, &style::rules(doc, sheet, i), up);
+    let mut m: HashMap<&'static str, Rc<str>> = HashMap::new();
+    if doc.nodes[i].attr("hidden").is_some() {
+        m.insert("display", "none".into());
+    }
+    m.extend(all);
+    (m, vars)
 }
 
-fn is_elem(n: &Node) -> bool {
-    !n.tag.is_empty() && !n.tag.starts_with('#')
-}
-
-fn match_compound(doc: &Doc, i: usize, c: &Compound) -> bool {
-    let n = &doc.nodes[i];
-    if !is_elem(n) {
-        return false;
-    }
-    if let Some(t) = &c.tag {
-        if *t != n.tag {
-            return false;
-        }
-    }
-    if let Some(id) = &c.id {
-        if n.attr("id") != Some(id.as_str()) {
-            return false;
-        }
-    }
-    for cl in &c.classes {
-        if !n.classes.iter().any(|x| x == cl) {
-            return false;
-        }
-    }
-    if c.link && !(n.tag == "a" && n.attr("href").is_some()) {
-        return false;
-    }
-    if c.first && n.elem_index != 0 {
-        return false;
-    }
-    if c.last && n.elem_index + 1 != n.elem_count {
-        return false;
-    }
-    for (k, op, v) in &c.attrs {
-        let Some(a) = n.attr(k) else { return false };
-        let ok = match op.as_str() {
-            "" => true,
-            "=" => a == v,
-            "~=" => a.split_whitespace().any(|w| w == v),
-            "|=" => a == v || a.starts_with(&format!("{v}-")),
-            "^=" => !v.is_empty() && a.starts_with(v.as_str()),
-            "$=" => !v.is_empty() && a.ends_with(v.as_str()),
-            "*=" => !v.is_empty() && a.contains(v.as_str()),
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-fn match_from(doc: &Doc, i: usize, parts: &[(Compound, Option<Comb>)]) -> bool {
-    if !match_compound(doc, i, &parts[0].0) {
-        return false;
-    }
-    let Some(comb) = &parts[0].1 else { return true };
-    let rest = &parts[1..];
-    if rest.is_empty() {
-        return true;
-    }
-    match comb {
-        Comb::Child => doc.nodes[i].parent.map_or(false, |p| match_from(doc, p, rest)),
-        Comb::Desc => {
-            let mut p = doc.nodes[i].parent;
-            while let Some(x) = p {
-                if match_from(doc, x, rest) {
-                    return true;
-                }
-                p = doc.nodes[x].parent;
-            }
-            false
-        }
-        Comb::Next => prev_elem(doc, i).map_or(false, |s| match_from(doc, s, rest)),
-        Comb::Sib => {
-            let mut s = prev_elem(doc, i);
-            while let Some(x) = s {
-                if match_from(doc, x, rest) {
-                    return true;
-                }
-                s = prev_elem(doc, x);
-            }
-            false
-        }
-    }
-}
-
-// computed (winning) declarations for one element
-fn cascade(doc: &Doc, sheet: &Sheet, i: usize) -> HashMap<String, String> {
-    let n = &doc.nodes[i];
-    let mut cands: Vec<usize> = vec![];
-    if let Some(id) = n.attr("id") {
-        if let Some(v) = sheet.by_id.get(id) {
-            cands.extend(v);
-        }
-    }
-    for c in &n.classes {
-        if let Some(v) = sheet.by_class.get(c) {
-            cands.extend(v);
-        }
-    }
-    if let Some(v) = sheet.by_tag.get(&n.tag) {
-        cands.extend(v);
-    }
-    cands.extend(&sheet.any);
-    // (important, specificity, order)
-    let mut win: HashMap<String, ((bool, u32, u32), String)> = HashMap::new();
-    let mut put = |d: &Decl, spec: u32, order: u32| {
-        let key = (d.important, spec, order);
-        match win.get(&d.prop) {
-            Some((k, _)) if *k > key => {}
-            _ => {
-                win.insert(d.prop.clone(), (key, d.value.clone()));
-            }
-        }
-    };
-    if n.attr("hidden").is_some() {
-        put(&Decl { prop: "display".into(), value: "none".into(), important: false }, 0, 0);
-    }
-    for r in cands {
-        let rule = &sheet.rules[r];
-        if match_from(doc, i, &rule.sel.parts) {
-            for d in rule.decls.iter() {
-                put(d, rule.sel.spec, rule.order);
-            }
-        }
-    }
-    if let Some(st) = n.attr("style") {
-        for d in css::parse_decls(st) {
-            put(&d, 1 << 30, u32::MAX);
-        }
-    }
-    win.into_iter().map(|(k, (_, v))| (k, v)).collect()
+/// One property of an element, where its surroundings don't matter.
+fn prop(doc: &Doc, sheet: &Sheet, i: usize, name: &str) -> Option<Rc<str>> {
+    cascade(doc, sheet, i, &Rc::default()).0.remove(name)
 }
 
 // ---------- the visible page ----------
@@ -263,6 +138,7 @@ struct Ctx {
     cliptext: bool,
     flex: bool,
     form: Option<usize>,
+    vars: Rc<Vars>,
 }
 
 const BLOCK: &[&str] = &[
@@ -474,7 +350,7 @@ impl<'a> R<'a> {
             fn opts(doc: &Doc, sheet: &Sheet, i: usize, gone: bool, out: &mut Vec<(String, String, bool)>, hidden: &mut Vec<usize>) {
                 for &c in &doc.nodes[i].children {
                     let o = &doc.nodes[c];
-                    let gone = gone || cascade(doc, sheet, c).get("display").map_or(false, |v| v == "none");
+                    let gone = gone || prop(doc, sheet, c, "display").is_some_and(|v| &*v == "none");
                     if o.tag == "option" {
                         let label = text_of(doc, c);
                         let v = o.attr("value").map(|s| s.to_string()).unwrap_or(label.clone());
@@ -600,8 +476,8 @@ impl<'a> R<'a> {
             self.hide(i, "closed dialog");
             return;
         }
-        let st = cascade(self.doc, self.sheet, i);
-        let g = |k: &str| st.get(k).map(|s| s.as_str());
+        let (st, vars) = cascade(self.doc, self.sheet, i, &ctx.vars);
+        let g = |k: &str| st.get(k).map(|s| &**s);
         // ---- hiding rules ----
         if g("display") == Some("none") {
             return self.hide(i, "display:none");
@@ -610,13 +486,14 @@ impl<'a> R<'a> {
             return self.hide(i, "content-visibility:hidden");
         }
         let mut c = ctx.clone();
+        c.vars = vars;
         match g("visibility") {
             Some("hidden") | Some("collapse") => c.visible = false,
             Some("visible") => c.visible = true,
             _ => {}
         }
         if let Some(o) = g("opacity") {
-            let o: f32 = if let Some(p) = o.strip_suffix('%') { p.parse::<f32>().unwrap_or(100.0) / 100.0 } else { o.parse().unwrap_or(1.0) };
+            let o: f32 = if let Some(p) = o.strip_suffix('%') { css::real(p).unwrap_or(100.0) / 100.0 } else { css::real(o).unwrap_or(1.0) };
             c.opacity *= o;
         }
         if let Some(f) = g("filter") {
@@ -660,10 +537,10 @@ impl<'a> R<'a> {
             // children may set visibility:visible, so we only hide if nothing inside overrides it
             if self.reveal_ok(i) {
                 c.visible = true; // big section faded in by JavaScript on scroll: people do see it
-            } else if !self.any_visible_override(i) {
+            } else if !self.inside(i, &c.vars, "visibility", &|v| v == "visible") {
                 return self.hide(i, "visibility:hidden");
             }
-        } else if !c.visible && !self.any_visible_override(i) {
+        } else if !c.visible && !self.inside(i, &c.vars, "visibility", &|v| v == "visible") {
             return self.hide(i, "visibility:hidden");
         }
         if c.opacity < 0.05 {
@@ -710,10 +587,10 @@ impl<'a> R<'a> {
         let own_text: String = n.children.iter().filter(|&&k| self.doc.nodes[k].tag.is_empty()).map(|&k| self.doc.nodes[k].text.as_str()).collect();
         let has_text = own_text.chars().any(|c| c.is_alphanumeric());
         if has_text || c.font < 2.0 || c.color.a < 0.1 {
-            if c.font < 2.0 && !self.any_font_override(i) {
+            if c.font < 2.0 && !self.inside(i, &c.vars, "font-size", &|v| css::px(v, 0.0).is_some_and(|x| x >= 4.0)) {
                 return self.hide(i, "font too small to read");
             }
-            if c.color.a < 0.1 && !c.cliptext && !self.any_color_override(i) {
+            if c.color.a < 0.1 && !c.cliptext && !self.inside(i, &c.vars, "color", &|v| css::parse_color(v).is_some_and(|c| c.a > 0.3)) {
                 return self.hide(i, "transparent text");
             }
             // gradient/image text (background-clip:text): the fill is the image, so the colour test doesn't apply
@@ -905,26 +782,11 @@ impl<'a> R<'a> {
         t.len() >= 200 && guard::check(&t).is_none() && guard::check_visible(&t).is_none()
     }
 
-    fn any_visible_override(&self, i: usize) -> bool {
-        self.doc.nodes[i].children.iter().any(|&k| {
-            let n = &self.doc.nodes[k];
-            is_elem(n) && (cascade(self.doc, self.sheet, k).get("visibility").map(|v| v == "visible").unwrap_or(false) || self.any_visible_override(k))
-        })
-    }
-    fn any_font_override(&self, i: usize) -> bool {
-        self.doc.nodes[i].children.iter().any(|&k| {
-            let n = &self.doc.nodes[k];
-            is_elem(n)
-                && (cascade(self.doc, self.sheet, k).get("font-size").and_then(|v| css::px(v, 0.0)).map(|x| x >= 4.0).unwrap_or(false)
-                    || self.any_font_override(k))
-        })
-    }
-    fn any_color_override(&self, i: usize) -> bool {
-        self.doc.nodes[i].children.iter().any(|&k| {
-            let n = &self.doc.nodes[k];
-            is_elem(n)
-                && (cascade(self.doc, self.sheet, k).get("color").and_then(|v| css::parse_color(v)).map(|c| c.a > 0.3).unwrap_or(false)
-                    || self.any_color_override(k))
+    /// Whether something inside is told `test` of a property, so that it may show where its surroundings don't.
+    fn inside(&self, i: usize, vars: &Rc<Vars>, name: &str, test: &dyn Fn(&str) -> bool) -> bool {
+        self.doc.nodes[i].children.iter().filter(|&&k| is_elem(&self.doc.nodes[k])).any(|&k| {
+            let (st, vars) = cascade(self.doc, self.sheet, k, vars);
+            st.get(name).is_some_and(|v| test(v)) || self.inside(k, &vars, name, test)
         })
     }
 }
@@ -951,27 +813,30 @@ pub fn describe(c: &Control, k: usize) -> String {
     }
 }
 
-pub fn stylesheets(doc: &Doc) -> (Vec<String>, String) {
-    let mut links = vec![];
-    let mut inline = String::new();
-    for n in &doc.nodes {
-        if n.tag == "link" && n.attr("rel").map_or(false, |r| r.to_ascii_lowercase().split_whitespace().any(|w| w == "stylesheet")) {
-            let media = n.attr("media").unwrap_or("all").to_ascii_lowercase();
-            if media.contains("print") {
-                continue;
-            }
-            if let Some(h) = n.attr("href") {
-                links.push(h.to_string());
-            }
-        }
-    }
+pub enum Source {
+    Link(String),
+    Text(String),
+}
+
+/// Where the page's style rules are, in the order they count.
+pub fn stylesheets(doc: &Doc) -> Vec<Source> {
+    let mut all = vec![];
     for (i, n) in doc.nodes.iter().enumerate() {
-        if n.tag == "style" {
-            inline.push_str(&text_raw(doc, i));
-            inline.push('\n');
+        let style = n.tag == "style";
+        if !(style || n.tag == "link") || n.attr("disabled").is_some() || !css::media_applies(n.attr("media").unwrap_or("")) {
+            continue;
+        }
+        if style {
+            all.push(Source::Text(text_raw(doc, i)));
+            continue;
+        }
+        let rel = n.attr("rel").unwrap_or("").to_ascii_lowercase();
+        let rel = |w: &str| rel.split_whitespace().any(|r| r == w);
+        if let (true, Some(h)) = (rel("stylesheet") && !rel("alternate"), n.attr("href")) {
+            all.push(Source::Link(h.to_string()));
         }
     }
-    (links, inline)
+    all
 }
 
 fn text_raw(doc: &Doc, i: usize) -> String {
@@ -997,7 +862,7 @@ pub fn render(doc: &Doc, sheet: &Sheet) -> Page {
         js: doc.nodes.iter().any(|n| n.attr("data-ne-id").is_some()),
         plain: false,
     };
-    let ctx = Ctx { color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, bg: Some(Color { r: 255.0, g: 255.0, b: 255.0, a: 1.0 }), font: 16.0, opacity: 1.0, visible: true, pre: false, cliptext: false, flex: false, form: None };
+    let ctx = Ctx { color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, bg: Some(Color { r: 255.0, g: 255.0, b: 255.0, a: 1.0 }), font: 16.0, opacity: 1.0, visible: true, pre: false, cliptext: false, flex: false, form: None, vars: Rc::default() };
     // pre-collect <label for=..>: a label can sit after its field. Its place on the page is not known
     // yet, so the background is not either, and text that gives orders is never taken from here.
     let early = Ctx { bg: None, ..ctx.clone() };

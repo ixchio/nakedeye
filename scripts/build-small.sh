@@ -12,14 +12,15 @@ limit=2000000
 flags="-Zunstable-options -Cpanic=immediate-abort -Zfmt-debug=shallow -Zlocation-detail=none"
 case "$target" in
   *linux-musl)
-    flags="$flags -C linker-features=+lld -C link-arg=-Wl,--icf=all -C relocation-model=static -C target-feature=+crt-static -C force-unwind-tables=no -C link-arg=-Wl,--no-eh-frame-hdr"
+    # (what several functions have in common is moved into one of its own)
+    flags="$flags -C llvm-args=-enable-machine-outliner=always -C linker-features=+lld -C link-arg=-Wl,--icf=all -C relocation-model=static -C target-feature=+crt-static -C force-unwind-tables=no -C link-arg=-Wl,--no-eh-frame-hdr"
     tv=$(echo "$target" | tr '-' '_')
     export "CC_${tv}=${CC_MUSL:-gcc}"
     export "CFLAGS_${tv}=-Oz -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-asynchronous-unwind-tables -fno-stack-protector -ffunction-sections -fdata-sections"
     ;;
   *windows-msvc) flags="$flags -C target-feature=+crt-static" ;;
 esac
-# the script engine's busiest functions are compiled for speed
+# the script engine and the encryption library, each with what nakedeye never uses taken out
 tuned=$("$(command -v python3 || command -v python)" scripts/tune.py "$target" target/tuned)
 # its internal self-checks cost 45 KB; tests and debug builds keep them
 RUSTFLAGS="$flags" cargo "+$nightly" build --release --locked --target "$target" --features rquickjs/disable-assertions --config "$tuned" \

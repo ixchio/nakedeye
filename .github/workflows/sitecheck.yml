@@ -1,6 +1,6 @@
 name: site check
 
-# Temporary, on this branch only: the released 0.4.1 and the build being worked on, on the same sites.
+# Temporary, on this branch only: how big the coming build is on every platform, and whether it works there.
 on:
   push:
     branches: [real-sites]
@@ -8,28 +8,38 @@ on:
 permissions: {}
 
 jobs:
-  sites:
+  size:
     strategy:
       fail-fast: false
       matrix:
-        share: [0, 1, 2, 3, 4, 5]
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+        include:
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest,     target: aarch64-apple-darwin x86_64-apple-darwin }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - name: checkout
+        shell: bash
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: get the released build and build this one
+      - if: contains(matrix.target, 'musl')
+        run: (sudo apt-get update -q && sudo apt-get install -y -q musl-tools) > /dev/null
+      - shell: bash
+        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t "$(echo ${{ matrix.target }} | tr ' ' ',')" 2>&1 | tail -1
+      - shell: bash
         run: |
-          base="https://github.com/${{ github.repository }}/releases/download/v0.4.1"
-          curl -sSfLO "$base/nakedeye-linux-x86_64"
-          curl -sSfLO "$base/SHA256SUMS"
-          grep ' nakedeye-linux-x86_64$' SHA256SUMS | sha256sum -c
-          chmod +x nakedeye-linux-x86_64
-          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools time) > /dev/null
-          rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
-          scripts/build-small.sh x86_64-unknown-linux-musl out/nakedeye
-      - run: python3 scripts/bench_old_new.py nakedeye-linux-x86_64 out/nakedeye res ${{ matrix.share }} 6
+          sed -i.bak 's/^limit=2000000/limit=3000000/' scripts/build-small.sh
+          for t in ${{ matrix.target }}; do scripts/build-small.sh $t out/$t/nakedeye 2>&1 | tail -4; done
+          first=$(echo ${{ matrix.target }} | cut -d' ' -f1); cp out/$first/nakedeye out/nakedeye
+      - shell: bash
+        run: |
+          for b in out/*/nakedeye out/nakedeye; do
+            echo "== $b"; $b --version
+            $b https://pypi.org/project/requests/ > page.txt; head -c 200 page.txt; grep -qi requests page.txt
+            printf 'open https://pypi.org/project/requests/\nshot page.png\n' | $b | tail -2; ls -l page.png
+          done
