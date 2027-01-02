@@ -3,6 +3,7 @@ mod js;
 #[cfg(target_env = "musl")]
 mod math;
 mod net;
+mod nodes;
 
 use browser::Browser;
 use nakedeye::goods::*;

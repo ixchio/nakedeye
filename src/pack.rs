@@ -155,13 +155,28 @@ fn block(o: &mut Out, tokens: &[u32], last: bool) {
     o.put(a[256].0, a[256].1);
 }
 
+/// How many bytes are the same in both, from the start.
+#[cfg_attr(fast, optimize(speed))]
+fn same(a: &[u8], b: &[u8]) -> usize {
+    let mut n = 0;
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        let (x, y) = (x.try_into().map_or(0, u64::from_le_bytes), y.try_into().map_or(1, u64::from_le_bytes));
+        if x != y {
+            return n + ((x ^ y).trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    n + a[n..].iter().zip(&b[n..]).take_while(|(x, y)| x == y).count()
+}
+
 /// Packs a stretch of data so that another one can follow.
+#[cfg_attr(fast, optimize(speed))]
 pub fn deflate(d: &[u8], last: bool) -> Vec<u8> {
     let mut o = Out::default();
     let (mut heads, mut before) = (vec![u32::MAX; 1 << 15], vec![u32::MAX; 1 << 15]);
     let mut tokens = Vec::with_capacity(1 << 16);
     let mut i = 0;
-    let word = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let word = |i: usize| d[i..i + 4].try_into().map_or(0, u32::from_le_bytes);
     while i < d.len() {
         let (mut best, mut far) = (0, 0);
         if i + 4 <= d.len() {
@@ -176,7 +191,7 @@ pub fn deflate(d: &[u8], last: bool) -> Vec<u8> {
                     break;
                 }
                 if word(p) == now && (best == 0 || d[p + best.min(most - 1)] == d[i + best.min(most - 1)]) {
-                    let n = 4 + d[i + 4..i + most].iter().zip(&d[p + 4..]).take_while(|(a, b)| a == b).count();
+                    let n = same(&d[i..i + most], &d[p..p + most]);
                     if n > best {
                         (best, far) = (n, i - p);
                         if n >= 64 {
@@ -222,16 +237,28 @@ pub fn deflate(d: &[u8], last: bool) -> Vec<u8> {
     o.d
 }
 
-pub fn adler(d: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+#[cfg_attr(fast, optimize(speed))]
+fn sum(before: u32, d: &[u8]) -> u32 {
+    let (mut a, mut b) = (before & 0xffff, before >> 16);
     for c in d.chunks(5000) {
-        c.iter().for_each(|x| {
+        let four = c.chunks_exact(4);
+        let rest = four.remainder();
+        for x in four {
+            let x = [x[0] as u32, x[1] as u32, x[2] as u32, x[3] as u32];
+            b += 4 * (a + x[0]) + 3 * x[1] + 2 * x[2] + x[3];
+            a += x[0] + x[1] + x[2] + x[3];
+        }
+        for x in rest {
             a += *x as u32;
             b += a;
-        });
+        }
         (a, b) = (a % 65521, b % 65521);
     }
     b << 16 | a
+}
+
+pub fn adler(d: &[u8]) -> u32 {
+    sum(1, d)
 }
 
 /// The check of two stretches from that of each.
@@ -250,13 +277,12 @@ pub fn zlib(d: &[u8]) -> Vec<u8> {
 
 // ---------- PNG ----------
 
+#[cfg_attr(fast, optimize(speed))]
 fn chunk(out: &mut Vec<u8>, name: &[u8], d: &[u8]) {
+    let table: [u32; 256] = std::array::from_fn(|k| (0..8).fold(k as u32, |c, _| c >> 1 ^ if c & 1 == 1 { 0xedb8_8320 } else { 0 }));
     let mut c = !0u32;
     for b in name.iter().chain(d) {
-        c ^= *b as u32;
-        for _ in 0..8 {
-            c = c >> 1 ^ if c & 1 == 1 { 0xedb8_8320 } else { 0 };
-        }
+        c = c >> 8 ^ table[(c as u8 ^ b) as usize];
     }
     out.extend((d.len() as u32).to_be_bytes());
     out.extend(name);
@@ -264,40 +290,71 @@ fn chunk(out: &mut Vec<u8>, name: &[u8], d: &[u8]) {
     out.extend((!c).to_be_bytes());
 }
 
-/// Rows as what is different from the pixels before and above, whichever says least.
-fn filtered(rows: &[u8], above: &[u8], long: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows.len() + rows.len() / long + 1);
-    let mut up = above;
-    let mut tries = vec![vec![0u8; long]; 3];
-    for row in rows.chunks(long) {
-        if row == up {
-            out.push(2);
-            out.resize(out.len() + long, 0);
+/// Each of the four parts less that of the other.
+fn less(a: u32, b: u32) -> u32 {
+    (a | 0x8080_8080).wrapping_sub(b & 0x7f7f_7f7f) ^ (a ^ !b) & 0x8080_8080
+}
+
+/// Rows as what is different from the pixels before and above, whichever says least; and their check.
+#[cfg_attr(fast, optimize(speed))]
+fn filtered(rows: &[Px], above: &[Px], w: usize) -> (Vec<u8>, u32) {
+    let mut out = Vec::with_capacity(rows.len() * 3 + rows.len() / w);
+    let (mut up, mut check) = (above, 1);
+    let mut tries = [vec![0u32; w], vec![0u32; w], vec![0u32; w]];
+    // (on most pages, most rows are like the one above)
+    let none = [&[2][..], &vec![0; w * 3]].concat();
+    for row in rows.chunks(w) {
+        if same(row.as_flattened(), up.as_flattened()) == w * 4 {
+            out.extend_from_slice(&none);
+            let a = (check & 0xffff) + 2;
+            check = (((check >> 16) as u64 + a as u64 * none.len() as u64) % 65521) as u32 * 65536 + a % 65521;
             continue;
         }
-        let left = |k: usize, r: &[u8]| if k >= 3 { r[k - 3] } else { 0 };
-        for k in 0..long {
-            let (a, b, c) = (left(k, row), up[k], left(k, up));
-            tries[0][k] = row[k].wrapping_sub(a);
-            tries[1][k] = row[k].wrapping_sub(b);
-            let (p, q) = (b as i32 - c as i32, a as i32 - c as i32);
-            let (pa, pb, pc) = (p.abs(), q.abs(), (p + q).abs());
-            tries[2][k] = row[k].wrapping_sub(if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c });
+        let start = out.len();
+        let (mut a, mut c, mut new) = (0u32, 0u32, [0usize; 2]);
+        let [left, over, mixed] = &mut tries;
+        for (((p, q), l), o) in row.iter().zip(up).zip(&mut *left).zip(&mut *over) {
+            let (x, b) = (u32::from_le_bytes(*p), u32::from_le_bytes(*q));
+            (*l, *o) = (less(x, a) & 0xff_ffff, less(x, b) & 0xff_ffff);
+            new[0] += (*l != 0) as usize;
+            new[1] += (*o != 0) as usize;
+            a = x;
         }
-        let cost = |t: &[u8]| t.iter().map(|x| (*x as i8).unsigned_abs() as u32).sum::<u32>();
-        let best = (0..3).min_by_key(|k| cost(&tries[*k])).unwrap_or(0);
+        let mut best = (new[1] < new[0]) as usize;
+        // in a photo nothing is quite the same, and a guess from all neighbors gets closest
+        if new[best] * 2 > w {
+            a = 0;
+            for ((p, q), m) in row.iter().zip(up).zip(&mut *mixed) {
+                let (x, b) = (u32::from_le_bytes(*p), u32::from_le_bytes(*q));
+                let mut guess = 0;
+                for k in [0, 8, 16] {
+                    let (l, t, lt) = ((a >> k & 255) as i32, (b >> k & 255) as i32, (c >> k & 255) as i32);
+                    let (pa, pb) = (t - lt, l - lt);
+                    let (pa, pb, pc) = (pa.abs(), pb.abs(), (pa + pb).abs());
+                    guess |= (if pa <= pb && pa <= pc { l } else if pb <= pc { t } else { lt } as u32) << k;
+                }
+                *m = less(x, guess) & 0xff_ffff;
+                (a, c) = (x, b);
+            }
+            let cost = |t: &[u32]| t.iter().map(|x| (0..3).map(|k| ((x >> (8 * k)) as i8).unsigned_abs() as u32).sum::<u32>()).sum::<u32>();
+            best = (0..3).min_by_key(|k| cost(&tries[*k])).unwrap_or(0);
+        }
         out.push([1, 2, 4][best]);
-        out.extend(&tries[best]);
+        for p in &tries[best] {
+            let p = p.to_le_bytes();
+            out.extend([p[0], p[1], p[2]]);
+        }
+        check = sum(check, &out[start..]);
         up = row;
     }
-    out
+    (out, check)
 }
 
 /// Writes a picture band by band, each packed on a thread of its own.
 pub struct Png {
     w: usize,
     out: Vec<u8>,
-    above: Vec<u8>,
+    above: Vec<Px>,
     sum: u32,
     busy: std::collections::VecDeque<std::thread::JoinHandle<(Vec<u8>, u32, usize)>>,
 }
@@ -309,16 +366,15 @@ impl Png {
         head.extend([8, 2, 0, 0, 0]);
         chunk(&mut out, b"IHDR", &head);
         chunk(&mut out, b"IDAT", &[0x78, 0x01]);
-        Png { w, out, above: vec![0; w * 3], sum: 1, busy: Default::default() }
+        Png { w, out, above: vec![[0; 4]; w], sum: 1, busy: Default::default() }
     }
 
-    pub fn rows(&mut self, px: &[Px]) {
-        let rows: Vec<u8> = px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        let long = self.w * 3;
-        let above = std::mem::replace(&mut self.above, rows[rows.len() - long..].to_vec());
+    pub fn rows(&mut self, rows: Vec<Px>) {
+        let w = self.w;
+        let above = std::mem::replace(&mut self.above, rows[rows.len() - w..].to_vec());
         let work = move || {
-            let d = filtered(&rows, &above, long);
-            (deflate(&d, false), adler(&d), d.len())
+            let (d, check) = filtered(&rows, &above, w);
+            (deflate(&d, false), check, d.len())
         };
         while self.busy.len() >= std::thread::available_parallelism().map_or(2, |n| n.get()) {
             self.wait();

@@ -1,6 +1,7 @@
 name: site check
 
-# Temporary, on this branch only: which page functions take the time.
+# Temporary, on this branch only: the build being worked on and Blood Browser on the same sites.
+# Blood Browser is someone else's binary, so no step gets a token and the checkout keeps none.
 on:
   push:
     branches: [real-sites]
@@ -8,11 +9,11 @@ on:
 permissions: {}
 
 jobs:
-  prof:
+  sites:
     strategy:
       fail-fast: false
       matrix:
-        share: [0, 1, 2, 3, 4]
+        share: [0, 1, 2, 3, 4, 5, 6, 7]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -22,10 +23,11 @@ jobs:
           git remote add origin "https://github.com/${{ github.repository }}"
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - name: build with the profiler
+      - name: get Blood Browser and build nakedeye
         run: |
-          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools) > /dev/null
+          npm pack --silent @context-dot-dev/blood-browser-linux-x64@0.1.14
+          tar -xzf context-dot-dev-blood-browser-linux-x64-0.1.14.tgz
+          (sudo apt-get update -q && sudo apt-get install -y -q musl-tools time) > /dev/null
           rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t x86_64-unknown-linux-musl
-          sed -i 's/^# its internal self-checks.*/python3 scripts\/prof_patch.py target\/tuned/' scripts/build-small.sh
-          CARGO_PROFILE_RELEASE_STRIP=none scripts/build-small.sh x86_64-unknown-linux-musl || ls -la target/x86_64-unknown-linux-musl/release/nakedeye
-      - run: python3 scripts/bench_hosts.py target/x86_64-unknown-linux-musl/release/nakedeye ${{ matrix.share }} 5
+          scripts/build-small.sh x86_64-unknown-linux-musl out/nakedeye
+      - run: python3 scripts/bench_duel.py "$PWD/package/bin/blood-browser" "$PWD/out/nakedeye" ${{ matrix.share }} 8

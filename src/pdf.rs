@@ -180,7 +180,7 @@ impl Pdf<'_, '_> {
         let (w, h, full) = if flat { (1, 1, vec![strong]) } else { (w, h, full) };
         // (a PNG file holds the pixels the way a PDF takes them)
         let mut png = Png::new(w, h);
-        full.chunks(w * 64).for_each(|rows| png.rows(rows));
+        full.chunks(w * 64).for_each(|rows| png.rows(rows.to_vec()));
         let (png, mut i, mut data) = (png.end(), 8, vec![]);
         while let Some(n) = png.get(i..i + 4).map(|n| n.iter().fold(0, |a, b| a << 8 | *b as usize)) {
             if png.get(i + 4) == Some(&b'I') && png.get(i + 5) == Some(&b'D') {

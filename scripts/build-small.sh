@@ -9,7 +9,8 @@ nightly="${NAKEDEYE_NIGHTLY:-nightly-2026-12-08}"
 limit=2000000
 # fmt-debug=none: nothing can be printed with {:?}, which is ~35 KB of names and code less
 # location-detail=none: no source file names in the binary (panics abort without printing them anyway)
-flags="-Zunstable-options -Cpanic=immediate-abort -Zfmt-debug=none -Zlocation-detail=none"
+# fast: a handful of functions that touch every pixel or byte are built for speed, the rest for size
+flags="-Zunstable-options -Cpanic=immediate-abort -Zfmt-debug=none -Zlocation-detail=none --cfg fast"
 # what several functions have in common is moved into one of its own (Windows can't unwind those)
 [[ "$target" == *windows* ]] || flags="$flags -C llvm-args=-enable-machine-outliner=always"
 case "$target" in

@@ -37,6 +37,10 @@ webpki-roots = "1"
 [dev-dependencies]
 webpki-roots = "1"
 
+# scripts/build-small.sh sets `fast`: a few small functions that take most of the time are built for speed
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fast)"] }
+
 [profile.release]
 opt-level = "z"
 lto = true

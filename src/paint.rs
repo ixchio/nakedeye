@@ -232,25 +232,32 @@ pub fn spaced(colors: impl Iterator<Item = Color>, mut at: Vec<Option<f32>>) -> 
 }
 
 impl Fade {
-    pub fn at(&self, x: f32, y: f32) -> Px {
+    /// How far along the colors this place is,
+    #[cfg_attr(fast, optimize(speed))]
+    fn at(&self, x: f32, y: f32) -> f32 {
         let p = to(&self.m, (x, y));
-        let mut t = match self.kind {
-            b'r' => p.0.hypot(p.1),
+        let t = match self.kind {
+            b'r' => (p.0 * p.0 + p.1 * p.1).sqrt(),
             b'c' => (p.0.atan2(-p.1) / std::f32::consts::TAU).rem_euclid(1.0),
             _ => p.0,
         };
-        let (Some(first), Some(last)) = (self.stops.first(), self.stops.last()) else { return [0; 4] };
-        if self.again && last.0 > first.0 {
-            t = first.0 + (t - first.0).rem_euclid(last.0 - first.0);
+        match (self.stops.first(), self.stops.last()) {
+            (Some(first), Some(last)) if self.again && last.0 > first.0 => first.0 + (t - first.0).rem_euclid(last.0 - first.0),
+            _ => t,
         }
+    }
+
+    /// and which one is there.
+    #[cfg_attr(fast, optimize(speed))]
+    fn color(&self, t: f32) -> Px {
         let k = self.stops.iter().position(|s| s.0 > t).unwrap_or(self.stops.len());
         let c = match (k.checked_sub(1).and_then(|k| self.stops.get(k)), self.stops.get(k)) {
             (Some(a), Some(b)) => {
                 let t = (t - a.0) / (b.0 - a.0);
                 std::array::from_fn(|i| a.1[i] + (b.1[i] - a.1[i]) * t)
             }
-            (None, Some(b)) => b.1,
-            _ => last.1,
+            (Some(one), None) | (None, Some(one)) => one.1,
+            _ => [0.0; 4],
         };
         c.map(|x| (x + 0.5) as u8)
     }
@@ -1114,6 +1121,7 @@ fn filters(v: &str, s: &Style) -> Vec<Filter> {
 pub struct Ready {
     letters: HashMap<(u16, u16, u32, u8), Mask>,
     blurs: HashMap<usize, Canvas>, // wide ones, which many parts of the picture show some of
+    firm: HashMap<u32, [u8; 256]>,
 }
 
 /// The upright box a path is, if it is one.
@@ -1129,8 +1137,7 @@ fn upright(p: &[Seg], m: &Turn) -> Option<Area> {
 
 /// How much of its color each part of a letter gets: thin dark letters on paper need a little
 /// more, light ones on dark less (this is the sum Skia does, which Chrome draws with).
-fn firm(c: Color) -> [u8; 256] {
-    let lum = (c.r * 54.0 + c.g * 183.0 + c.b * 19.0) as u32 >> 8 & 0xe0;
+fn firm(lum: u32) -> [u8; 256] {
     let ink = (lum | lum >> 3 | lum >> 6) as f32 / 255.0;
     let paper = 1.0 - ink;
     let (a, b) = (ink.powf(1.2), paper.powf(1.2));
@@ -1223,7 +1230,7 @@ impl Brush<'_> {
                         }
                         let h = self.hole(*clip, cv.area, holes);
                         if let Some(c) = ready.blurs.get(&i) {
-                            cv.put(c.area, None, &h, &mut |x, y| c.at(x, y));
+                            cv.lay(c, &h);
                         }
                         i = end + 1;
                     } else {
@@ -1246,7 +1253,7 @@ impl Brush<'_> {
                         }
                     } else {
                         let h = self.hole(it.clip, cv.area, holes);
-                        cv.put(top.area, None, &h, &mut |x, y| top.at(x, y));
+                        cv.lay(&top, &h);
                     }
                     continue;
                 }
@@ -1289,7 +1296,7 @@ impl Brush<'_> {
                         *p = (*p as u32 * if *inside { e } else { 255 - e } as u32 / 255) as u8;
                     }
                     let c = px(*color);
-                    cv.put(a, Some(&shade), &hole, &mut |_, _| c);
+                    cv.flat(a, Some(&shade), &hole, c);
                 }
                 Op::Text { run, from, to: end, wider: gap, at, color, blur } => {
                     let run = &self.tree.runs[*run];
@@ -1303,7 +1310,7 @@ impl Brush<'_> {
                         let mut top = Canvas::new(see, [0; 4]);
                         self.text(&mut top, &Hole { area: see, mask: None }, m, run, *from, *end, *at, *gap, *color, ready);
                         top.blur(sigma);
-                        cv.put(see, None, &hole, &mut |x, y| top.at(x, y));
+                        cv.lay(&top, &hole);
                     } else {
                         self.text(cv, &hole, m, run, *from, *end, *at, *gap, *color, ready);
                     }
@@ -1321,17 +1328,27 @@ impl Brush<'_> {
         cv
     }
 
+    #[cfg_attr(fast, optimize(speed))]
     fn fill(&self, cv: &mut Canvas, area: Area, mask: Option<&Mask>, hole: &Hole, ink: &Ink, m: &Turn, film: bool) {
         match ink {
-            Ink::Flat(c) => {
-                let c = px(*c);
-                cv.put(area, mask, hole, &mut |_, _| c);
-            }
+            Ink::Flat(c) => cv.flat(area, mask, hole, px(*c)),
             Ink::Fade(f, tile) => {
                 let back = undo(m);
-                cv.put(area, mask, hole, &mut |x, y| match tile.find(to(&back, (x as f32 + 0.5, y as f32 + 0.5))) {
-                    Some((u, v)) => f.at(tile.at[0] + u, tile.at[1] + v),
-                    None => [0; 4],
+                cv.put(area, mask, hole, &mut |x, y, row| {
+                    let mut last = (f32::NAN, [0; 4]);
+                    for (k, c) in row.iter_mut().enumerate() {
+                        *c = match tile.find(to(&back, ((x + k as i32) as f32 + 0.5, y as f32 + 0.5))) {
+                            Some((u, v)) => {
+                                // (along a row, the color often stays the same)
+                                let t = f.at(tile.at[0] + u, tile.at[1] + v);
+                                if t != last.0 {
+                                    last = (t, f.color(t));
+                                }
+                                last.1
+                            }
+                            None => [0; 4],
+                        };
+                    }
                 });
             }
             Ink::Pic(u, tile) => {
@@ -1341,12 +1358,16 @@ impl Brush<'_> {
                 let (kx, ky) = (pic.w as f32 / tile.at[2], pic.h as f32 / tile.at[3]);
                 let back = undo(m);
                 let figure = pic.px.first().is_some_and(|p| p[3] < 128);
-                cv.put(area, mask, hole, &mut |x, y| match tile.find(to(&back, (x as f32 + 0.5, y as f32 + 0.5))) {
-                    Some((u, v)) => {
-                        let p = pic.px.get((v * ky) as usize * pic.w + ((u * kx) as usize).min(pic.w - 1)).copied().unwrap_or([0; 4]);
-                        if film { negative(p, figure) } else { p }
+                cv.put(area, mask, hole, &mut |x, y, row| {
+                    for (k, c) in row.iter_mut().enumerate() {
+                        *c = match tile.find(to(&back, ((x + k as i32) as f32 + 0.5, y as f32 + 0.5))) {
+                            Some((u, v)) => {
+                                let p = pic.px.get((v * ky) as usize * pic.w + ((u * kx) as usize).min(pic.w - 1)).copied().unwrap_or([0; 4]);
+                                if film { negative(p, figure) } else { p }
+                            }
+                            None => [0; 4],
+                        };
                     }
-                    None => [0; 4],
                 });
             }
         }
@@ -1354,7 +1375,9 @@ impl Brush<'_> {
 
     fn text(&self, cv: &mut Canvas, hole: &Hole, m: &Turn, run: &crate::layout::Run, from: usize, end: usize, at: At, gap: f32, color: Color, ready: &mut Ready) {
         let size = run.style.size;
-        let (mut x, c, firm) = (at.0, px(color), firm(color));
+        let (mut x, c) = (at.0, px(color));
+        let lum = (color.r * 54.0 + color.g * 183.0 + color.b * 19.0) as u32 >> 8 & 0xe0;
+        let firm = *ready.firm.entry(lum).or_insert_with(|| firm(lum));
         let upright = level(m) && m[0] > 0.0 && m[3] > 0.0 && m[0] * size < 400.0;
         for g in run.glyphs.get(from..end).unwrap_or(&[]) {
             let here = x;
@@ -1398,7 +1421,7 @@ impl Brush<'_> {
                 if !upright {
                     let mut mask = draw([m[0], m[1], m[2], m[3], p.0, p.1], wider(hole.area, 2));
                     mask.a.iter_mut().for_each(|a| *a = firm[*a as usize]);
-                    cv.put(mask.area, Some(&mask), hole, &mut |_, _| c);
+                    cv.flat(mask.area, Some(&mask), hole, c);
                     continue;
                 }
                 let q = (p.0 * 4.0).round() as i32;
@@ -1411,6 +1434,7 @@ impl Brush<'_> {
 }
 
 /// Puts a letter at its place.
+#[cfg_attr(fast, optimize(speed))]
 fn stamp(cv: &mut Canvas, hole: &Hole, mask: &Mask, ix: i32, iy: i32, c: Px, firm: &[u8; 256]) {
     let a = mask.area;
     let see = meet([a[0] + ix, a[1] + iy, a[2] + ix, a[3] + iy], meet(hole.area, cv.area));
@@ -1435,6 +1459,7 @@ fn stamp(cv: &mut Canvas, hole: &Hole, mask: &Mask, ix: i32, iy: i32, c: Px, fir
 
 impl Tile {
     /// The place within a copy of the picture that a place on the page falls on.
+    #[cfg_attr(fast, optimize(speed))]
     fn find(&self, p: At) -> Option<At> {
         let one = |v: f32, size: f32, step: f32| {
             let v = if step > 0.0 { v.rem_euclid(step) } else { v };

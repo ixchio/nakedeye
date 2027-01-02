@@ -1,0 +1,332 @@
+//! The parts of the page model (dom.js) that pages need by the thousand, done outside the interpreter:
+//! making the nodes of a parsed page, finding elements, and how far up one goes. As loops in
+//! JavaScript they took a quarter of all the time on heavy pages.
+use nakedeye::page::Doc;
+use rquickjs::qjs::*;
+use rquickjs::{Array, Ctx};
+use std::collections::HashMap;
+use std::ffi::c_int;
+
+/// What dom.js keeps on its nodes: children, kind, tag, class (as a number), id, attributes, parent,
+/// number, place among its siblings, text, what a <template> holds, whether a script has run.
+const NAMES: [&str; 12] = ["childNodes", "nodeType", "localName", "_k", "_n", "_a", "parentNode", "_id", "_i", "data", "_content", "_started"];
+
+fn atom(c: *mut JSContext, s: &str) -> JSAtom {
+    unsafe { JS_NewAtomLen(c, s.as_ptr().cast(), s.len() as _) }
+}
+
+/// Makes nodes the way dom.js would. kit, from there: the prototypes of an element, a text, a comment, a
+/// fragment and a <template>, the children of a text, and what to call to number a class, to note an id
+/// and to tie a shadow root to its element.
+struct Maker<'a> {
+    c: *mut JSContext,
+    names: [JSAtom; NAMES.len()],
+    kit: [JSValue; 9],
+    id: i32,
+    doc: &'a Doc,
+    classes: HashMap<&'a str, i32>,
+}
+
+impl<'a> Maker<'a> {
+    fn put(&self, o: JSValue, name: usize, v: JSValue) {
+        unsafe { JS_DefinePropertyValue(self.c, o, self.names[name], v, (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE | JS_PROP_ENUMERABLE) as c_int) };
+    }
+    fn int(v: i32) -> JSValue {
+        JS_MKVAL(JS_TAG_INT, v)
+    }
+    fn text(&self, s: &str) -> JSValue {
+        unsafe { JS_NewStringLen(self.c, s.as_ptr().cast(), s.len() as _) }
+    }
+    /// (names come back again and again: these are shared)
+    fn name(&self, s: &str) -> JSValue {
+        let a = atom(self.c, s);
+        unsafe {
+            let v = JS_AtomToString(self.c, a);
+            JS_FreeAtom(self.c, a);
+            v
+        }
+    }
+    fn list(&self, v: &[JSValue]) -> JSValue {
+        unsafe { JS_NewArrayFrom(self.c, v.len() as c_int, v.as_ptr()) }
+    }
+    fn call(&self, which: usize, args: &mut [JSValue]) -> JSValue {
+        unsafe { JS_Call(self.c, self.kit[which], JS_UNDEFINED, args.len() as c_int, args.as_mut_ptr()) }
+    }
+    fn node(&mut self, kind: i32, like: usize, parent: JSValue, place: usize) -> JSValue {
+        let o = unsafe { JS_NewObjectProto(self.c, self.kit[like]) };
+        self.id += 1;
+        self.put(o, 1, Self::int(kind));
+        self.put(o, 6, unsafe { JS_DupValue(self.c, parent) });
+        self.put(o, 7, Self::int(self.id));
+        self.put(o, 8, Self::int(place as i32));
+        o
+    }
+    fn letters(&mut self, kind: i32, s: &str, parent: JSValue, place: usize) -> JSValue {
+        let o = self.node(kind, if kind == 3 { 1 } else { 2 }, parent, place);
+        self.put(o, 0, unsafe { JS_DupValue(self.c, self.kit[5]) });
+        self.put(o, 9, self.text(s));
+        o
+    }
+    fn make(&mut self, i: usize, parent: JSValue, place: usize, depth: usize) -> JSValue {
+        let doc = self.doc;
+        let n = &doc.nodes[i];
+        if n.tag.is_empty() || n.tag == "#comment" {
+            return self.letters(if n.tag.is_empty() { 3 } else { 8 }, &n.text, parent, place);
+        }
+        let template = n.tag == "template";
+        let shadow = template && n.attr("shadowrootmode").is_some();
+        let e = self.node(1, if template && !shadow { 4 } else { 0 }, parent, place);
+        self.put(e, 2, self.name(if shadow { "ne-shadow" } else { &n.tag }));
+        let pairs: Vec<JSValue> = n.attrs.iter().map(|(k, v)| self.list(&[self.name(k), self.text(v)])).collect();
+        self.put(e, 5, self.list(&pairs));
+        let class = match n.attr("class") {
+            None => JS_UNDEFINED,
+            Some(v) => Self::int(match self.classes.get(v) {
+                Some(k) => *k,
+                None => {
+                    let t = self.text(v);
+                    let k = unsafe { JS_VALUE_GET_INT(self.call(6, &mut [t])) };
+                    unsafe { JS_FreeValue(self.c, t) };
+                    self.classes.insert(v, k);
+                    k
+                }
+            }),
+        };
+        self.put(e, 3, class);
+        let id = n.attr("id").map_or(JS_UNDEFINED, |v| self.text(v));
+        self.put(e, 4, id);
+        if n.attr("id").is_some() {
+            self.call(7, &mut [id]);
+        }
+        if n.tag == "script" {
+            self.put(e, 11, JS_TRUE);
+        }
+        // what is in a template lives in .content, outside the page, as in a browser
+        let host = if template && !shadow { self.node(11, 3, JS_NULL, 0) } else { e };
+        let mut kids = Vec::new();
+        if depth < 400 {
+            // raw text elements keep their text as one child
+            if matches!(n.tag.as_str(), "script" | "style" | "textarea" | "title") && !n.text.is_empty() && n.children.is_empty() {
+                kids.push(self.letters(3, &n.text, host, 0));
+            }
+            for &k in &n.children {
+                kids.push(self.make(k, host, kids.len(), depth + 1));
+            }
+        }
+        self.put(host, 0, self.list(&kids));
+        if template && !shadow {
+            self.put(e, 0, self.list(&[]));
+            self.put(e, 10, host);
+        }
+        if shadow && unsafe { JS_IsObject(parent) } {
+            self.call(8, &mut [parent, e]);
+        }
+        e
+    }
+}
+
+/// Makes the nodes of a parsed page or piece of markup and puts those at the top into `out`. ids: the last
+/// number given to a node, before and after. A whole page drops the blank text around <html>; a piece of
+/// markup keeps every space, which frameworks count on when they walk it.
+pub fn grow(ctx: &Ctx, doc: &Doc, piece: bool, kit: &Array, ids: i32, out: &Array) -> i32 {
+    let c = ctx.as_raw().as_ptr();
+    let kit: [V; 9] = std::array::from_fn(|i| V(c, unsafe { JS_GetPropertyUint32(c, kit.as_raw(), i as u32) }));
+    let names = NAMES.map(|n| atom(c, n));
+    let mut m = Maker { c, names, kit: std::array::from_fn(|i| kit[i].1), id: ids, doc, classes: HashMap::new() };
+    let mut n = 0;
+    for &i in doc.nodes.first().map_or(&[][..], |root| &root.children) {
+        if piece || !doc.nodes[i].tag.is_empty() || !doc.nodes[i].text.trim().is_empty() {
+            let v = m.make(i, JS_NULL, 0, 0);
+            unsafe { JS_SetPropertyUint32(c, out.as_raw(), n, v) };
+            n += 1;
+        }
+    }
+    for a in names {
+        unsafe { JS_FreeAtom(c, a) };
+    }
+    m.id
+}
+
+/// A value of the page, given back when dropped.
+struct V(*mut JSContext, JSValue);
+
+impl Drop for V {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe { JS_FreeValue(self.0, self.1) }
+    }
+}
+
+// None: the page threw an error on the way
+impl V {
+    #[inline(always)]
+    fn of(c: *mut JSContext, v: JSValue) -> Option<V> {
+        (!unsafe { JS_IsException(v) }).then_some(V(c, v))
+    }
+    #[inline(always)]
+    fn get(&self, names: *mut JSValue, i: usize) -> Option<V> {
+        V::of(self.0, unsafe { JS_GetProperty(self.0, self.1, JS_VALUE_GET_INT(*names.add(i)) as JSAtom) })
+    }
+    #[inline(always)]
+    fn at(&self, i: u32) -> Option<V> {
+        V::of(self.0, unsafe { JS_GetPropertyUint32(self.0, self.1, i) })
+    }
+    #[inline(always)]
+    fn is(&self, o: &V) -> bool {
+        unsafe { JS_IsStrictEqual(self.0, self.1, o.1) }
+    }
+    #[inline(always)]
+    fn some(&self) -> bool {
+        unsafe { JS_IsObject(self.1) }
+    }
+    #[inline(always)]
+    fn text(&self) -> bool {
+        unsafe { JS_IsString(self.1) }
+    }
+    #[inline(always)]
+    fn copy(&self) -> JSValue {
+        unsafe { JS_DupValue(self.0, self.1) }
+    }
+}
+
+/// Does an element fit a rule: [tag or object of tags, table of the classes that fit, id, attribute, what else to ask]?
+#[cfg_attr(fast, optimize(speed))]
+fn fits(rule: &[V; 5], e: &V, names: *mut JSValue) -> Option<bool> {
+    let [tag, class, id, attr, more] = rule;
+    if tag.text() {
+        if !e.get(names, 2)?.is(tag) {
+            return Some(false);
+        }
+    } else if tag.some() {
+        let name = e.get(names, 2)?;
+        unsafe {
+            let atom = JS_ValueToAtom(e.0, name.1);
+            let known = V::of(e.0, JS_GetProperty(e.0, tag.1, atom));
+            JS_FreeAtom(e.0, atom);
+            if JS_IsUndefined(known?.1) {
+                return Some(false);
+            }
+        }
+    }
+    if class.some() {
+        let k = e.get(names, 3)?;
+        if !unsafe { JS_IsInt(k.1) && JS_VALUE_GET_TAG(class.at(JS_VALUE_GET_INT(k.1) as u32)?.1) == JS_TAG_BOOL } {
+            return Some(false);
+        }
+    }
+    if id.text() && !e.get(names, 4)?.is(id) {
+        return Some(false);
+    }
+    if attr.text() {
+        let all = e.get(names, 5)?;
+        let mut i = 0;
+        loop {
+            let pair = all.at(i)?;
+            if !pair.some() {
+                return Some(false);
+            }
+            if pair.at(0)?.is(attr) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    if more.some() {
+        let yes = V::of(e.0, unsafe { JS_Call(e.0, more.1, JS_UNDEFINED, 1, &e.1 as *const JSValue as *mut JSValue) })?;
+        return Some(unsafe { JS_ToBool(e.0, yes.1) } > 0);
+    }
+    Some(true)
+}
+
+/// __find(root, rules, how, kind of list): the elements below root that fit one of the rules, in the
+/// order of the page. how: 1 = only the first one, 2 = only root's own children.
+unsafe extern "C" fn find(c: *mut JSContext, _: JSValue, argc: c_int, argv: *mut JSValue, _: c_int, names: *mut JSValue) -> JSValue {
+    if argc < 4 {
+        return JS_UNDEFINED;
+    }
+    let arg = |i| unsafe { V(c, JS_DupValue(c, *argv.add(i))) };
+    search(arg(0), arg(1), unsafe { JS_VALUE_GET_INT(*argv.add(2)) }, arg(3), names).unwrap_or(JS_EXCEPTION)
+}
+
+#[cfg_attr(fast, optimize(speed))]
+fn search(root: V, list: V, how: i32, kind: V, names: *mut JSValue) -> Option<JSValue> {
+    let c = root.0;
+    let mut rules = Vec::new();
+    while let rule = list.at(rules.len() as u32)?
+        && rule.some()
+    {
+        rules.push([rule.at(0)?, rule.at(1)?, rule.at(2)?, rule.at(3)?, rule.at(4)?]);
+    }
+    let mut found: Vec<V> = Vec::new();
+    let mut above = Vec::new();
+    let mut here = (root.get(names, 0)?, 0);
+    // (a page can tie its nodes into a ring: this ends all the same)
+    for _ in 0..10_000_000 {
+        let e = here.0.at(here.1)?;
+        here.1 += 1;
+        if !e.some() {
+            match above.pop() {
+                Some(up) => here = up,
+                None => break,
+            }
+            continue;
+        }
+        if unsafe { JS_VALUE_GET_INT(e.get(names, 1)?.1) } != 1 {
+            continue;
+        }
+        let below = if how & 2 == 0 && above.len() < 10_000 { Some(e.get(names, 0)?) } else { None };
+        let mut hit = false;
+        for rule in &rules {
+            hit = hit || fits(rule, &e, names)?;
+        }
+        if hit {
+            if how & 1 == 1 {
+                return Some(e.copy());
+            }
+            found.push(e);
+        }
+        if let Some(below) = below {
+            above.push(std::mem::replace(&mut here, (below, 0)));
+        }
+    }
+    if how & 1 == 1 {
+        return Some(JS_NULL);
+    }
+    let all: Vec<JSValue> = found.into_iter().map(|e| std::mem::ManuallyDrop::new(e).1).collect();
+    let all = V::of(c, unsafe { JS_NewArrayFrom(c, all.len() as c_int, all.as_ptr()) })?;
+    unsafe { JS_SetPrototype(c, all.1, kind.1) };
+    Some(all.copy())
+}
+
+/// __up(node, stop): `stop` if it is the node or above it, otherwise what is at the very top.
+#[cfg_attr(fast, optimize(speed))]
+unsafe extern "C" fn up(c: *mut JSContext, _: JSValue, argc: c_int, argv: *mut JSValue, _: c_int, names: *mut JSValue) -> JSValue {
+    if argc < 2 {
+        return JS_UNDEFINED;
+    }
+    let (mut n, stop) = unsafe { (V(c, JS_DupValue(c, *argv)), V(c, JS_DupValue(c, *argv.add(1)))) };
+    for _ in 0..100_000 {
+        if !n.some() || n.is(&stop) {
+            break;
+        }
+        match n.get(names, 6) {
+            None => return JS_EXCEPTION,
+            Some(p) if p.some() => n = p,
+            _ => break,
+        }
+    }
+    n.copy()
+}
+
+/// Gives a page's engine __find and __up.
+pub fn install(ctx: &Ctx) {
+    let c = ctx.as_raw().as_ptr();
+    unsafe {
+        let mut names = NAMES.map(|n| JS_MKVAL(JS_TAG_INT, atom(c, n) as i32));
+        let g = V(c, JS_GetGlobalObject(c));
+        for (name, f, args) in [(c"__find", Some(find as _), 4), (c"__up", Some(up as _), 2)] {
+            let f: JSCFunctionData = f;
+            JS_SetPropertyStr(c, g.1, name.as_ptr(), JS_NewCFunctionData(c, f, args, 0, names.len() as c_int, names.as_mut_ptr()));
+        }
+    }
+}
