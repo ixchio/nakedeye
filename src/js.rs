@@ -584,6 +584,39 @@ impl Session {
         });
     }
 
+    /// The address of a script that is a file.
+    fn file(&self, script: &Json) -> Option<String> {
+        script.at(1).str().map(|s| join(&self.web.page, s))
+    }
+
+    /// Runs one script and tells its element how that went. None: left out, as it only watches people.
+    fn run_one(&self, script: &Json, name: &str) -> Option<bool> {
+        let (id, module, file) = (script.at(0).whole().unwrap_or(0) as u32, script.at(3).yes(), self.file(script));
+        self.host("__begin", id, None);
+        let (mut came, mut ok) = (true, None);
+        match file {
+            Some(url) if tracker(&url) => came = false,
+            Some(url) if module => {
+                came = self.import(&url);
+                ok = Some(came);
+            }
+            Some(url) => {
+                let code = self.web.take(&url);
+                came = code.is_some();
+                ok = Some(code.is_some_and(|code| self.eval(code, &url, false)));
+            }
+            None => {
+                let code = script.at(2).str().unwrap_or("").to_string();
+                if module {
+                    self.web.ahead(name, &code);
+                }
+                ok = Some(self.eval(code, name, module));
+            }
+        }
+        self.host("__loaded", id, Some(came));
+        ok
+    }
+
     /// Runs the script files that scripts have added since last time. True if there were any.
     fn run_added(&self) -> bool {
         let list: String = self.ctx.with(|ctx| ctx.globals().get::<_, Function>("__injected").ok().and_then(|f| f.call::<_, Txt>(()).ok()).map(|t| t.0).unwrap_or_default());
@@ -592,25 +625,9 @@ impl Session {
         }
         let added = Json::read(&list).unwrap_or(Json::Null);
         let added = added.list();
-        let src = |a: &Json| a.at(1).str().map(|s| join(&self.web.page, s));
-        self.web.want(&added.iter().filter_map(src).collect::<Vec<_>>());
+        self.web.want(&added.iter().filter_map(|a| self.file(a)).collect::<Vec<_>>());
         for a in added {
-            let id = a.at(0).whole().unwrap_or(0) as u32;
-            let module = a.at(3).yes();
-            self.host("__begin", id, None);
-            let ok = match src(a) {
-                Some(url) if tracker(&url) => false,
-                Some(url) if module => self.import(&url),
-                Some(url) => match self.web.take(&url) {
-                    Some(code) => {
-                        self.eval(code, &url, false);
-                        true
-                    }
-                    None => false,
-                },
-                None => self.eval(a.at(2).str().unwrap_or("").to_string(), &format!("{}#added-{id}", self.web.page), module),
-            };
-            self.host("__loaded", id, Some(ok));
+            self.run_one(a, &format!("{}#added-{}", self.web.page, a.at(0).whole().unwrap_or(0)));
             self.jobs();
             self.deliver(Duration::ZERO);
         }
@@ -708,7 +725,7 @@ impl Session {
             g.set("__dec", Function::new(ctx.clone(), dec)?)?;
             g.set("__cut", Function::new(ctx.clone(), cut)?)?;
             g.set("__parse", Function::new(ctx.clone(), |ctx: Ctx<'_>, h: Txt, piece: i32, kit: Array<'_>, ids: i32, out: Array<'_>| {
-                nodes::grow(&ctx, &if piece == 1 { nakedeye::parse::piece(&h.0) } else { nakedeye::parse::parse(&h.0) }, piece == 1, &kit, ids, &out)
+                nodes::grow(&ctx, &[nakedeye::parse::parse, nakedeye::parse::piece, nakedeye::parse::xml][piece.clamp(0, 2) as usize](&h.0), piece > 0, &kit, ids, &out)
             })?)?;
             g.set("__join", Function::new(ctx.clone(), |b: Txt, r: Txt| join(&b.0, &r.0))?)?;
             g.set("__urlparts", Function::new(ctx.clone(), |u: Txt| parts(&u.0))?)?;
@@ -758,32 +775,11 @@ impl Session {
         wanted.extend(preload.filter_map(|n| n.attr("href")).map(|h| join(url, h)));
         web.want(&wanted);
         for (i, sc) in scripts.iter().take(400).enumerate() {
-            let id = sc.at(0).whole().unwrap_or(0) as u32;
-            let module = sc.at(3).yes();
-            s.host("__begin", id, None);
-            let ok = match src(sc) {
-                Some(full) if tracker(&full) => {
-                    skipped += 1;
-                    continue;
-                }
-                Some(full) if module => s.import(&full),
-                Some(full) => match web.take(&full) {
-                    Some(code) => s.eval(code, &full, false),
-                    None => false,
-                },
-                None => {
-                    let code = sc.at(2).str().unwrap_or("").to_string();
-                    let name = if module { format!("{url}#module-{i}") } else { url.to_string() };
-                    if module {
-                        web.ahead(&name, &code);
-                    }
-                    s.eval(code, &name, module)
-                }
-            };
-            if ok {
-                ran += 1;
-            } else {
-                failed += 1;
+            let name = if sc.at(3).yes() { format!("{url}#module-{i}") } else { url.to_string() };
+            match s.run_one(sc, &name) {
+                Some(true) => ran += 1,
+                Some(false) => failed += 1,
+                None => skipped += 1,
             }
             s.deliver(Duration::ZERO);
         }
