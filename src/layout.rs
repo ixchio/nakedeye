@@ -43,6 +43,7 @@ pub struct Bx {
     pub lines: Vec<Line>,
     pub edges: Option<[Edge; 4]>, // what is left of the borders where table cells share them
     pub mark: Option<(K, i32)>,
+    pub look: Option<Rc<Style>>, // of that mark, where the page says so
     pub natural: [Option<f32>; 3], // width, height, and one divided by the other
     cover: (usize, usize), // columns and rows a table cell takes up
     sink: f32,             // how far down its letters go to line up with its neighbors'
@@ -505,11 +506,15 @@ impl Build<'_> {
                     at += 1;
                 }
             }
-            if s.inside || tag == "summary" {
+            let look = if rules.iter().any(|r| r.sel.pseudo == Pseudo::Marker) { self.look(i, &s, Pseudo::Marker, &rules).map(Rc::new) } else { None };
+            let gone = look.as_ref().is_some_and(|l| l.display == K::None || l.content.as_deref() == Some("\"\""));
+            if gone {
+            } else if s.inside || tag == "summary" {
                 let t = numeral(s.marker, at) + " ";
-                self.words(NONE, b, &s, &t);
+                self.words(NONE, b, look.as_ref().unwrap_or(&s), &t);
             } else {
                 self.t.all[b].mark = Some((s.marker, at));
+                self.t.all[b].look = look;
             }
         }
         match shown {
@@ -535,9 +540,12 @@ impl Build<'_> {
         self.pseudo(i, b, s, rules, Pseudo::Before);
         let shut = n.tag == "details" && n.attr("open").is_none();
         let first = n.children.iter().find(|&&c| self.doc.nodes[c].tag == "summary");
+        // (in browsers something hidden stands between these and what is inside, so less is handed on)
+        let between = matches!(&*n.tag, "details" | "summary") && s.border_box;
+        let over = if between { Rc::new(Style { border_box: false, ..(**s).clone() }) } else { s.clone() };
         for &c in &n.children {
             if !shut || Some(&c) == first {
-                self.elem(c, b, s);
+                self.elem(c, b, &over);
             } else if is_elem(&self.doc.nodes[c]) {
                 let at = self.t.all[b].kids.len();
                 self.t.hidden.push((c, b, at));
@@ -824,6 +832,7 @@ impl Tree {
             lines: vec![],
             edges: None,
             mark: None,
+            look: None,
             natural: [None; 3],
             cover: (1, 1),
             sink: 0.0,
@@ -1037,7 +1046,8 @@ impl Tree {
     }
 
     fn adv(&self, run: usize, from: usize, to: usize) -> f32 {
-        self.runs[run].glyphs[from..to].iter().map(|g| g.adv).sum()
+        let w: f32 = self.runs[run].glyphs[from..to].iter().map(|g| g.adv).sum();
+        (w * 64.0).ceil() / 64.0
     }
 
     /// The edges of an inline box at its start or end.
@@ -1398,7 +1408,9 @@ impl Tree {
         (flow.x, flow.y) = was;
         let room = h - py - r.h;
         let down = if self.all[b].mid {
-            (room / 2.0).max(0.0)
+            // (words too tall for a field stick out above and below it)
+            let field = s.over.0 == K::Hidden && s.white == K::Pre;
+            if field { room / 2.0 } else { (room / 2.0).max(0.0) }
         } else if s.display == K::Cell {
             match s.valign {
                 Ok(K::Middle) => (room / 2.0).max(0.0),
@@ -1702,17 +1714,10 @@ impl Tree {
                 if over && !bare && breaks != K::BreakAll {
                     break;
                 }
-                if over && bare && (a, z) != (0.0, iw) {
-                    if let Some(n) = flow.next(flow.y + y) {
-                        y = n - flow.y;
-                        (a, z) = side(flow, y);
-                        continue;
-                    }
-                }
                 let may = over && matches!(breaks, K::BreakAll | K::BreakWord | K::Anywhere);
-                if over && !bare && part == 0 {
-                    // not even the first letter fits here
-                    let mut first = x + gap;
+                // (whether not even the first letter fits here)
+                let mut first = x + gap;
+                if over && part == 0 {
                     for it in &items[k..end] {
                         match *it {
                             Item::Open(c) => first += self.side(c, 3, iw),
@@ -1723,9 +1728,17 @@ impl Tree {
                             _ => break,
                         }
                     }
-                    if first > (z - a).min(limit) + 0.05 {
-                        break;
+                }
+                let tight = first > (z - a).min(limit) + 0.05;
+                if over && bare && (a, z) != (0.0, iw) && (!may || tight) {
+                    if let Some(n) = flow.next(flow.y + y) {
+                        y = n - flow.y;
+                        (a, z) = side(flow, y);
+                        continue;
                     }
+                }
+                if over && !bare && tight {
+                    break;
                 }
                 let shift = |open: &Vec<(usize, f32)>| open.last().map_or(0.0, |o| o.1);
                 for j in k..end {
@@ -3046,7 +3059,11 @@ impl Tree {
             x.natural = if words || alt.is_none() { [size, size, None] } else { [Some(0.0), Some(0.0), None] };
             if let (Some(a), true) = (alt, words) {
                 x.kind = Kind::Block;
-                let s = Rc::new(x.style.plain(K::InlineBlock));
+                let (mut s, up) = (x.style.plain(K::InlineBlock), x.up);
+                if inline && up != NONE {
+                    s.ruled = self.all[up].style.ruled.clone();
+                }
+                let s = Rc::new(s);
                 let icon = self.add(NONE, b, Kind::Pic(Pic::Lost), Rc::new(Style { float: K::Left, display: K::Block, ..(*s).clone() }));
                 self.all[icon].natural = [size, size, None];
                 self.add(NONE, b, Kind::Text(a), s);

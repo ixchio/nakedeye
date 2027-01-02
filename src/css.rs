@@ -8,7 +8,7 @@ pub const VIEW_H: f32 = 800.0;
 /// What reading a page looks at,
 const READ: &str = "display visibility opacity font-size font color background background-color background-image position left top right bottom text-indent clip clip-path width height max-height max-width overflow transform content-visibility margin-left margin-top -webkit-text-fill-color filter z-index line-height background-clip -webkit-background-clip animation animation-name animation-fill-mode";
 /// and what a picture of it needs on top.
-const DRAW: &str = "margin margin-right margin-bottom margin-inline margin-inline-start margin-inline-end margin-block margin-block-start margin-block-end padding padding-left padding-top padding-right padding-bottom padding-inline padding-inline-start padding-inline-end padding-block padding-block-start padding-block-end inset inset-inline inset-inline-start inset-inline-end inset-block inset-block-start inset-block-end border border-top border-right border-bottom border-left border-inline border-inline-start border-inline-end border-block border-block-start border-block-end border-width border-style border-color border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-inline-width border-block-width border-inline-start-width border-inline-end-width border-block-start-width border-block-end-width border-inline-color border-block-color border-inline-start-color border-inline-end-color border-block-start-color border-block-end-color border-inline-style border-block-style border-radius border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius border-start-start-radius border-start-end-radius border-end-end-radius border-end-start-radius border-collapse border-spacing min-width min-height inline-size block-size max-inline-size max-block-size min-inline-size min-block-size box-sizing float clear flex flex-direction flex-wrap flex-flow flex-grow flex-shrink flex-basis justify-content justify-items justify-self align-items align-self align-content place-items place-content place-self order gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid grid-template grid-template-columns grid-template-rows grid-template-areas grid-auto-flow grid-auto-rows grid-auto-columns grid-area grid-row grid-column grid-row-start grid-row-end grid-column-start grid-column-end font-family font-weight font-style letter-spacing word-spacing text-align text-transform text-decoration text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness text-underline-offset white-space white-space-collapse text-wrap text-wrap-mode word-break overflow-wrap word-wrap vertical-align list-style list-style-type list-style-position list-style-image overflow-x overflow-y object-fit object-position aspect-ratio box-shadow background-size background-position background-position-x background-position-y background-repeat background-origin content text-overflow -webkit-line-clamp line-clamp translate scale rotate transform-origin fill stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray fill-rule clip-rule fill-opacity stroke-opacity stop-color stop-opacity text-anchor mask mask-image mask-size mask-position mask-repeat -webkit-mask -webkit-mask-image -webkit-mask-size -webkit-mask-position -webkit-mask-repeat columns column-count column-width all outline outline-color outline-style outline-width outline-offset table-layout text-shadow font-variation-settings font-stretch direction caption-side text-wrap-style appearance -webkit-appearance -moz-appearance font-variant-ligatures font-feature-settings tab-size -moz-tab-size counter-reset counter-set counter-increment";
+const DRAW: &str = "animation-iteration-count margin margin-right margin-bottom margin-inline margin-inline-start margin-inline-end margin-block margin-block-start margin-block-end padding padding-left padding-top padding-right padding-bottom padding-inline padding-inline-start padding-inline-end padding-block padding-block-start padding-block-end inset inset-inline inset-inline-start inset-inline-end inset-block inset-block-start inset-block-end border border-top border-right border-bottom border-left border-inline border-inline-start border-inline-end border-block border-block-start border-block-end border-width border-style border-color border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color border-inline-width border-block-width border-inline-start-width border-inline-end-width border-block-start-width border-block-end-width border-inline-color border-block-color border-inline-start-color border-inline-end-color border-block-start-color border-block-end-color border-inline-style border-block-style border-radius border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius border-start-start-radius border-start-end-radius border-end-end-radius border-end-start-radius border-collapse border-spacing min-width min-height inline-size block-size max-inline-size max-block-size min-inline-size min-block-size box-sizing float clear flex flex-direction flex-wrap flex-flow flex-grow flex-shrink flex-basis justify-content justify-items justify-self align-items align-self align-content place-items place-content place-self order gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid grid-template grid-template-columns grid-template-rows grid-template-areas grid-auto-flow grid-auto-rows grid-auto-columns grid-area grid-row grid-column grid-row-start grid-row-end grid-column-start grid-column-end font-family font-weight font-style letter-spacing word-spacing text-align text-transform text-decoration text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness text-underline-offset white-space white-space-collapse text-wrap text-wrap-mode word-break overflow-wrap word-wrap vertical-align list-style list-style-type list-style-position list-style-image overflow-x overflow-y object-fit object-position aspect-ratio box-shadow background-size background-position background-position-x background-position-y background-repeat background-origin content text-overflow -webkit-line-clamp line-clamp translate scale rotate transform-origin fill stroke stroke-width stroke-linecap stroke-linejoin stroke-dasharray vector-effect fill-rule clip-rule fill-opacity stroke-opacity stop-color stop-opacity text-anchor mask mask-image mask-size mask-position mask-repeat -webkit-mask -webkit-mask-image -webkit-mask-size -webkit-mask-position -webkit-mask-repeat columns column-count column-width all outline outline-color outline-style outline-width outline-offset table-layout text-shadow font-variation-settings font-stretch direction caption-side text-wrap-style appearance -webkit-appearance -moz-appearance font-variant-ligatures font-feature-settings tab-size -moz-tab-size counter-reset counter-set counter-increment";
 
 #[derive(Clone, Debug)]
 pub struct Decl {
@@ -703,13 +703,24 @@ impl Sheet {
                     false
                 }
                 _ if word.ends_with("keyframes") => {
+                    let full = self.full;
                     let last = body.rmatch_indices('{').find(|(k, _)| {
                         let sel = body[..*k].rsplit('}').next().unwrap_or("").trim();
                         sel.ends_with("to") || sel.ends_with("100%")
                     });
-                    if let Some((k, _)) = last {
+                    let name = at[cut..].trim().to_ascii_lowercase();
+                    let mut keep = |k: usize, name: String| {
                         let d = parse_decls(body[k + 1..].split('}').next().unwrap_or(""), self.full, self.base.as_ref());
-                        self.ends.insert(at[cut..].trim().to_ascii_lowercase(), Rc::new(d));
+                        self.ends.insert(name, Rc::new(d));
+                    };
+                    // (one that never ends is shown as it begins)
+                    if let (Some(k), true) = (body.find('{'), full) {
+                        if matches!(body[..k].trim(), "from" | "0%" | "from,to" | "0%,100%" | "0%, 100%" | "from, to") {
+                            keep(k, format!("{name} "));
+                        }
+                    }
+                    if let Some((k, _)) = last {
+                        keep(k, name);
                     }
                     false
                 }
@@ -857,8 +868,8 @@ impl Len {
     /// In pixels; None when it is not a length, or a share of something not known yet.
     pub fn at(&self, base: Option<f32>) -> Option<f32> {
         match self {
-            Len::Fix(p, s) if *s == 0.0 => Some(*p),
-            Len::Fix(p, s) => base.map(|b| p + s * b),
+            Len::Fix(p, s) if *s == 0.0 => Some(unit(*p)),
+            Len::Fix(p, s) => base.map(|b| unit(p + s * b)),
             Len::Pick(most, all) => {
                 let mut best: Option<f32> = None;
                 for l in all.iter() {
@@ -876,6 +887,11 @@ impl Len {
     pub fn or0(&self, base: f32) -> f32 {
         self.at(Some(base)).unwrap_or(0.0)
     }
+}
+
+/// Browsers place things in steps of 1/64 of a pixel, which decides where many lines end up.
+pub fn unit(x: f32) -> f32 {
+    (x.min(3.3e7).max(-3.3e7) * 64.0).trunc() / 64.0
 }
 
 /// What lengths are measured in.
@@ -1105,6 +1121,11 @@ pub fn num(v: &str) -> Option<f32> {
         Val::Len(Len::Fix(a, b)) if a == 0.0 => Some(b),
         _ => None,
     }
+}
+
+/// A whole number, which huge ones only come close to.
+pub fn whole(v: &str) -> Option<i32> {
+    v.trim().parse().ok().or_else(|| num(v).map(|n| n.round() as i32))
 }
 
 /// A length in pixels, where a percentage is of `parent`.

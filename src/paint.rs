@@ -397,6 +397,10 @@ impl<'a> Painter<'a> {
                 if s.over.1 == K::Visible {
                     (pad[1], pad[3]) = (-1e5, 3e5);
                 }
+                // (a field cuts its words off where its padding begins)
+                if self.doc.nodes.get(q.node).is_some_and(|n| n.tag == "input") {
+                    (pad[0], pad[2]) = (pad[0] + q.pad[3], pad[2] - q.pad[1] - q.pad[3]);
+                }
                 inside.0 = self.list.clip(own.0, own.1, boxed(pad, &inner(&Self::corners(&s, r), rim)));
             }
             self.seen[b] = [own, inside];
@@ -789,7 +793,7 @@ impl<'a> Painter<'a> {
                 self.list.push(Op::Shape { path: boxed(r, c), odd: false, ink: Ink::Pic(u.clone(), Tile { at, step: (0.0, 0.0) }) }, see);
             }
             Pic::Svg => {
-                let see = (self.list.clip(see.0, see.1, boxed(r, c)), see.1);
+                let see = if s.clips() { (self.list.clip(see.0, see.1, boxed(r, c)), see.1) } else { see };
                 let node = self.tree.all[b].node;
                 crate::svg::inline(&mut self.list, self.tree, self.doc, self.sheet, node, s, r, see);
             }
@@ -946,12 +950,13 @@ impl<'a> Painter<'a> {
         }
         let Some(line) = self.first_line(b) else { return };
         let q = &self.tree.all[b];
+        let s = q.look.clone().unwrap_or(s);
         let (left, base) = (x + q.rim[3] + q.pad[3], line);
         let up = self.tree.fonts.set(&s).up;
         let dot = ((up * 2.0 / 3.0 + 1.0) / 2.0).floor();
         let at = [left - (up * 2.0 / 3.0).floor() - 6.0, base - up + (3.0 * (up - (up * 2.0 / 3.0).floor()) / 2.0).floor(), dot, dot];
         let round = [(dot / 2.0, dot / 2.0); 4];
-        match kind {
+        match if s.content.is_some() { K::Decimal } else { kind } {
             K::Disc => self.list.flat(boxed(at, &round), s.color, see),
             K::Square => self.list.flat(boxed(at, &SHARP), s.color, see),
             K::Circle => {
@@ -960,7 +965,7 @@ impl<'a> Painter<'a> {
                 self.list.flat(raster::stroke(&ring, &Pen { w: 1.0, ..Pen::default() }, self.k), s.color, see);
             }
             _ => {
-                let t = numeral(kind, n) + " ";
+                let t = s.content.as_ref().map_or_else(|| numeral(kind, n) + " ", |c| css::words(c).into_iter().filter(|w| w.starts_with(['"', '\''])).map(css::unquote).collect());
                 let glyphs = self.tree.fonts.shape(&s, &t);
                 let w: f32 = glyphs.iter().map(|g| g.adv).sum();
                 let (run, n) = (self.tree.runs.len(), glyphs.len());
@@ -1092,6 +1097,7 @@ fn filters(v: &str, s: &Style) -> Vec<Filter> {
 #[derive(Default)]
 pub struct Ready {
     letters: HashMap<(u16, u16, u32, u8), Mask>,
+    blurs: HashMap<usize, Canvas>, // wide ones, which many parts of the picture show some of
 }
 
 /// The upright box a path is, if it is one.
@@ -1105,13 +1111,17 @@ fn upright(p: &[Seg], m: &Turn) -> Option<Area> {
     Some([a[0].round() as i32, a[1].round() as i32, b[0].round() as i32, b[1].round() as i32])
 }
 
-/// Dark letters on paper look thinner than they are, so they get a little more.
+/// How much of its color each part of a letter gets: thin dark letters on paper need a little
+/// more, light ones on dark less (this is the sum Skia does, which Chrome draws with).
 fn firm(c: Color) -> [u8; 256] {
-    let light = (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255.0;
-    let k = 0.35 * (1.0 - light);
+    let lum = (c.r * 54.0 + c.g * 183.0 + c.b * 19.0) as u32 >> 8 & 0xe0;
+    let ink = (lum | lum >> 3 | lum >> 6) as f32 / 255.0;
+    let paper = 1.0 - ink;
+    let (a, b) = (ink.powf(1.2), paper.powf(1.2));
     std::array::from_fn(|i| {
-        let a = i as f32 / 255.0;
-        ((a + (1.0 - a) * a * k) * 255.0 + 0.5) as u8
+        let v = i as f32 / 255.0;
+        let v = v + (1.0 - v) * v * 0.2 * b;
+        (((a * v + b * (1.0 - v)).powf(1.0 / 1.2) - paper) / (ink - paper) * 255.0 + 0.5) as u8
     })
 }
 
@@ -1151,9 +1161,12 @@ impl Brush<'_> {
 
     /// Paints what shows in one part of the picture.
     pub fn draw(&self, area: Area, paper: Px, ready: &mut Ready) -> Canvas {
+        self.part(0, self.list.items.len(), area, paper, ready)
+    }
+
+    fn part(&self, mut i: usize, end: usize, area: Area, paper: Px, ready: &mut Ready) -> Canvas {
         let mut all = vec![(Canvas::new(area, paper), HashMap::new())];
-        let mut i = 0;
-        while let (Some(it), Some((cv, holes))) = (self.list.items.get(i), all.last_mut()) {
+        while let (Some(it), Some((cv, holes))) = (self.list.items[..end].get(i), all.last_mut()) {
             i += 1;
             let m = &self.list.turns[it.turn];
             match &it.op {
@@ -1164,6 +1177,22 @@ impl Brush<'_> {
                         if let Some(Item { op: Op::End { cut: true, .. }, .. }) = self.list.items.get(*end) {
                             cv.px.fill([0; 4]);
                         }
+                        continue;
+                    }
+                    let f = *far as i32 + 1;
+                    let whole = meet(it.area, [cv.area[0] - f, i32::MIN / 2, cv.area[2] + f, i32::MAX / 2]);
+                    let size = (whole[2] - whole[0]) as i64 * (whole[3] - whole[1]) as i64;
+                    if let (true, Some(Item { op: Op::End { filters, cut: false }, clip, turn, .. })) = (*far > 64.0 && size < 6_000_000, self.list.items.get(*end)) {
+                        if !ready.blurs.contains_key(&i) {
+                            let mut c = self.part(i, *end, whole, [0; 4], ready);
+                            filters.iter().for_each(|f| filtered(&mut c, f, zoom(&self.list.turns[*turn])));
+                            ready.blurs.insert(i, c);
+                        }
+                        let h = self.hole(*clip, cv.area, holes);
+                        if let Some(c) = ready.blurs.get(&i) {
+                            cv.put(c.area, None, &h, &mut |x, y| c.at(x, y));
+                        }
+                        i = end + 1;
                     } else {
                         all.push((Canvas::new(a, [0; 4]), HashMap::new()));
                     }
@@ -1291,13 +1320,14 @@ impl Brush<'_> {
                 let path = t.font.outline(g.id as usize);
                 let mut mask = raster::cover(&path, &m, area, false);
                 if t.bold {
-                    // (a font without a bold kind is drawn twice, a little apart)
-                    let by = size * zoom(&m) / size / (24.0 + 8.0 * ((size - 9.0) / 27.0).clamp(0.0, 1.0));
-                    let whole = wider(mask.area, by.ceil() as i32);
-                    let two: Vec<Mask> = [-0.5, 0.5].iter().map(|k| raster::cover(&path, &then(&[1.0, 0.0, 0.0, 1.0, k * by, 0.0], &m), whole, false).onto(whole)).collect();
+                    // (a font without a bold kind gets an outline around its letters)
+                    let by = 1.0 / 24.0 - ((size * zoom(&m) / size - 9.0) / 27.0).clamp(0.0, 1.0) / 96.0;
+                    let line = raster::cover(&raster::stroke(&path, &Pen { w: by, ..Pen::default() }, zoom(&m)), &m, area, false);
+                    let (a, b) = (mask.area, line.area);
+                    let whole = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
                     mask = mask.onto(whole);
-                    for (k, a) in mask.a.iter_mut().enumerate() {
-                        *a = (*a).max(two[0].a[k]).max(two[1].a[k]);
+                    for (x, y) in mask.a.iter_mut().zip(line.onto(whole).a) {
+                        *x = 255 - ((255 - *x as u32) * (255 - y as u32) / 255) as u8;
                     }
                 }
                 mask

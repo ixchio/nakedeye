@@ -201,7 +201,7 @@ fn turn(v: &str) -> Turn {
 
 /// What an attribute says about looks.
 pub fn look(k: &str, v: &str) -> Option<(&'static str, Rc<str>)> {
-    if !matches!(k, "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "fill-rule" | "fill-opacity" | "stroke-opacity" | "stop-color" | "stop-opacity" | "text-anchor" | "color" | "opacity" | "display" | "visibility" | "font-family" | "font-size" | "font-weight" | "font-style" | "letter-spacing") {
+    if !matches!(k, "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "fill-rule" | "fill-opacity" | "stroke-opacity" | "stop-color" | "stop-opacity" | "text-anchor" | "vector-effect" | "color" | "opacity" | "display" | "visibility" | "font-family" | "font-size" | "font-weight" | "font-style" | "letter-spacing") {
         return None;
     }
     let bare = k == "font-size" && css::num(v).is_some();
@@ -479,7 +479,16 @@ impl Draw<'_> {
             skip: 0.0,
         };
         if pen.w > 0.0 {
-            let path = raster::stroke(&p, &pen, zoom(&self.list.turns[at.1]));
+            let m = self.list.turns[at.1];
+            if is("vector-effect", "non-scaling-stroke") {
+                // (as wide as it says, however much the picture is pulled apart)
+                let base = self.list.turns[0];
+                let back = self.list.turn(at.1, &undo(&m));
+                let p: Vec<Seg> = p.iter().map(|s| moved(s, &m)).collect();
+                let path = raster::stroke(&p, &Pen { w: pen.w * zoom(&base), ..pen }, 1.0);
+                return self.list.push(Op::Shape { path, odd: false, ink }, (at.0, back));
+            }
+            let path = raster::stroke(&p, &pen, zoom(&m));
             self.list.push(Op::Shape { path, odd: false, ink }, at);
         }
     }

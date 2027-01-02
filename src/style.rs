@@ -219,32 +219,42 @@ pub fn declared(doc: &Doc, sheet: &Sheet, i: usize, which: Pseudo, rules: &[&Rul
         false => d.value.clone(),
     };
     let mut out: Values = vec![];
-    let (mut anim, mut kept): (Option<&Rc<Vec<Decl>>>, bool) = (None, false);
+    // (the names of its animations, whether the last one keeps its end, and whether it goes on for ever)
+    let (mut anim, mut kept, mut ever): (Rc<str>, bool, bool) = ("".into(), false, false);
+    let play = |anim: &str, kept: bool, ever: bool, out: &mut Values| {
+        let names = anim.split([' ', ',']);
+        let a = match ever {
+            true => names.filter_map(|w| sheet.ends.get(&format!("{w} "))).next_back(),
+            false => names.filter_map(|w| sheet.ends.get(w)).next_back(),
+        };
+        if let (Some(a), true) = (a, kept || ever) {
+            out.extend(a.iter().map(|d| (d.prop, value(d))));
+        }
+    };
     for (k, d) in all.iter().enumerate() {
         if k == weak {
-            if let (Some(a), true) = (anim, kept) {
-                out.extend(a.iter().map(|d| (d.prop, value(d))));
-            }
-            anim = None;
+            play(&anim, kept, ever, &mut out);
+            anim = "".into();
         }
         if d.prop == "--" {
             continue;
         }
         let v = value(d);
         if d.prop.starts_with("anim") {
-            if d.prop != "animation-fill-mode" {
-                anim = v.split([' ', ',']).filter_map(|w| sheet.ends.get(w)).next_back();
-            }
-            if d.prop != "animation-name" {
+            if matches!(d.prop, "animation" | "animation-fill-mode") {
                 kept = v.contains("forwards") || v.contains("both");
+            }
+            if matches!(d.prop, "animation" | "animation-iteration-count") {
+                ever = sheet.full && v.contains("infinite");
+            }
+            if matches!(d.prop, "animation" | "animation-name") {
+                anim = v;
             }
         } else {
             out.push((d.prop, v));
         }
     }
-    if let (Some(a), true) = (anim, kept) {
-        out.extend(a.iter().map(|d| (d.prop, value(d))));
-    }
+    play(&anim, kept, ever, &mut out);
     (out, vars)
 }
 
@@ -551,6 +561,10 @@ impl Style {
         let mut s = Style::root();
         s.copy("inherited", self);
         s.rem = self.rem;
+        // (this one is not handed on)
+        if s.svg.iter().any(|x| x.0 == "vector-effect") {
+            Rc::make_mut(&mut s.svg).retain(|x| x.0 != "vector-effect");
+        }
         s
     }
 
@@ -637,8 +651,8 @@ impl Style {
     pub fn line_px(&self, normal: f32) -> f32 {
         match self.line {
             Line::Normal => normal,
-            Line::Times(k) => k * self.size,
-            Line::Px(p) => p,
+            Line::Times(k) => css::unit(k * self.size),
+            Line::Px(p) => css::unit(p),
         }
     }
 
@@ -916,7 +930,7 @@ impl Style {
                     }
                 }
             }
-            "z-index" => self.z = v.parse().ok(),
+            "z-index" => self.z = css::whole(v),
             "background-color" => set!(self.bg, color(v)),
             "background" => {
                 self.bg = Color::CLEAR;
@@ -1042,7 +1056,7 @@ impl Style {
                     }
                 }
             }
-            "order" => set!(self.order, v.parse().ok()),
+            "order" => set!(self.order, css::whole(v)),
             "gap" | "grid-gap" => {
                 let w = css::words(v);
                 set!(self.gap.0, w.first().and_then(|v| len(v)));
@@ -1119,7 +1133,7 @@ impl Style {
             }
             "content" => self.content = if matches!(v, "none" | "normal") { None } else { Some(v.into()) },
             "text-overflow" => self.ellipsis = v.contains("ellipsis"),
-            "-webkit-line-clamp" | "line-clamp" => self.clamp = v.parse().unwrap_or(0),
+            "-webkit-line-clamp" | "line-clamp" => self.clamp = css::whole(v).unwrap_or(0) as _,
             "filter" => self.filter = if v == "none" { None } else { Some(v.into()) },
             "clip-path" | "clip" => {
                 if !matches!(v, "none" | "auto") {
@@ -1138,7 +1152,7 @@ impl Style {
             }
             "table-layout" => self.fixed_table = v == "fixed",
             "counter-reset" | "counter-set" | "counter-increment" => self.counts[(p == "counter-increment") as usize] = v.into(),
-            "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "fill-rule" | "fill-opacity" | "stroke-opacity" | "stop-color" | "stop-opacity" | "text-anchor" => {
+            "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-dasharray" | "fill-rule" | "fill-opacity" | "stroke-opacity" | "stop-color" | "stop-opacity" | "text-anchor" | "vector-effect" => {
                 let mut all = (*self.svg).clone();
                 all.retain(|(k, _)| *k != p);
                 all.push((p, v.into()));
