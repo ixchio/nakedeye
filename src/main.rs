@@ -1,4 +1,5 @@
 mod browser;
+mod h2;
 mod js;
 #[cfg(target_env = "musl")]
 mod math;
