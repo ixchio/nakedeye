@@ -7,7 +7,7 @@
 (function () {
   var G = globalThis;
   var NOW = __now0, CLOCK = 0;
-  var ids = 0, frames = 0, timers = [], timerSeq = 0, dialogs = [], navTo = null, errors = [];
+  var ids = 0, frames = 0, timers = [], timerSeq = 0, depth = 0, dialogs = [], navTo = null, errors = [];
   // injected: scripts added by scripts, waiting for the host to fetch them. registry: custom elements.
   var FACES = Object.create(null), DRAWN = Object.create(null); // what an html element and a part of a drawing can do, by tag
   var injected = [], byInjected = {}, registry = { __proto__: null }, owned = false, defined = {}, upgrading = null, creating = null;
@@ -1684,8 +1684,10 @@ get type() {
   function addTimer(f, ms, args, rep) {
     if (typeof f === "string") { var code = f; f = function () { (0, eval)(code); }; }
     if (typeof f !== "function") return 0;
-    var id = ++timerSeq;
-    timers.push({ id: id, f: f, at: CLOCK + Math.max(0, +ms || 0), ms: Math.max(4, +ms || 0), args: args, rep: rep });
+    // (a timer set by a timer that was set by a timer... waits 4 ms at least, as in browsers: page time goes on
+    // for what asks again and again whether something is there yet)
+    var id = ++timerSeq, wait = Math.max(depth > 4 ? 4 : 0, +ms || 0);
+    timers.push({ id: id, f: f, at: CLOCK + wait, ms: Math.max(4, wait), args: args, rep: rep, depth: depth + 1 });
     return id;
   }
   function clearTimer(id) { timers = timers.filter(function (t) { return t.id !== id; }); }
@@ -1767,7 +1769,7 @@ get type() {
     if (id) waiting[id] = done; else later(function () { done({ error: 1 }); });
     return function () { if (waiting[id]) { delete waiting[id]; __forget(id); } };
   }
-  G.__answer = function (id, meta, text) { var f = waiting[id]; delete waiting[id]; if (f) try { f(opened(meta, text)); } catch (x) { errors.push(errText(x)); } };
+  G.__answer = function (id, meta, text) { var f = waiting[id]; delete waiting[id]; depth = 0; if (f) try { f(opened(meta, text)); } catch (x) { errors.push(errText(x)); } };
   function fetch(input, init) {
     var from = input instanceof Request ? input : null;
     init = Object.assign({}, from, init);
@@ -2092,7 +2094,7 @@ get type() {
     for (var i = 1; i < timers.length; i++) if (timers[i].at < timers[best].at) best = i;
     var t = timers[best];
     if (t.at > limit) return t.at - limit;
-    CLOCK = Math.max(CLOCK, t.at);
+    CLOCK = Math.max(CLOCK, t.at); depth = t.depth;
     if (t.rep) t.at = CLOCK + t.ms; else timers.splice(best, 1);
     try { t.f.apply(G, t.args); } catch (x) { errors.push(errText(x)); }
     return 0;
