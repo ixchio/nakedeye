@@ -189,9 +189,9 @@
   function put(p, c, ref) {
     if (c.childNodes.length && __up(p, c) === c) throw new DOMException("The new child contains the parent.", "HierarchyRequestError");
     if (ref === c) ref = c.nextSibling;
-    var many = null, k = p.childNodes, i, n = 1, j, start;
+    var many = null, k = p.childNodes, i, n = 1, j, start, moved = false;
     if (c.nodeType === 11) { many = empty(c); n = many.length; if (!n) return c; }
-    else if (c.parentNode) take(c.parentNode, c);
+    else if (c.parentNode) { moved = owned && c.isConnected; take(c.parentNode, c, true); }
     i = start = ref ? at(p, ref) : -1;
     if (i < 0) i = start = k.length;
     for (j = 0; j < n; j++, i++) {
@@ -203,20 +203,25 @@
     edits++;
     if (watchers.length) tell("childList", p, many || [c], null, k[start - 1], ref);
     if (p._sr) (many || [c]).forEach(function (x) { refill(p._sr, slotOf(x)); });
+    if (moved) left(c);
     if (__up(p, null) === document) for (j = 0; j < n; j++) joined(many ? many[j] : c);
     return c;
   }
-  function take(p, c) {
-    var i = at(p, c), k = p.childNodes;
+  function take(p, c, moving) {
+    var i = at(p, c), k = p.childNodes, off = owned && !moving && p.isConnected;
     if (i < 0) return c;
     if (i === k.length - 1) k.pop(); else k.splice(i, 1);
     c.parentNode = null;
     if (p._e && c.nodeType === 1) p._e.splice(p._e.indexOf(c), 1);
     if (watchers.length) tell("childList", p, null, [c], k[i - 1], k[i]);
     if (p._sr) refill(p._sr, slotOf(c));
+    if (off) left(c);
     return c;
   }
-  function clear(p) { var old = empty(p); if (watchers.length && old.length) tell("childList", p, null, old); }
+  function clear(p) { var old = empty(p); if (watchers.length && old.length) tell("childList", p, null, old); if (owned && old.length && p.isConnected) old.forEach(left); }
+  // the page's own elements hear that they are off the page, and so do those in them
+  function left(n) { if (n.nodeType === 1) { if (registry[n.localName]) leave(n); find(n, [[registry]], 0).forEach(leave); } }
+  function leave(e) { if (e._up) { callback(e, "disconnectedCallback"); if (e._sr) { e._left = true; e._sr.childNodes.forEach(left); } } }
   function puts(p, a, ref) { for (var i = 0; i < a.length; i++) put(p, a[i] && a[i].nodeType ? a[i] : text(a[i]), ref); }
   // elements, texts and comments are made by the host, with what every node has as fields of its own
   function text(d) { return __blank(Text.prototype, 3, ++ids, String(d), NONE); }
@@ -288,7 +293,7 @@
   }
   class CharacterData {
     get data() { return this._d; }
-    set data(v) { shown++; this._d = v == null ? "" : String(v); if (watchers.length) tell("characterData", this); }
+    set data(v) { var old = this._d; shown++; this._d = v == null ? "" : String(v); if (watchers.length) tell("characterData", this, null, null, null, null, null, old); }
     get length() { return this._d.length; }
     appendData(s) { this.data += s; }
     insertData(o, s) { this.replaceData(o, 0, s); }
@@ -608,7 +613,7 @@ get type() {
     set selectedIndex(i) { this.options.forEach(function (o, j) { o.selected = i === j; }); }
     get selectedOptions() { return this.options.filter(function (o) { return o.selected; }); }
     get form() { var n = this.parentNode; while (n && n.localName !== "form") n = n.parentNode; if (!n && this.getAttribute("form")) n = document.getElementById(this.getAttribute("form")); return n || null; }
-    get elements() { return byName(find(this, [[FIELDS]], 0), true); }
+    get elements() { return byName(find(this, [[FIELDS, 0, 0, 0, function (e) { return !/^image$/i.test(raw(e, "type")); }]], 0), true); }
     get labels() { var id = this.id; return id ? find(document, [["label", 0, 0, "for", function (e) { return raw(e, "for") === id; }]], 0) : []; }
     get content() { if (this.localName !== "template") return this.getAttribute("content") || ""; if (!this._content) (this._content = document.createDocumentFragment())._i = -1; return this._content; } set content(v) { this.setAttribute("content", v); }
     get tabIndex() { var v = parseInt(raw(this, "tabindex")), n = this.localName; return v === v ? v : /^(button|iframe|input|object|select|textarea|audio|video|a|area)$/.test(n) && (n.charAt(0) !== "a" || n === "audio" || this.hasAttribute("href")) ? 0 : -1; }
@@ -1258,6 +1263,7 @@ get type() {
       e._a.slice().forEach(function (a) { attrChanged(e, a[0], null, a[1]); });
     }
     if (e.isConnected) callback(e, "connectedCallback");
+    if (e._left) { e._left = false; e._sr.childNodes.slice().forEach(joined); }
   }
   // is it in a template (its content has place -1), in a copy of that or in another document? The page's own
   // elements in there don't live before they are on the page, all others do right away
@@ -1300,7 +1306,8 @@ get type() {
         if (removed) r.removedNodes = list(removed);
         if (before) r.previousSibling = before;
         if (after) r.nextSibling = after;
-        if (name) { r.attributeName = name; r.oldValue = old; }
+        if (name) r.attributeName = name;
+        if (old !== undefined) r.oldValue = old;
       }
       w._q.push(r);
       if (!telling) { telling = true; Promise.resolve().then(hearAll); }
@@ -1984,7 +1991,7 @@ get type() {
     navigator: { userAgent: __ua, appVersion: __ua.replace(/^Mozilla\//, ""), appName: "Netscape", product: "Gecko", language: "en-US", languages: ["en-US", "en"], platform: "Linux x86_64", cookieEnabled: true, onLine: true, webdriver: false, hardwareConcurrency: 4, deviceMemory: 8, maxTouchPoints: 0, vendor: "", doNotTrack: "1", plugins: [], mimeTypes: [], pdfViewerEnabled: false, javaEnabled: function () { return false; }, sendBeacon: function () { return true; }, clipboard: { writeText: function () { return Promise.resolve(); } }, serviceWorker: { ready: new Promise(function () {}), controller: null, register: function () { return new Promise(function () {}); }, getRegistration: function () { return Promise.resolve(); }, getRegistrations: function () { return Promise.resolve([]); }, addEventListener: function () {}, removeEventListener: function () {} }, permissions: { query: function () { return Promise.resolve({ state: "prompt", onchange: null, addEventListener: function () {} }); } }, userAgentData: undefined, appCodeName: "Mozilla", productSub: "20030107", vendorSub: "", connection: quiet({ effectiveType: "4g", saveData: false, downlink: 10, rtt: 50 }), userActivation: { hasBeenActive: false, isActive: false }, getGamepads: function () { return []; }, vibrate: function () { return false; }, locks: { request: function (name, a, b) { var f = b || a; return Promise.resolve().then(function () { return f({ name: name, mode: "exclusive" }); }); }, query: function () { return Promise.resolve({ held: [], pending: [] }); } }, geolocation: { getCurrentPosition: function (_, no) { if (no) later(function () { no({ code: 1, message: "denied" }); }); }, watchPosition: function () { return 0; }, clearWatch: noop } },
     screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, orientation: quiet({ type: "landscape-primary", angle: 0 }) },
     opener: null, length: 0, status: "", screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
-    innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, name: "", closed: false, isSecureContext: true, origin: "",
+    innerWidth: 1280, innerHeight: 800, outerWidth: 1280, outerHeight: 800, devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, closed: false, isSecureContext: true, origin: "",
     history: { length: 1, state: null, pushState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, replaceState: function (s, t, u) { this.state = s; if (u != null) loc.href = __join(loc.href, String(u)); }, back: function () {}, forward: function () {}, go: function () {}, scrollRestoration: "auto" },
     localStorage: new Storage(), sessionStorage: new Storage(), Storage: Storage,
     Node: Node, Element: Element, HTMLElement: HTMLElement, ShadowRoot: ShadowRoot, NodeList: NodeList, HTMLCollection: NodeList, DOMParser: function () { this.parseFromString = function (h, t) { var d = newDocument(); d.childNodes = build(h, /xml/.test(t) ? 2 : 0); d.childNodes.forEach(function (n) { n.parentNode = d; }); return d; }; }, SVGElement: SVGElement, HTMLDocument: Document, Document: Document, DocumentFragment: DocumentFragment, Text: Text, Comment: Comment, CharacterData: Node, EventTarget: EventTarget,
@@ -2053,6 +2060,8 @@ get type() {
   Object.keys(W).forEach(function (k) { var p = typeof W[k] === "function" && W[k].prototype; if (p && !hasOwn.call(p, Symbol.toStringTag)) hide(p, Symbol.toStringTag, k); });
   hide(G, Symbol.toStringTag, "Window");
   Object.keys(W).forEach(function (k) { try { G[k] = W[k]; } catch (e) {} });
+  // (var name = {...} gives a text in browsers)
+  var title = ""; Object.defineProperty(G, "name", { get: function () { return title; }, set: function (v) { title = String(v); }, configurable: true, enumerable: true });
   Object.defineProperty(G, "origin", { get: function () { return location.origin; }, set: function (v) { Object.defineProperty(G, "origin", { value: v, writable: true, configurable: true }); }, configurable: true });
   Object.defineProperty(Node.prototype, "baseURI", { get: function () { var b = document.querySelector("base[href]"); return b ? __join(location.href, b.getAttribute("href")) : location.href; }, configurable: true });
   handlers(G); handlers(Document.prototype);
