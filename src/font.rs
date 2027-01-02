@@ -1,9 +1,9 @@
 // Fonts: TrueType and OpenType outlines, also packed as WOFF or WOFF2, with variable weights, kerning
 // and ligatures (icon fonts are made of those). Any byte in them may be wrong: reading past the end
 // gives zeros.
-use crate::{brotli, squeeze};
+use crate::{brotli, goods};
 use std::io::{Read, Seek, SeekFrom};
-use std::{cell::{Cell, RefCell}, collections::HashMap, fs::File, path::Path, rc::Rc, sync::OnceLock};
+use std::{cell::{Cell, RefCell}, collections::HashMap, fs::File, path::Path, rc::Rc};
 
 /// A piece of an outline, with y growing downwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,12 +63,6 @@ pub struct Font {
     pub coords: Vec<f32>,
     widths: RefCell<HashMap<usize, f32>>,
     left: Cell<u32>, // parts that may still be looked at, for fonts made of parts of parts
-}
-
-/// The word list fonts are packed with, unpacked once.
-pub fn words() -> &'static [u8] {
-    static WORDS: OnceLock<Vec<u8>> = OnceLock::new();
-    WORDS.get_or_init(|| squeeze::words(include_bytes!("words.bin")))
 }
 
 const TAGS: &[u8] = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill";
@@ -268,9 +262,21 @@ impl Font {
             sum += len;
         }
         // (our own fonts are unpacked already)
-        let data = if d[3] == b'2' { brotli::unpack(d.get(at..at + u32_(d, 20))?, 64 << 20, words)? } else { d.get(at..)?.to_vec() };
+        let (data, gaps) = if d[3] == b'2' { brotli::unpack(d.get(at..at + u32_(d, 20))?, 64 << 20, goods::font(5))? } else { (d.get(at..)?.to_vec(), vec![]) };
         for (tag, a, b, shaped) in list {
-            if data.len() < b {
+            // only names may be missing, and only what makes letters bolder may have gaps
+            let from = match &tag {
+                b"glyf" => a,
+                b"CFF " => {
+                    let d = data.get(a..b)?;
+                    a + after(d, after(d, after(d, u8_(d, 2))))
+                }
+                _ => b,
+            };
+            if data.len() < b && &tag > b"maxp" && &tag != b"sbix" {
+                continue;
+            }
+            if data.len() < b || gaps.iter().any(|g| g.0 < b && g.1 > from) {
                 return None;
             }
             match &tag {

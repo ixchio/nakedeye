@@ -54,10 +54,6 @@ with cf.ThreadPoolExecutor(48) as p:
             if d[:4] == b'wOF2' and k not in seen:
                 seen[k] = (u, f); open('/tmp/f/' + k, 'wb').write(d)
 print(len(urls), 'pages,', len(seen), 'different fonts from', len({u for u, _ in seen.values()}), 'pages')
-def one(k):
-    return subprocess.run(['scripts/wofft/target/debug/wofft', '/tmp/f/' + k], capture_output=True, text=True, errors='replace').stdout
-with cf.ThreadPoolExecutor(8) as p:
-    for k, o in zip(seen, p.map(one, seen)):
-        u, f = seen[k]; l = [x for x in o.split('\n') if x.startswith('NEED')]
-        _, path, kind, need = l[0].split(' ', 3) if l else ('', '', 'FAILED', o[:60].replace('\n', ' '))
-        print('FONT', urllib.parse.urlsplit(u).netloc.replace('www.', ''), kind, f.rsplit('/', 1)[1].split('?')[0][:40], need)
+open('/tmp/fonts.txt', 'w').write(''.join('/tmp/f/' + k + '.woff2\n' for k in seen))
+for k in seen: os.rename('/tmp/f/' + k, '/tmp/f/' + k + '.woff2')
+import json; json.dump(seen, open('/tmp/seen.json', 'w'))

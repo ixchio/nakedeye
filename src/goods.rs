@@ -8,7 +8,7 @@ include!(concat!(env!("OUT_DIR"), "/names.rs"));
 
 macro_rules! open {
     ($file:literal) => {
-        brotli::unpack(include_bytes!(concat!(env!("OUT_DIR"), $file)), 1 << 20, || &[]).unwrap_or_default()
+        brotli::unpack(include_bytes!(concat!(env!("OUT_DIR"), $file)), 1 << 20, &[]).unwrap_or_default().0
     };
 }
 
@@ -17,7 +17,7 @@ pub fn text(k: usize) -> &'static str {
     ALL.get_or_init(|| String::from_utf8(open!("/texts")).unwrap_or_default().leak().split('\0').collect())[k]
 }
 
-/// The built-in fonts, each with its length in front.
+/// The built-in fonts, each with its length in front, and at last the words web fonts are packed with.
 pub fn font(k: usize) -> &'static [u8] {
     static ALL: OnceLock<Vec<u8>> = OnceLock::new();
     parts(ALL.get_or_init(|| open!("/fonts"))).nth(k).unwrap_or(&[])

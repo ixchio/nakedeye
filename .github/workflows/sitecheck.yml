@@ -1,6 +1,6 @@
 name: site check
 
-# Temporary, on this branch only: which words of brotli's list do web fonts need?
+# Temporary, on this branch only: do the fonts of real sites draw as with brotli's whole word list?
 on:
   push:
     branches: [real-sites]
@@ -10,13 +10,21 @@ permissions: {}
 jobs:
   fonts:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: checkout
         run: |
           git init -q --object-format=sha256 .
           git remote add origin "https://github.com/${{ github.repository }}"
-          git fetch -q --depth 1 origin "${{ github.sha }}"
+          git fetch -q --depth 20 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
-      - run: cd scripts/wofft && cargo build 2>&1 | tail -1
-      - run: timeout 600 python3 scripts/fonts_run.py
+      - name: build the new and the old reader
+        run: |
+          python3 scripts/fonts_get.py &
+          git worktree add -q ../old HEAD~1
+          for d in . ../old; do (cd $d; cat "$GITHUB_WORKSPACE/scripts/fonttest.txt" >> src/font.rs; cargo test --lib --no-run 2>&1 | grep Executable | sed 's/.*(//; s/)//' > exe.txt); done
+          wait
+      - run: |
+          (cd ../old; FONTS=/tmp/fonts.txt FONTS_OUT=/tmp/old.txt $(cat exe.txt) dump_fonts > /dev/null)
+          FONTS=/tmp/fonts.txt FONTS_OUT=/tmp/new.txt $(cat exe.txt) dump_fonts > /dev/null
+          python3 scripts/fonts_cmp.py

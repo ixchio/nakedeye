@@ -67,6 +67,7 @@ fn main() {
     for name in ["sans", "sans-bold", "serif", "serif-bold", "mono"] {
         add(&mut fonts, &open_font(&fs::read(format!("src/fonts/{name}.woff2")).unwrap()));
     }
+    add(&mut fonts, &fs::read("src/fonts/words.bin").unwrap());
     pack("fonts", &fonts);
 
     let mut roots = vec![];

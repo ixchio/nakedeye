@@ -1,7 +1,0 @@
-[package]
-name = "wofft"
-version = "0.1.0"
-edition = "2024"
-[profile.dev]
-opt-level = 2
-[workspace]
