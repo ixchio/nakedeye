@@ -13,9 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: x86_64-apple-darwin, how: no-outliner, edit: "s/ -C llvm-args=-enable-machine-outliner=always//" }
-          - { os: macos-latest, target: x86_64-apple-darwin, how: no-subsections, edit: "s/subsections_via_symbols/align 4/" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, how: no-outliner, edit: "s/ -C llvm-args=-enable-machine-outliner=always//" }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -27,24 +27,17 @@ jobs:
           git fetch -q --depth 1 origin "${{ github.sha }}"
           git checkout -q FETCH_HEAD
       - shell: bash
-        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t "$(echo ${{ matrix.target }} | tr ' ' ',')" 2>&1 | tail -1
+        run: rustup toolchain install nightly-2026-12-08 --profile minimal -c rust-src -t ${{ matrix.target }} 2>&1 | tail -1
       - shell: bash
         run: |
           sed -i.bak 's/^limit=2000000/limit=3000000/' scripts/build-small.sh
-          sed -i.bak "${{ matrix.edit }}" scripts/build-small.sh scripts/tune.py
-          for t in ${{ matrix.target }}; do scripts/build-small.sh $t out/$t/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK" -A6; done
+          scripts/build-small.sh ${{ matrix.target }} out/nakedeye 2>&1 | grep -E "^error|^nakedeye for|^  *-->|^LLVM|LNK" -A6
       - shell: bash
         run: |
-          for b in out/*/nakedeye; do
-            echo "== ${{ matrix.how }} $b"; $b --version
-            $b https://pypi.org/project/requests/ > page.txt || { echo "== died: $?"; sleep 20; f=$(ls -t ~/Library/Logs/DiagnosticReports/*.ips | head -1); python3 -c "
-          import json,sys
-          t=open(sys.argv[1]).read(); j=json.loads(t[t.index('\n'):])
-          print('== ', j.get('exception'), j.get('faultingThread'))
-          th=j['threads'][j['faultingThread']]
-          print([ (k, hex(v['value'])) for k,v in th.get('threadState',{}).items() if isinstance(v,dict) and 'value' in v])
-          for f in th['frames'][:30]: print('== frame', hex(f['imageOffset']), f.get('symbol'), j['usedImages'][f['imageIndex']].get('name'))
-          " "$f"; }
-            head -c 200 page.txt; grep -qi requests page.txt
-            printf 'open https://pypi.org/project/requests/\nshot page.png\n' | $b | tail -2; ls -l page.png
+          b=out/nakedeye; $b --version
+          for u in https://pypi.org/project/requests/ https://github.com/ixchio/nakedeye https://nodejs.org/en https://crates.io/crates/serde https://www.wikipedia.org/ https://huggingface.co/ https://letsencrypt.org/ https://www.cloudflare.com/ https://www.microsoft.com/ https://www.apple.com/; do
+            $b $u > page.txt; echo "== $? $u $(wc -c < page.txt) $(sed -n 2p page.txt | head -c 80)"
+          done
+          for s in "pypi https://pypi.org/project/requests/" "github https://github.com/ixchio/nakedeye" "node https://nodejs.org/en"; do set -- $s
+            printf 'open %s\nshot %s.png\n' $2 $1 | $b | tail -2; ls -l $1.png
           done

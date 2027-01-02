@@ -223,11 +223,26 @@ def replace_body(text, name, body):
 
 def sections(folder):
     """Puts each function of the assembly files for Linux in a section of its own, as compilers do,
-    so that the linker can leave out those that nothing calls. (On a Mac it takes one line.)"""
+    so that the linker can leave out those that nothing calls. On a Mac it takes one line, after
+    which every name begins a piece that may be moved or dropped."""
     for name in os.listdir(folder):
         if name.endswith(("-macosx.S", "-ios64.S")):
-            with open(os.path.join(folder, name), "a", encoding="utf-8", newline="\n") as f:
-                f.write("\n#if defined(__APPLE__)\n.subsections_via_symbols\n#endif\n")
+            path = os.path.join(folder, name)
+            text, last = open(path, encoding="utf-8").read(), "ret"
+            for line in text.split("\n"):
+                start = re.match(r"(_\w+):", line)
+                if start and not re.match(r"\s*(ret|jmp|b|br|\.byte\s+0xf3,0xc3)\b", last):
+                    # a name within a function: the compiler keeps those with an L to itself
+                    inner = start.group(1)
+                    if re.search(rf"\.globl\s+{inner}\b", text):
+                        sys.exit(f"tune.py: {name}: {inner} is in the middle of a function")
+                    text = re.sub(rf"(?<![\w$]){inner}\b", "L" + inner, text)
+                if re.match(r"\s+[a-z]|\.byte\s+0xf3,0xc3|\.long|\.inst", line):
+                    last = line
+                elif re.match(r"\.(?:text|section)", line):
+                    last = "ret"
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text + "\n#if defined(__APPLE__)\n.subsections_via_symbols\n#endif\n")
         if not name.endswith(("-elf.S", "-linux64.S")):
             continue
         path = os.path.join(folder, name)
