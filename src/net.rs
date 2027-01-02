@@ -104,7 +104,7 @@ mod tls {
     use rustls::SignatureScheme;
     use rustls::crypto::WebPkiSupportedAlgorithms;
     use rustls::crypto::ring::{cipher_suite as suites, kx_group as groups};
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, pem::PemObject};
     use webpki::ring as w;
     pub type Stream = rustls::StreamOwned<rustls::ClientConnection, Timed>;
     pub type Setup = Arc<rustls::ClientConfig>;
@@ -147,6 +147,27 @@ mod tls {
         ],
     };
 
+    /// Mozilla's list of certificate authorities, as build.rs packed it.
+    fn built_in() -> Vec<TrustAnchor<'static>> {
+        let d = miniz_oxide::inflate::decompress_to_vec_zlib(include_bytes!(concat!(env!("OUT_DIR"), "/roots.z"))).unwrap_or_default();
+        let (mut all, mut d): (Vec<Vec<u8>>, _) = (vec![], &d[..]);
+        while let [a, b, rest @ ..] = d {
+            let (part, rest) = rest.split_at((*a as usize) << 8 | *b as usize);
+            all.push(part.to_vec());
+            d = rest;
+        }
+        let n = all.len() / 3;
+        (0..n).map(|k| {
+            let [name, key, limits] = [0, 1, 2].map(|part| std::mem::take(&mut all[k + n * part]));
+            TrustAnchor { subject: name.into(), subject_public_key_info: key.into(), name_constraints: (!limits.is_empty()).then(|| limits.into()) }
+        }).collect()
+    }
+
+    #[test]
+    fn roots_are_mozillas() {
+        assert_eq!(built_in(), webpki_roots::TLS_SERVER_ROOTS);
+    }
+
     /// Mozilla's list of roots is built in; a custom CA file (corporate proxies) replaces it.
     pub fn setup() -> Setup {
         let mut roots = rustls::RootCertStore::empty();
@@ -156,7 +177,7 @@ mod tls {
             }
         }
         if roots.is_empty() {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            roots.extend(built_in());
         }
         let ring = Arc::new(rustls::crypto::CryptoProvider {
             cipher_suites: vec![
