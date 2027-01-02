@@ -51,11 +51,16 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
+      # the letters built into the program come with their licence (checkout by hand: see above)
+      - run: |
+          git init -q --object-format=sha256 src
+          git -C src fetch -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "${{ github.sha }}"
+          git -C src show FETCH_HEAD:src/fonts/OFL.txt > OFL-fonts.txt
       - uses: actions/download-artifact@v4
         with:
           path: out
           merge-multiple: true
-      - run: cd out && sha256sum * > SHA256SUMS && ls -l
+      - run: cp OFL-fonts.txt out/ && cd out && sha256sum * > SHA256SUMS && ls -l
       - name: release notes
         run: |
           {

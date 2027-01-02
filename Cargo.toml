@@ -1,7 +1,8 @@
 [package]
 name = "nakedeye"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
+rust-version = "1.88"
 description = "A 1.9 MB browser for AI agents that only reads what a human can see, so hidden prompt injections never reach the model."
 license = "MIT"
 repository = "https://github.com/ixchio/nakedeye"
