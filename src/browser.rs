@@ -292,7 +292,7 @@ impl Reach {
             }
             head.extend(cookie.as_deref().map(|c| ("Cookie", c)));
             let limit = Duration::from_secs(if self.tor.is_some() { 30 } else { 10 });
-            let r = self.to(&u).ok()?.send("get", &u, &head, None, limit, 6 << 20, !self.at_home);
+            let r = self.to(&u).ok()?.send("get", &u, &head, None, limit, 16 << 20, !self.at_home);
             if debug() {
                 let what = match &r {
                     Ok(r) => format!("{} {} bytes", r.status, r.body.len()),
